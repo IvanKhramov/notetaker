@@ -1,4 +1,4 @@
-#[cfg(any(test, all(windows, not(feature = "cuda"))))]
+#[cfg(any(test, all(windows, feature = "addon-download")))]
 #[path = "gpu_addon.rs"]
 mod gpu_addon;
 #[path = "../../model_download.rs"]
@@ -381,7 +381,7 @@ fn downloads(id: &str) -> Result<Vec<&'static ModelManifest>> {
     })
 }
 pub fn download_plan(id: &str) -> Result<()> {
-    #[cfg(all(windows, not(feature = "cuda")))]
+    #[cfg(all(windows, feature = "addon-download"))]
     if id == notetaker_runtime::gpu_addon::ID {
         return gpu_addon::plan();
     }
@@ -396,7 +396,7 @@ pub fn download_plan(id: &str) -> Result<()> {
     Ok(())
 }
 pub fn download(id: &str) -> Result<()> {
-    #[cfg(all(windows, not(feature = "cuda")))]
+    #[cfg(all(windows, feature = "addon-download"))]
     if id == notetaker_runtime::gpu_addon::ID {
         return gpu_addon::download();
     }

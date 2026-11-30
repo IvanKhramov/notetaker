@@ -3,7 +3,7 @@ param([switch]$Test)
 $ErrorActionPreference = 'Stop'
 $env:CARGO_TARGET_DIR = 'target/cuda-worker'
 if ($Test) {
-    $messages = @(cargo test --locked --release -p notetaker-asr-worker --features cuda --bin notetaker-asr --no-run --message-format=json)
+    $messages = @(cargo test --locked --release -p notetaker-asr-worker --no-default-features --features cuda --bin notetaker-asr --no-run --message-format=json)
     if ($LASTEXITCODE -ne 0) {
         $messages | Write-Output
         throw 'CUDA worker test build failed'
@@ -21,5 +21,5 @@ if ($Test) {
     & $exe
     if ($LASTEXITCODE -ne 0) { throw 'CUDA worker tests failed' }
 }
-cargo build --locked --release -p notetaker-asr-worker --features cuda
+cargo build --locked --release -p notetaker-asr-worker --no-default-features --features cuda
 if ($LASTEXITCODE -ne 0) { throw 'Could not build the Windows CUDA worker' }

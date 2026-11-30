@@ -1,26 +1,26 @@
 use super::{model_download, verify};
 use anyhow::{Context, Result, ensure};
 use notetaker_runtime::gpu_addon::is_installed;
-#[cfg(all(windows, not(feature = "cuda")))]
+#[cfg(all(windows, feature = "addon-download"))]
 use notetaker_runtime::gpu_addon::{ID, VERSION};
 use std::{
     fs::{self, File, OpenOptions},
     path::Path,
 };
 
-#[cfg(all(windows, not(feature = "cuda")))]
+#[cfg(all(windows, feature = "addon-download"))]
 const ARCHIVE: &str = "notetaker-gpu-addon-windows-x64-cuda13-v1.zip";
-#[cfg(all(windows, not(feature = "cuda")))]
+#[cfg(all(windows, feature = "addon-download"))]
 const URL: &str = concat!(
     "https://github.com/IvanKhramov/notetaker/releases/download/gpu-addon-cuda13-v1/",
     "notetaker-gpu-addon-windows-x64-cuda13-v1.zip"
 );
-#[cfg(all(windows, not(feature = "cuda")))]
+#[cfg(all(windows, feature = "addon-download"))]
 const SIZE: u64 = 1_188_485_164;
-#[cfg(all(windows, not(feature = "cuda")))]
+#[cfg(all(windows, feature = "addon-download"))]
 const SHA256: &str = "a6a042d0346b4da9e8133be9ff8577e4b9874a9005f5c353a6ebca70cd5d57f0";
 
-#[cfg(all(windows, not(feature = "cuda")))]
+#[cfg(all(windows, feature = "addon-download"))]
 pub fn plan() -> Result<()> {
     let target = notetaker_runtime::gpu_addon::directory().context("Нет папки данных Notetaker")?;
     let ready = u8::from(is_installed(&target));
@@ -28,7 +28,7 @@ pub fn plan() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(windows, not(feature = "cuda")))]
+#[cfg(all(windows, feature = "addon-download"))]
 pub fn download() -> Result<()> {
     let target = notetaker_runtime::gpu_addon::directory().context("Нет папки данных Notetaker")?;
     let root = target.parent().context("Нет папки для CUDA-дополнения")?;

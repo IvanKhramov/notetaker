@@ -12,7 +12,8 @@ name = "notetaker-asr"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["addon-download"]
+addon-download = ["dep:zip"]
 # Requires a CUDA-enabled sherpa native library via SHERPA_ONNX_LIB_DIR.
 cuda = ["sherpa-onnx/shared", "dep:ort-sys"]
 
@@ -36,7 +37,7 @@ ort-sys = { version = "=2.0.0-rc.10", default-features = false, features = ["std
 
 # Schannel avoids a target C toolchain just to check MSVC from Linux.
 [target.'cfg(windows)'.dependencies]
-zip = { version = "9.1.2", default-features = false, features = ["deflate"] }
+zip = { version = "9.1.2", default-features = false, features = ["deflate"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls"] }
 
 [target.'cfg(not(windows))'.dependencies]
