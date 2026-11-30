@@ -150,13 +150,24 @@ jobs:
       - name: Test the CUDA worker without a GPU
         shell: pwsh
         run: |
-          # Cargo runs test executables from deps. Windows searches the EXE's
-          # directory before System32, which can also contain onnxruntime.dll.
-          $deps = New-Item -ItemType Directory -Force 'target/release/deps'
-          foreach ($dll in 'onnxruntime.dll', 'sherpa-onnx-c-api.dll') {
-            Copy-Item (Join-Path $env:SHERPA_ONNX_LIB_DIR $dll) $deps.FullName
+          $messages = @(cargo test --locked --release -p notetaker-asr-worker --features cuda --bin notetaker-asr --no-run --message-format=json)
+          if ($LASTEXITCODE -ne 0) {
+            $messages | Write-Output
+            throw 'CUDA worker test build failed'
           }
-          cargo test --locked --release -p notetaker-asr-worker --features cuda --bin notetaker-asr
+          $executables = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'notetaker-asr' -and
+              $_.target.kind -contains 'bin' -and $_.profile.test -and $_.executable
+          } | ForEach-Object { $_.executable })
+          if ($executables.Count -ne 1) { throw 'Expected one CUDA worker test executable from Cargo' }
+          $exe = $executables[0]
+          # Windows searches the EXE's directory before System32, which can contain ONNX Runtime.
+          $testDir = Split-Path -Parent $exe
+          foreach ($dll in 'onnxruntime.dll', 'sherpa-onnx-c-api.dll') {
+            Copy-Item (Join-Path $env:SHERPA_ONNX_LIB_DIR $dll) $testDir
+          }
+          & $exe
+          if ($LASTEXITCODE -ne 0) { throw 'CUDA worker tests failed' }
       - name: Build the CUDA worker
         run: cargo build --locked --release -p notetaker-asr-worker --features cuda
       - name: Stage the CUDA addon

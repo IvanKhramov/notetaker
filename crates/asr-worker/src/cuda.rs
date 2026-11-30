@@ -117,6 +117,19 @@ unsafe fn register(api: &OrtApi, session: *mut ort_sys::OrtSessionOptions) -> Re
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn loads_pinned_onnxruntime_dll() {
+        // SAFETY: ORT owns the API base and the null-terminated version string.
+        let version = unsafe {
+            let base = OrtGetApiBase()
+                .as_ref()
+                .expect("missing ONNX Runtime C API");
+            CStr::from_ptr((base.GetVersionString)()).to_string_lossy()
+        };
+        assert_eq!(version, "1.28.2", "loaded an unexpected ONNX Runtime DLL");
+    }
+
     #[test]
     fn preserves_ort_registration_error() {
         let api = api().unwrap();
