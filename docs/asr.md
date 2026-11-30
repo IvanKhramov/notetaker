@@ -129,50 +129,36 @@ cargo test --release -p notetaker-asr-worker -p notetaker-pipeline -p notetaker-
 
 ## Windows GPU
 
-В 0.10.0 поставляется только CPU-воркер со статическими sherpa-onnx/ORT и MT CRT.
-**GPU (DirectML): недоступно в этой сборке.** Пункт GPU в UI отключён. Авто
-использует CPU, отдельной
-загрузки GPU-addon нет. Явный GPU-режим возвращает понятную ошибку, не выдавая
-CPU-работу за GPU-ускорение.
+CI собирает `notetaker-gpu-addon-windows-x64-cuda13` для замеров на NVIDIA.
+Основной пакет Windows содержит статический CPU-воркер. DirectML недоступен.
 
-Подготовлена общая для app/pipeline схема выбора отдельного
-`notetaker-asr-gpu.exe` рядом с CPU-воркером либо по `NOTETAKER_ASR_GPU_BIN`
-(только Windows). Авто пробует его и при ошибке запуска/загрузки модели
-переходит на CPU с нейтральным уведомлением. При отсутствии addon уведомления
-нет. «Только CPU» никогда не запускает GPU-воркер. Ответ загрузки должен
-подтвердить `provider: directml`; ответ `cpu` считается неудачей GPU-загрузки.
-Это заготовка интеграции для будущего проверенного addon, не готовая GPU-сборка.
+Для замера нужны драйвер NVIDIA с поддержкой CUDA 13, CUDA Toolkit 13.x,
+cuDNN 9.x для CUDA 13 и Microsoft Visual C++ Redistributable x64.
+Добавляем каталоги `bin` CUDA и cuDNN в `PATH`. В них нужны
+`cudart64_13.dll`, `cublas64_13.dll`, `cublasLt64_13.dll`, `cufft64_12.dll`,
+`nvrtc64_13*.dll`, `cudnn64_9.dll` и DLL компонентов cuDNN из той же установки.
+Распаковываем артефакт в `cuda-addon` рядом с `notetaker-asr.exe`.
+DLL из артефакта лежат в `cuda-addon` вместе с `notetaker-asr-gpu.exe`.
 
-Что проверено для sherpa-onnx **v2.0.0**:
+В PowerShell запускаем оба воркера на одной реальной записи (моно WAV):
 
-- В [assets релиза](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.0)
-  нет DirectML-сборок. CPU static-MT-Release-lib: 122 697 732 байта,
-  static-MD-Release-lib: 95 988 855; shared-MT/MD-Release-lib: 7 878 613 /
-  7 270 549 байт. Это размеры сжатых SDK-архивов, не итогового приложения.
-- [DirectML CMake](https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.0/cmake/onnxruntime-win-x64-directml.cmake)
-  требует `BUILD_SHARED_LIBS=ON`, ONNX Runtime DirectML 1.14.1 и DirectML 1.15.0.
-  Нужны отдельные `onnxruntime.dll`, `DirectML.dll` и shared sherpa DLL.
-  Совместимость этого старого ORT с текущими экспортами моделей не проверена.
-  CRT будущего addon тоже нужно закрепить отдельно: MT либо MD с его runtime.
-- Windows CUDA 12/13 + cuDNN 9 + ORT 1.28.2 есть, архивы 597 164 474 /
-  480 352 316 байт. Они требуют соответствующего NVIDIA runtime и не решают
-  задачу Intel/AMD. Cargo feature `cuda` остаётся экспериментальной и не включён
-  в штатной CI/release-сборке.
-- [DirectML EP](https://onnxruntime.ai/docs/execution-providers/DirectML-ExecutionProvider.html)
-  требует DirectX 12 и последовательного исполнения с отключённым memory
-  pattern. [sherpa session.cc](https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.0/sherpa-onnx/csrc/session.cc)
-  умеет откатываться на CPU при ошибке провайдера. Будущему addon нужна реальная
-  проверка EP и графов int8 на Intel/AMD/NVIDIA, а не только успешный load.
+```powershell
+.\notetaker-asr.exe download auto
+.\cuda-addon\notetaker-asr-gpu.exe check-provider cuda
+.\notetaker-asr.exe bench .\recording.wav --model auto --provider cpu --threads 0 --runs 3
+.\cuda-addon\notetaker-asr-gpu.exe bench .\recording.wav --model auto --provider cuda --threads 0 --runs 3
+```
 
-GPU-addon не собирается и не публикуется до этих проверок. Будущий дистрибутив
-следует держать в отдельном `notetaker-gpu-addon-<ver>-windows-x64.zip`, проверять
-SHA-256 до установки в data dir и запускать без зависимости основного пакета
-от его DLL. Нельзя просто подложить другой `onnxruntime.dll` к CPU-бинарнику.
+Сравниваем `load_s` и `RTF` отдельно. Во время CUDA-прогона запускаем
+`nvidia-smi -l 1` в другом окне и проверяем, что
+`notetaker-asr-gpu.exe` появился в списке процессов и занял память GPU.
+С CUDA запускаются GigaAM и Parakeet. Whisper LID, Silero VAD и диаризация
+работают на CPU.
 
-CI и Release запускают `check-asr-providers.ps1`: CPU доступен, DirectML явно
-отклоняется. `package-windows.ps1` сохраняет audit динамического CRT и также
-отклоняет ML DLL imports и случайные GPU DLL в основном payload. Native libs
-продолжают кэшироваться и загружаться существующим `fetch-sherpa-libs.sh`.
+Для проверки через приложение задаём `NOTETAKER_ASR_GPU_BIN` или кладём воркер
+с его DLL рядом с CPU-воркером. Авто использует CPU, если дополнения нет.
+Если дополнение найдено и загрузка CUDA не удалась, Авто переходит на CPU
+с уведомлением. Явный режим «GPU (CUDA)» возвращает ошибку загрузки.
 
 ## macOS CoreML
 

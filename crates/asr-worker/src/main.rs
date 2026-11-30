@@ -2,6 +2,8 @@
 mod bench;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod coreml;
+#[cfg(feature = "cuda")]
+mod cuda;
 mod diarization;
 mod models;
 mod recognizer;
@@ -30,12 +32,12 @@ fn run() -> Result<()> {
         [command, id] if command == "check-model" => models::check(id),
         [command, rest @ ..] if command == "bench" => bench::run(rest),
         [command, provider] if command == "check-provider" => {
-            println!("{}", recognizer::provider_name(parse_provider(provider)?)?);
+            println!("{}", recognizer::check_provider(parse_provider(provider)?)?);
             Ok(())
         }
         [flag] if flag == "--help" || flag == "-h" => {
             eprintln!(
-                "Usage: notetaker-asr [download <auto|gigaam-v3|parakeet-v3|whisper-tiny|silero-vad|diarization> | check-model <model_id> | check-provider <cpu|coreml|directml>]\nbench <wav> [--model auto|gigaam-v3|parakeet-v3] [--provider cpu|coreml|directml] [--threads 0..8] [--runs 1..10]\nWithout arguments: JSON-lines worker on stdin/stdout."
+                "Usage: notetaker-asr [download <auto|gigaam-v3|parakeet-v3|whisper-tiny|silero-vad|diarization> | check-model <model_id> | check-provider <cpu|coreml|cuda|directml>]\nbench <wav> [--model auto|gigaam-v3|parakeet-v3] [--provider cpu|coreml|cuda|directml] [--threads 0..8] [--runs 1..10]\nWithout arguments: JSON-lines worker on stdin/stdout."
             );
             Ok(())
         }
@@ -47,8 +49,9 @@ fn parse_provider(provider: &str) -> Result<Provider> {
     match provider {
         "cpu" => Ok(Provider::Cpu),
         "coreml" => Ok(Provider::Coreml),
+        "cuda" => Ok(Provider::Cuda),
         "directml" => Ok(Provider::Directml),
-        _ => bail!("provider must be cpu, coreml or directml"),
+        _ => bail!("provider must be cpu, coreml, cuda or directml"),
     }
 }
 
@@ -162,6 +165,16 @@ fn serve(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_explicit_providers() {
+        assert_eq!(parse_provider("cpu").unwrap(), Provider::Cpu);
+        assert_eq!(parse_provider("coreml").unwrap(), Provider::Coreml);
+        assert_eq!(parse_provider("cuda").unwrap(), Provider::Cuda);
+        assert_eq!(parse_provider("directml").unwrap(), Provider::Directml);
+        assert!(parse_provider("auto").is_err());
+    }
+
     #[test]
     fn malformed_input_and_missing_model_are_recoverable() {
         let input = b"bad json\n{\"type\":\"transcribe\",\"id\":\"t\",\"input\":{\"type\":\"pcm\",\"data\":{\"samples_f32_16k_mono\":\"\"}},\"channel\":\"mic\",\"offset_ms\":0}\n{\"type\":\"shutdown\"}\n";

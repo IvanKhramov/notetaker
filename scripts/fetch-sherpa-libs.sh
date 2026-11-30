@@ -5,6 +5,11 @@
 set -euo pipefail
 
 version=$(awk '/^name = "sherpa-onnx-sys"$/ {getline; gsub(/"/, "", $3); print $3}' Cargo.lock)
+cuda=false
+if [ "${1:-}" = "--windows-cuda" ]; then
+  test "${RUNNER_OS:-}" = Windows
+  cuda=true
+fi
 case "${RUNNER_OS:-$(uname -s)}" in
   Linux) stem="sherpa-onnx-v${version}-linux-x64-static-lib" ;;
   macOS | Darwin)
@@ -14,11 +19,21 @@ case "${RUNNER_OS:-$(uname -s)}" in
       stem="sherpa-onnx-v${version}-osx-x64-static-lib"
     fi
     ;;
-  Windows) stem="sherpa-onnx-v${version}-win-x64-static-MT-Release-lib" ;;
+  Windows)
+    if "$cuda"; then
+      stem="sherpa-onnx-v${version}-cuda-13.x-cudnn-9.x-onnxruntime1.28.2-win-x64-cuda"
+    else
+      stem="sherpa-onnx-v${version}-win-x64-static-MT-Release-lib"
+    fi
+    ;;
   *) echo "unsupported runner OS" >&2; exit 1 ;;
 esac
 
-root="${SHERPA_LIBS_ROOT:-$HOME/sherpa-onnx-libs}"
+if "$cuda"; then
+  root="${SHERPA_LIBS_ROOT:-$HOME/sherpa-onnx-cuda-libs}"
+else
+  root="${SHERPA_LIBS_ROOT:-$HOME/sherpa-onnx-libs}"
+fi
 lib_dir="$root/$stem/lib"
 if [ ! -d "$lib_dir" ]; then
   mkdir -p "$root"
@@ -31,6 +46,7 @@ if [ ! -d "$lib_dir" ]; then
     sherpa-onnx-v2.0.0-osx-arm64-shared-lib) expected=a28dfdbf62677f712f29116271880a2552c09b6f06b485e6dad64ea56ad9fffe ;;
     sherpa-onnx-v2.0.0-osx-x64-static-lib) expected=a6096bb89cb92e071f5fca4a9a869f7251587b707dd52852adc1a8ad6ace9051 ;;
     sherpa-onnx-v2.0.0-win-x64-static-MT-Release-lib) expected=13cbef1926eea3bc01c8eb59bbfa3806f02f904a76664c215c4e20989866704a ;;
+    sherpa-onnx-v2.0.0-cuda-13.x-cudnn-9.x-onnxruntime1.28.2-win-x64-cuda) expected=9ebf79f814d3c26df501647042cc08383121b473d3a43d22a17c4f35d524b128 ;;
     *) echo "no pinned sha256 for $stem" >&2; rm "$root/$stem.tar.bz2"; exit 1 ;;
   esac
   if command -v sha256sum > /dev/null; then
@@ -43,7 +59,12 @@ if [ ! -d "$lib_dir" ]; then
     rm "$root/$stem.tar.bz2"
     exit 1
   fi
-  tar -xjf "$root/$stem.tar.bz2" -C "$root"
+  if "$cuda"; then
+    # The SDK also contains a second copy of the runtime under bin/.
+    tar -xjf "$root/$stem.tar.bz2" -C "$root" "$stem/lib"
+  else
+    tar -xjf "$root/$stem.tar.bz2" -C "$root"
+  fi
   rm "$root/$stem.tar.bz2"
 fi
 test -d "$lib_dir"

@@ -42,6 +42,15 @@ pub fn provider_name(provider: Provider) -> Result<&'static str> {
     }
 }
 
+pub fn check_provider(provider: Provider) -> Result<&'static str> {
+    let name = provider_name(provider)?;
+    #[cfg(feature = "cuda")]
+    if provider == Provider::Cuda {
+        crate::cuda::check()?;
+    }
+    Ok(name)
+}
+
 fn native_path(path: &Path) -> Result<String> {
     let path = path.to_str().context("sherpa requires UTF-8 model paths")?;
     ensure!(!path.contains('\0'), "NUL in model path");
@@ -50,7 +59,7 @@ fn native_path(path: &Path) -> Result<String> {
 
 impl Recognizer {
     pub fn load(id: &str, provider: Provider, hotwords: &[String], threads: i32) -> Result<Self> {
-        let provider = provider_name(provider)?;
+        let provider = check_provider(provider)?;
         models::check(id)?;
         let root = models::models_dir()?
             .canonicalize()
@@ -491,10 +500,10 @@ mod tests {
         assert_eq!(provider_name(Provider::Auto).unwrap(), "cpu");
         assert_eq!(provider_name(Provider::Cpu).unwrap(), "cpu");
         assert!(provider_name(Provider::Directml).is_err());
-        assert_eq!(
-            provider_name(Provider::Cuda).is_ok(),
-            cfg!(feature = "cuda")
-        );
+        #[cfg(feature = "cuda")]
+        assert_eq!(provider_name(Provider::Cuda).unwrap(), "cuda");
+        #[cfg(not(feature = "cuda"))]
+        assert!(provider_name(Provider::Cuda).is_err());
     }
 
     #[test]

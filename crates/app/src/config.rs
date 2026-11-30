@@ -154,9 +154,10 @@ impl Settings {
                 self.asr_acceleration,
                 notetaker_asr_proto::Provider::Auto
                     | notetaker_asr_proto::Provider::Cpu
+                    | notetaker_asr_proto::Provider::Cuda
                     | notetaker_asr_proto::Provider::Directml
             ),
-            "Ускорение ASR: Авто, Только CPU или GPU (DirectML)"
+            "Ускорение ASR: Авто, Только CPU или GPU (CUDA)"
         );
         ensure!(
             self.retention_days.is_none_or(|days| days <= 36_500),

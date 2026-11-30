@@ -93,7 +93,7 @@ impl AsrConfig {
     }
 
     /// Optional addon workers never affect the portable CPU package. An explicit
-    /// override is useful for testing a separately validated future GPU build.
+    /// override is useful for testing a separate CUDA build.
     pub fn gpu_binary(&self) -> Option<PathBuf> {
         if !cfg!(windows) {
             return None;
@@ -107,7 +107,7 @@ impl AsrConfig {
     }
 
     /// The caller supplies process flags (CREATE_NO_WINDOW in the desktop app).
-    /// Require a DirectML acknowledgement so a CPU worker cannot impersonate GPU.
+    /// The GPU worker must acknowledge CUDA after model load.
     pub fn start_client(
         &self,
         command: impl FnMut(&std::path::Path) -> Command,
@@ -144,17 +144,17 @@ impl AsrConfig {
             Ok(client)
         };
         let mut notice = None;
-        if matches!(self.provider, Provider::Auto | Provider::Directml) {
+        if matches!(self.provider, Provider::Auto | Provider::Cuda) {
             if let Some(gpu) = gpu {
-                match load(&gpu, Provider::Directml, &mut command) {
+                match load(&gpu, Provider::Cuda, &mut command) {
                     Ok(client) => return Ok((client, None)),
-                    Err(error) if self.provider == Provider::Directml => return Err(error),
+                    Err(error) if self.provider == Provider::Cuda => return Err(error),
                     Err(_) => {
                         notice = Some("GPU недоступен. Распознавание продолжится на CPU.".into())
                     }
                 }
-            } else if self.provider == Provider::Directml {
-                anyhow::bail!("GPU (DirectML): недоступно в этой сборке");
+            } else if self.provider == Provider::Cuda {
+                anyhow::bail!("GPU (CUDA): не найден notetaker-asr-gpu.exe");
             }
         }
         let provider = if self.provider == Provider::Auto {
@@ -274,13 +274,17 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    fn worker(path: &Path, provider: &str) {
+    fn worker(path: &Path, requested: &str, actual: &str) {
         std::fs::write(
             path,
             format!(
                 r#"echo '{{"type":"ready","protocol_version":1}}'
 read -r request
-echo '{{"type":"model_loaded","model_id":"auto","provider":"{provider}"}}'
+case "$request" in
+    *'"provider":"{requested}"'*) ;;
+    *) exit 1 ;;
+esac
+echo '{{"type":"model_loaded","model_id":"auto","provider":"{actual}"}}'
 while read -r request; do :; done
 "#
             ),
@@ -299,14 +303,14 @@ while read -r request; do :; done
         let directory = tempfile::tempdir().unwrap();
         let cpu = directory.path().join("cpu.sh");
         let gpu = directory.path().join("gpu.sh");
-        worker(&cpu, "cpu");
+        worker(&cpu, "cpu", "cpu");
         let mut config = AsrConfig::new("auto").unwrap();
         config.binary = cpu;
         config.timeout = Duration::from_secs(5);
         // Missing/unloadable addon, then a worker silently using CPU.
         for silently_cpu in [false, true] {
             if silently_cpu {
-                worker(&gpu, "cpu");
+                worker(&gpu, "cuda", "cpu");
             }
             let (client, notice) = config
                 .start_client_with_gpu(Some(gpu.clone()), shell)
@@ -314,7 +318,10 @@ while read -r request; do :; done
             assert!(notice.unwrap().contains("CPU"));
             drop(client);
         }
-        config.provider = Provider::Directml;
+        let (client, notice) = config.start_client_with_gpu(None, shell).unwrap();
+        assert!(notice.is_none());
+        drop(client);
+        config.provider = Provider::Cuda;
         assert!(config.start_client_with_gpu(Some(gpu), shell).is_err());
         assert!(config.start_client_with_gpu(None, shell).is_err());
     }
@@ -323,9 +330,15 @@ while read -r request; do :; done
     fn cpu_selection_skips_gpu_and_auto_uses_acknowledged_gpu() {
         let directory = tempfile::tempdir().unwrap();
         let gpu = directory.path().join("gpu.sh");
-        worker(&gpu, "directml");
+        worker(&gpu, "cuda", "cuda");
         let mut config = AsrConfig::new("auto").unwrap();
         config.binary = directory.path().join("missing-cpu.sh");
+        let (client, notice) = config
+            .start_client_with_gpu(Some(gpu.clone()), shell)
+            .unwrap();
+        assert!(notice.is_none());
+        drop(client);
+        config.provider = Provider::Cuda;
         let (client, notice) = config
             .start_client_with_gpu(Some(gpu.clone()), shell)
             .unwrap();

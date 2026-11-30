@@ -14,7 +14,7 @@ path = "src/main.rs"
 [features]
 default = []
 # Requires a CUDA-enabled sherpa native library via SHERPA_ONNX_LIB_DIR.
-cuda = ["sherpa-onnx/shared"]
+cuda = ["sherpa-onnx/shared", "dep:ort-sys"]
 
 [dependencies]
 notetaker-runtime = { path = "../runtime" }
@@ -23,6 +23,7 @@ directories = "6"
 hound = "3.5"
 num_cpus = "1.17"
 notetaker-asr-proto = { path = "../asr-proto" }
+ort-sys = { version = "=2.0.0-rc.10", default-features = false, features = ["disable-linking"], optional = true }
 sha2 = "0.10"
 sherpa-onnx = { version = "=2.0.0", default-features = false }
 tempfile = "3"
