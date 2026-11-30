@@ -26,7 +26,7 @@ pub fn provider_name(provider: Provider) -> Result<&'static str> {
         Provider::Coreml => {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             {
-                check_coreml()?;
+                crate::coreml::check()?;
                 Ok("coreml")
             }
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -40,32 +40,6 @@ pub fn provider_name(provider: Provider) -> Result<&'static str> {
             Ok("cuda")
         }
     }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[allow(unsafe_code)]
-fn check_coreml() -> Result<()> {
-    use ort::{AsPointer, session::Session, sys};
-
-    unsafe extern "C" {
-        fn OrtSessionOptionsAppendExecutionProvider_CoreML(
-            options: *mut sys::OrtSessionOptions,
-            flags: u32,
-        ) -> sys::OrtStatusPtr;
-    }
-
-    let mut builder = Session::builder()?;
-    // Sherpa ignores the status of this call. Probe with the same flags before
-    // handing it a model. The builder owns the options and ORT owns the status.
-    // SAFETY: The options pointer is valid and exclusive for the duration of
-    // the call. status_to_result accepts null and releases a non-null status.
-    unsafe {
-        ort::error::status_to_result(OrtSessionOptionsAppendExecutionProvider_CoreML(
-            builder.ptr_mut(),
-            0,
-        ))
-    }
-    .context("cannot register the CoreML execution provider")
 }
 
 fn native_path(path: &Path) -> Result<String> {

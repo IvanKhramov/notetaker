@@ -1,5 +1,7 @@
 //! Isolated speech recognition process. stdout is exclusively JSON lines.
 mod bench;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod coreml;
 mod diarization;
 mod models;
 mod recognizer;

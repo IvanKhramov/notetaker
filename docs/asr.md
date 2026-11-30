@@ -196,6 +196,11 @@ wav=/path/to/recording.wav
 
 Сравниваем `load_s` (загрузка моделей) и `RTF` (время распознавания,
 делённое на длительность записи). В первой строке указан выбранный провайдер.
+Во время обоих прогонов смотрим нагрузку GPU в Activity Monitor через
+[Window → GPU History](https://support.apple.com/guide/activity-monitor/actm9329b315/mac).
+Для GPU и Apple Neural Engine можно использовать
+`sudo powermetrics --samplers gpu_power,ane_power`, если оба sampler есть в
+выводе `powermetrics -h`.
 
 ## Проверки с реальными моделями
 
