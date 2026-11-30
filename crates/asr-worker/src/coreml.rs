@@ -15,6 +15,9 @@ pub fn check() -> Result<()> {
         ) -> sys::OrtStatusPtr;
     }
 
+    // The CoreML registration function logs through ORT's global environment.
+    // Sherpa's Ort::Env takes another reference to the same native environment.
+    ort::environment::get_environment().context("cannot initialize ONNX Runtime environment")?;
     let mut builder = Session::builder().context("cannot create ONNX Runtime session options")?;
     ensure!(
         CoreMLExecutionProvider::default()
