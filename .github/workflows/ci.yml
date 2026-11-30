@@ -150,7 +150,12 @@ jobs:
       - name: Test the CUDA worker without a GPU
         shell: pwsh
         run: |
-          $env:PATH = "$env:SHERPA_ONNX_LIB_DIR;$env:PATH"
+          # Cargo runs test executables from deps. Windows searches the EXE's
+          # directory before System32, which can also contain onnxruntime.dll.
+          $deps = New-Item -ItemType Directory -Force 'target/release/deps'
+          foreach ($dll in 'onnxruntime.dll', 'sherpa-onnx-c-api.dll') {
+            Copy-Item (Join-Path $env:SHERPA_ONNX_LIB_DIR $dll) $deps.FullName
+          }
           cargo test --locked --release -p notetaker-asr-worker --features cuda --bin notetaker-asr
       - name: Build the CUDA worker
         run: cargo build --locked --release -p notetaker-asr-worker --features cuda

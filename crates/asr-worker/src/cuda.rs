@@ -16,9 +16,10 @@ fn api() -> Result<&'static OrtApi> {
         let base = OrtGetApiBase()
             .as_ref()
             .context("missing ONNX Runtime C API")?;
-        (base.GetApi)(ORT_API_VERSION)
-            .as_ref()
-            .context("ONNX Runtime C API version 28 is unavailable")
+        (base.GetApi)(ORT_API_VERSION).as_ref().with_context(|| {
+            let version = CStr::from_ptr((base.GetVersionString)()).to_string_lossy();
+            format!("ONNX Runtime {version} does not support C API version {ORT_API_VERSION}")
+        })
     }
 }
 
