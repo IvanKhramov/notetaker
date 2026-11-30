@@ -100,9 +100,13 @@ $zip = Join-Path $out.FullName $name
 $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
 try {
     foreach ($file in Get-ChildItem $stage -File | Sort-Object Name) {
-        $entry = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-            $archive, $file.FullName, $file.Name, [IO.Compression.CompressionLevel]::Optimal)
+        $entry = $archive.CreateEntry($file.Name, [IO.Compression.CompressionLevel]::Optimal)
         $entry.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+        $source = $file.OpenRead()
+        try {
+            $destination = $entry.Open()
+            try { $source.CopyTo($destination) } finally { $destination.Dispose() }
+        } finally { $source.Dispose() }
     }
 } finally { $archive.Dispose() }
 $size = (Get-Item $zip).Length
