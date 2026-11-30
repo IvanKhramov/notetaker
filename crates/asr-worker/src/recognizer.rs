@@ -20,9 +20,18 @@ pub struct Recognizer {
 
 pub fn provider_name(provider: Provider) -> Result<&'static str> {
     match provider {
-        // Auto deliberately favors portable CPU; explicit CUDA opts into GPU.
+        // Auto resolves to CPU in this worker.
         Provider::Cpu | Provider::Auto => Ok("cpu"),
         Provider::Directml => anyhow::bail!("GPU (DirectML): недоступно в этой сборке"),
+        Provider::Coreml => {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                crate::coreml::check()?;
+                Ok("coreml")
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            anyhow::bail!("GPU (CoreML): доступно только на macOS с Apple Silicon")
+        }
         Provider::Cuda => {
             ensure!(
                 cfg!(feature = "cuda"),
@@ -60,6 +69,7 @@ impl Recognizer {
                     ..Default::default()
                 },
                 num_threads: threads,
+                provider: Some("cpu".into()),
                 ..Default::default()
             };
             let language_id = SpokenLanguageIdentification::create(&config)
@@ -485,6 +495,16 @@ mod tests {
             provider_name(Provider::Cuda).is_ok(),
             cfg!(feature = "cuda")
         );
+    }
+
+    #[test]
+    fn coreml_provider_requires_apple_silicon() {
+        let provider = provider_name(Provider::Coreml);
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert_eq!(provider.unwrap(), "coreml");
+        } else {
+            assert!(provider.unwrap_err().to_string().contains("CoreML"));
+        }
     }
     #[test]
     fn wav_resampling_preserves_duration() {

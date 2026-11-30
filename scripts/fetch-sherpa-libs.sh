@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Download sherpa-onnx prebuilt static libraries outside target/ and export
+# Download sherpa-onnx prebuilt libraries outside target/ and export
 # SHERPA_ONNX_LIB_DIR. rust-cache prunes target/ but restores build-script
 # fingerprints, so relying on sherpa-onnx-sys's own download breaks linking.
 set -euo pipefail
@@ -9,7 +9,7 @@ case "${RUNNER_OS:-$(uname -s)}" in
   Linux) stem="sherpa-onnx-v${version}-linux-x64-static-lib" ;;
   macOS | Darwin)
     if [ "${SHERPA_TARGET_ARCH:-$(uname -m)}" = "arm64" ]; then
-      stem="sherpa-onnx-v${version}-osx-arm64-static-lib"
+      stem="sherpa-onnx-v${version}-osx-arm64-shared-lib"
     else
       stem="sherpa-onnx-v${version}-osx-x64-static-lib"
     fi
@@ -28,7 +28,7 @@ if [ ! -d "$lib_dir" ]; then
   # add the new archive hashes here; an unknown archive is refused.
   case "$stem" in
     sherpa-onnx-v2.0.0-linux-x64-static-lib) expected=d9879a4b8b6abc6ad4168887d7428776c2eb04646b19b744e1307a597555bc17 ;;
-    sherpa-onnx-v2.0.0-osx-arm64-static-lib) expected=5e5bdce1d7fc834857278d8bb26f878de6a55c7085e589ed1e41a00baca643ec ;;
+    sherpa-onnx-v2.0.0-osx-arm64-shared-lib) expected=a28dfdbf62677f712f29116271880a2552c09b6f06b485e6dad64ea56ad9fffe ;;
     sherpa-onnx-v2.0.0-osx-x64-static-lib) expected=a6096bb89cb92e071f5fca4a9a869f7251587b707dd52852adc1a8ad6ace9051 ;;
     sherpa-onnx-v2.0.0-win-x64-static-MT-Release-lib) expected=13cbef1926eea3bc01c8eb59bbfa3806f02f904a76664c215c4e20989866704a ;;
     *) echo "no pinned sha256 for $stem" >&2; rm "$root/$stem.tar.bz2"; exit 1 ;;

@@ -3,12 +3,12 @@ use std::{path::PathBuf, time::Instant};
 use anyhow::{Context, Result, bail, ensure};
 use notetaker_asr_proto::{AudioInput, Provider};
 
-use crate::{recognizer::Recognizer, tuning};
+use crate::{parse_provider, recognizer::Recognizer, tuning};
 
 pub fn run(args: &[String]) -> Result<()> {
     let Some(wav) = args.first() else {
         bail!(
-            "usage: notetaker-asr bench <wav> [--model auto|gigaam-v3|parakeet-v3] [--provider cpu|directml] [--threads 0..8] [--runs 1..10]"
+            "usage: notetaker-asr bench <wav> [--model auto|gigaam-v3|parakeet-v3] [--provider cpu|coreml|directml] [--threads 0..8] [--runs 1..10]"
         );
     };
     let mut model = "gigaam-v3";
@@ -22,13 +22,7 @@ pub fn run(args: &[String]) -> Result<()> {
     for option in args[1..].as_chunks::<2>().0 {
         match option[0].as_str() {
             "--model" => model = &option[1],
-            "--provider" => {
-                provider = match option[1].as_str() {
-                    "cpu" => Provider::Cpu,
-                    "directml" => Provider::Directml,
-                    _ => bail!("provider must be cpu or directml"),
-                }
-            }
+            "--provider" => provider = parse_provider(&option[1])?,
             "--threads" => requested_threads = option[1].parse().context("invalid threads")?,
             "--runs" => runs = option[1].parse::<u32>().context("invalid runs")?,
             other => bail!("unknown benchmark option: {other}"),

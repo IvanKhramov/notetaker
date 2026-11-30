@@ -21,7 +21,8 @@ See [ASR details and GPU investigation](../../docs/asr.md).
 
 `notetaker-asr bench input.wav --model auto --provider cpu --threads 0 --runs 3`
 prints model loading time, pass duration and RTF (excluding load/diarization).
-`check-provider cpu|directml` checks build capabilities without loading models.
+`check-provider cpu|coreml|directml` checks build capabilities without loading
+models. On Apple Silicon, `--provider coreml` enables CoreML for the ASR models.
 
 For explicit `provider: "cuda"`, build with `--features cuda` and point
 `SHERPA_ONNX_LIB_DIR` to a compatible CUDA-enabled sherpa-onnx **shared** native

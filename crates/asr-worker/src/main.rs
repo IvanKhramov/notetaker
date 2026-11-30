@@ -1,5 +1,7 @@
 //! Isolated speech recognition process. stdout is exclusively JSON lines.
 mod bench;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod coreml;
 mod diarization;
 mod models;
 mod recognizer;
@@ -28,21 +30,25 @@ fn run() -> Result<()> {
         [command, id] if command == "check-model" => models::check(id),
         [command, rest @ ..] if command == "bench" => bench::run(rest),
         [command, provider] if command == "check-provider" => {
-            let provider = match provider.as_str() {
-                "cpu" => Provider::Cpu,
-                "directml" => Provider::Directml,
-                _ => bail!("provider must be cpu or directml"),
-            };
-            println!("{}", recognizer::provider_name(provider)?);
+            println!("{}", recognizer::provider_name(parse_provider(provider)?)?);
             Ok(())
         }
         [flag] if flag == "--help" || flag == "-h" => {
             eprintln!(
-                "Usage: notetaker-asr [download <auto|gigaam-v3|parakeet-v3|whisper-tiny|silero-vad|diarization> | check-model <model_id> | check-provider <cpu|directml>]\nbench <wav> [--model auto|gigaam-v3|parakeet-v3] [--provider cpu|directml] [--threads 0..8] [--runs 1..10]\nWithout arguments: JSON-lines worker on stdin/stdout."
+                "Usage: notetaker-asr [download <auto|gigaam-v3|parakeet-v3|whisper-tiny|silero-vad|diarization> | check-model <model_id> | check-provider <cpu|coreml|directml>]\nbench <wav> [--model auto|gigaam-v3|parakeet-v3] [--provider cpu|coreml|directml] [--threads 0..8] [--runs 1..10]\nWithout arguments: JSON-lines worker on stdin/stdout."
             );
             Ok(())
         }
         _ => bail!("usage: notetaker-asr [download <model_id> | check-model <model_id>]"),
+    }
+}
+
+fn parse_provider(provider: &str) -> Result<Provider> {
+    match provider {
+        "cpu" => Ok(Provider::Cpu),
+        "coreml" => Ok(Provider::Coreml),
+        "directml" => Ok(Provider::Directml),
+        _ => bail!("provider must be cpu, coreml or directml"),
     }
 }
 
