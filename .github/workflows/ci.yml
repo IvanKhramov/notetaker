@@ -130,6 +130,84 @@ jobs:
             dist/notetaker-*-macos-arm64.dmg.sha256
           if-no-files-found: error
 
+  windows-cuda:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/sherpa-onnx-cuda-libs
+          key: sherpa-onnx-cuda13-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'scripts/fetch-sherpa-libs.sh', 'scripts/build-onnxruntime-import-lib.ps1') }}
+      - name: Fetch sherpa-onnx CUDA 13 native libraries
+        shell: bash
+        run: ./scripts/fetch-sherpa-libs.sh --windows-cuda
+      - name: Generate ONNX Runtime import library
+        shell: pwsh
+        run: ./scripts/build-onnxruntime-import-lib.ps1
+      - name: Test the CUDA worker without a GPU
+        shell: pwsh
+        run: |
+          $messages = @(cargo test --locked --release -p notetaker-asr-worker --features cuda --bin notetaker-asr --no-run --message-format=json)
+          if ($LASTEXITCODE -ne 0) {
+            $messages | Write-Output
+            throw 'CUDA worker test build failed'
+          }
+          $executables = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'notetaker-asr' -and
+              $_.target.kind -contains 'bin' -and $_.profile.test -and $_.executable
+          } | ForEach-Object { $_.executable })
+          if ($executables.Count -ne 1) { throw 'Expected one CUDA worker test executable from Cargo' }
+          $exe = $executables[0]
+          # Windows searches the EXE's directory before System32, which can contain ONNX Runtime.
+          $testDir = Split-Path -Parent $exe
+          foreach ($dll in 'onnxruntime.dll', 'sherpa-onnx-c-api.dll') {
+            Copy-Item (Join-Path $env:SHERPA_ONNX_LIB_DIR $dll) $testDir
+          }
+          & $exe
+          if ($LASTEXITCODE -ne 0) { throw 'CUDA worker tests failed' }
+      - name: Build the CUDA worker
+        run: cargo build --locked --release -p notetaker-asr-worker --features cuda
+      - name: Stage the CUDA addon
+        shell: pwsh
+        run: |
+          $stage = New-Item -ItemType Directory 'target/cuda-addon'
+          $exe = Join-Path $stage.FullName 'notetaker-asr-gpu.exe'
+          Copy-Item 'target/release/notetaker-asr.exe' $exe
+          foreach ($dll in @(
+            'onnxruntime.dll',
+            'onnxruntime_providers_cuda.dll',
+            'onnxruntime_providers_shared.dll',
+            'sherpa-onnx-c-api.dll',
+            'sherpa-onnx-cxx-api.dll'
+          )) {
+            Copy-Item (Join-Path $env:SHERPA_ONNX_LIB_DIR $dll) $stage.FullName
+          }
+          & $exe check-provider cpu
+          if ($LASTEXITCODE -ne 0) { throw 'The staged CUDA worker failed to start' }
+      - name: Verify CUDA registration reports an error without a GPU
+        shell: pwsh
+        run: |
+          $exe = 'target/cuda-addon/notetaker-asr-gpu.exe'
+          $stderr = Join-Path $env:RUNNER_TEMP 'notetaker-cuda-check.stderr'
+          $PSNativeCommandUseErrorActionPreference = $false
+          & $exe check-provider cuda 2> $stderr
+          $code = $LASTEXITCODE
+          $output = Get-Content -Raw $stderr
+          if ($code -ne 1 -or $output -notmatch '(?is)notetaker-asr: ONNX Runtime CUDA registration failed:\s*.*(?:CUDA|cuDNN)') {
+            throw "Expected a normal CUDA registration error, got exit ${code}: $output"
+          }
+          Write-Output $output
+          exit 0
+      - name: Upload the CUDA addon
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notetaker-gpu-addon-windows-x64-cuda13
+          path: target/cuda-addon
+          if-no-files-found: error
+
   advisories:
     runs-on: ubuntu-latest
     timeout-minutes: 15

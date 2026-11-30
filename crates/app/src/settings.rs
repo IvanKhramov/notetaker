@@ -459,8 +459,8 @@ impl Panel {
                                     crate::theme::select_value(
                                         ui,
                                         &mut settings.asr_acceleration,
-                                        notetaker_asr_proto::Provider::Directml,
-                                        "GPU (DirectML)",
+                                        notetaker_asr_proto::Provider::Cuda,
+                                        "GPU (CUDA)",
                                     );
                                 });
                         });

@@ -8,7 +8,7 @@ use crate::{parse_provider, recognizer::Recognizer, tuning};
 pub fn run(args: &[String]) -> Result<()> {
     let Some(wav) = args.first() else {
         bail!(
-            "usage: notetaker-asr bench <wav> [--model auto|gigaam-v3|parakeet-v3] [--provider cpu|coreml|directml] [--threads 0..8] [--runs 1..10]"
+            "usage: notetaker-asr bench <wav> [--model auto|gigaam-v3|parakeet-v3] [--provider cpu|coreml|cuda|directml] [--threads 0..8] [--runs 1..10]"
         );
     };
     let mut model = "gigaam-v3";
@@ -38,8 +38,9 @@ pub fn run(args: &[String]) -> Result<()> {
     let start = Instant::now();
     let recognizer = Recognizer::load(model, provider, &[], threads)?;
     let load = start.elapsed().as_secs_f64();
+    let provider = format!("{provider:?}").to_ascii_lowercase();
     println!(
-        "model={model} provider={provider:?} threads={threads} audio_s={duration:.3} load_s={load:.3}"
+        "model={model} provider={provider} threads={threads} audio_s={duration:.3} load_s={load:.3}"
     );
     for run in 1..=runs {
         let start = Instant::now();

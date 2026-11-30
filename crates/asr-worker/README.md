@@ -17,20 +17,20 @@ by Whisper language ID, returns optional `lang`, and biases both ASR models with
 hotwords. The protocol version remains 1; older segments omit `lang`.
 `provider: "auto"` in this CPU worker resolves to CPU. Frontends can select a
 separate optional GPU worker. DirectML requests fail explicitly in this build.
-See [ASR details and GPU investigation](../../docs/asr.md).
+See [ASR details and the Windows CUDA benchmark](../../docs/asr.md).
 
 `notetaker-asr bench input.wav --model auto --provider cpu --threads 0 --runs 3`
 prints model loading time, pass duration and RTF (excluding load/diarization).
-`check-provider cpu|coreml|directml` checks build capabilities without loading
+`check-provider cpu|coreml|cuda|directml` checks the selected provider without loading
 models. On Apple Silicon, `--provider coreml` enables CoreML for the ASR models.
 
 For explicit `provider: "cuda"`, build with `--features cuda` and point
 `SHERPA_ONNX_LIB_DIR` to a compatible CUDA-enabled sherpa-onnx **shared** native
 library directory. This feature switches native linking to shared libraries;
 it does not install CUDA. Distribute the native DLLs/shared libraries with the
-worker, and install the matching CUDA/cuDNN runtime. Without that feature,
-`cuda` requests return an error. sherpa may fall back to CPU if its native CUDA
-provider cannot initialize; inspect stderr. GPU execution has not been tested.
+worker, and install the matching CUDA/cuDNN runtime. The worker checks that
+ONNX Runtime can register CUDA before loading the ASR models. Without the
+feature or a working CUDA runtime, `cuda` requests return an error.
 
 Model integration tests are opt-in and serialize model use:
 
