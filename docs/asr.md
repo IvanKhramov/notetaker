@@ -156,8 +156,7 @@ notetaker-asr bench input.wav --model auto --provider cpu --threads 0 --runs 3
 
 Для CoreML используем воркер из `Contents/MacOS/notetaker-asr` внутри
 установленного `.app` с `--provider coreml`. Для CUDA запускаем
-`notetaker-asr-gpu.exe` с `--provider cuda`. CUDA-воркеру нужны драйвер с
-поддержкой CUDA 13 и соответствующие CUDA 13.x, cuDNN 9.x и Visual C++ runtime.
+`notetaker-asr-gpu.exe` из папки установленного рантайма с `--provider cuda`.
 Whisper LID, Silero VAD и диаризация работают на CPU. CoreML получает
 поддерживаемые части графа, остальные операции ONNX Runtime выполняет на CPU.
 
@@ -176,8 +175,9 @@ Notetaker скачивает CUDA-дополнение в фоне. Прогре
 
 `NOTETAKER_ASR_GPU_BIN` задаёт путь к внешнему воркеру. При штатном запуске
 Notetaker сверяет SHA-256 воркера из основного пакета и синхронизирует его
-в папку установленного рантайма. Воркер запускается из папки с DLL. Распознавание GigaAM и Parakeet можно
-запускать на CUDA. Whisper LID, Silero VAD и диаризация работают на CPU.
+в папку установленного рантайма. Воркер запускается из папки с DLL.
+Распознавание GigaAM и Parakeet можно запускать на CUDA. Whisper LID,
+Silero VAD и диаризация работают на CPU.
 DirectML недоступен.
 
 Workflow `GPU addon` дважды собирает ZIP из закреплённых DLL и проверяет,
