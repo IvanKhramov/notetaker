@@ -7,8 +7,9 @@ $importLib = Join-Path $env:SHERPA_ONNX_LIB_DIR 'onnxruntime.lib'
 if (Test-Path $importLib -PathType Leaf) { exit 0 }
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-$dumpbin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' | Select-Object -First 1
-if ($LASTEXITCODE -ne 0 -or -not $dumpbin) { throw 'MSVC x64 dumpbin is required' }
+$tools = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe')
+if ($LASTEXITCODE -ne 0 -or $tools.Count -eq 0) { throw 'MSVC x64 dumpbin is required' }
+$dumpbin = $tools[0]
 $lib = Join-Path (Split-Path $dumpbin -Parent) 'lib.exe'
 $exports = & $dumpbin /nologo /exports $dll
 if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $dll" }
