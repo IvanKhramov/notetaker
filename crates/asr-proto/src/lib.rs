@@ -22,6 +22,7 @@ pub enum Provider {
     #[default]
     Cpu,
     Cuda,
+    Coreml,
     Directml,
     Auto,
 }

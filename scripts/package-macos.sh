@@ -15,6 +15,8 @@ case "${1:-}" in
   --skip-build) skip_build=true ;;
   *) echo 'Usage: scripts/package-macos.sh [--skip-build]' >&2; exit 2 ;;
 esac
+lib_dir=$(cd "${SHERPA_ONNX_LIB_DIR:?Run scripts/fetch-sherpa-libs.sh and set SHERPA_ONNX_LIB_DIR}" && pwd -P)
+export SHERPA_ONNX_LIB_DIR="$lib_dir"
 if [ "$skip_build" = false ]; then
   cargo build --locked --release --target "$target" \
     -p notetaker-app -p notetaker-cli -p notetaker-asr-worker -p notetaker-embed-worker
@@ -27,18 +29,44 @@ mkdir -p "$out"
 staging=$(mktemp -d "${TMPDIR:-/tmp}/notetaker-package.XXXXXX")
 trap 'rm -rf "$staging"' EXIT
 app="$staging/notetaker.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-for binary in notetaker-app notetaker-asr notetaker-embed notetaker; do
-  test -x "$binaries/$binary"
-  lipo "$binaries/$binary" -verify_arch arm64
-  cp "$binaries/$binary" "$app/Contents/MacOS/$binary"
-  # Static sherpa/ORT must not leave machine-specific dylib dependencies behind.
-  if otool -L "$app/Contents/MacOS/$binary" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/System/Library/|/usr/lib/)' > "$staging/dependencies"; then
-    echo "Unexpected non-system dependencies in $binary:" >&2
+frameworks="$app/Contents/Frameworks"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$frameworks"
+
+audit_dependencies() {
+  local file=$1 allowed=$2 dependencies
+  dependencies=$(otool -L "$file")
+  if tail -n +2 <<< "$dependencies" | awk '{print $1}' | grep -Ev "$allowed" > "$staging/dependencies"; then
+    echo "Unexpected dependencies in $file:" >&2
     cat "$staging/dependencies" >&2
     exit 1
   fi
-  codesign --force --sign - "$app/Contents/MacOS/$binary"
+}
+
+system='^(/System/Library/|/usr/lib/)'
+ort='^@rpath/libonnxruntime\.dylib$'
+sherpa='^@rpath/libsherpa-onnx-c-api\.dylib$'
+# The pinned SDK already uses these install names and @loader_path for dylibs.
+for library in libonnxruntime.dylib libsherpa-onnx-c-api.dylib; do
+  cp "$lib_dir/$library" "$frameworks/$library"
+  lipo "$frameworks/$library" -verify_arch arm64
+  audit_dependencies "$frameworks/$library" "$system|$ort|$sherpa"
+  codesign --force --sign - "$frameworks/$library"
+done
+for binary in notetaker-app notetaker-asr notetaker-embed notetaker; do
+  test -x "$binaries/$binary"
+  lipo "$binaries/$binary" -verify_arch arm64
+  file="$app/Contents/MacOS/$binary"
+  cp "$binaries/$binary" "$file"
+  allowed="$system"
+  case "$binary" in
+    notetaker-asr) allowed="$system|$ort|$sherpa" ;;
+    notetaker-embed) allowed="$system|$ort" ;;
+  esac
+  if [ "$binary" = notetaker-asr ] || [ "$binary" = notetaker-embed ]; then
+    install_name_tool -rpath "$lib_dir" @loader_path/../Frameworks "$file"
+  fi
+  audit_dependencies "$file" "$allowed"
+  codesign --force --sign - "$file"
 done
 python3 scripts/generate-icons.py --icns "$app/Contents/Resources/notetaker.icns"
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -70,6 +98,9 @@ PLIST
 plutil -lint "$app/Contents/Info.plist" "$staging/audio.entitlements"
 codesign --force --deep --sign - --entitlements "$staging/audio.entitlements" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
+test "$("$app/Contents/MacOS/notetaker-asr" check-provider cpu)" = cpu
+test "$("$app/Contents/MacOS/notetaker-asr" check-provider coreml)" = coreml
+"$app/Contents/MacOS/notetaker-embed" --help
 for binary in notetaker-app notetaker-asr notetaker-embed notetaker; do
   test -x "$app/Contents/MacOS/$binary"
 done

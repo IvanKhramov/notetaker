@@ -20,9 +20,18 @@ pub struct Recognizer {
 
 pub fn provider_name(provider: Provider) -> Result<&'static str> {
     match provider {
-        // Auto deliberately favors portable CPU; explicit CUDA opts into GPU.
+        // Auto resolves to CPU in this worker.
         Provider::Cpu | Provider::Auto => Ok("cpu"),
         Provider::Directml => anyhow::bail!("GPU (DirectML): недоступно в этой сборке"),
+        Provider::Coreml => {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                check_coreml()?;
+                Ok("coreml")
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            anyhow::bail!("GPU (CoreML): доступно только на macOS с Apple Silicon")
+        }
         Provider::Cuda => {
             ensure!(
                 cfg!(feature = "cuda"),
@@ -31,6 +40,32 @@ pub fn provider_name(provider: Provider) -> Result<&'static str> {
             Ok("cuda")
         }
     }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[allow(unsafe_code)]
+fn check_coreml() -> Result<()> {
+    use ort::{AsPointer, session::Session, sys};
+
+    unsafe extern "C" {
+        fn OrtSessionOptionsAppendExecutionProvider_CoreML(
+            options: *mut sys::OrtSessionOptions,
+            flags: u32,
+        ) -> sys::OrtStatusPtr;
+    }
+
+    let mut builder = Session::builder()?;
+    // Sherpa ignores the status of this call. Probe with the same flags before
+    // handing it a model. The builder owns the options and ORT owns the status.
+    // SAFETY: The options pointer is valid and exclusive for the duration of
+    // the call. status_to_result accepts null and releases a non-null status.
+    unsafe {
+        ort::error::status_to_result(OrtSessionOptionsAppendExecutionProvider_CoreML(
+            builder.ptr_mut(),
+            0,
+        ))
+    }
+    .context("cannot register the CoreML execution provider")
 }
 
 fn native_path(path: &Path) -> Result<String> {
@@ -60,6 +95,7 @@ impl Recognizer {
                     ..Default::default()
                 },
                 num_threads: threads,
+                provider: Some("cpu".into()),
                 ..Default::default()
             };
             let language_id = SpokenLanguageIdentification::create(&config)
@@ -485,6 +521,16 @@ mod tests {
             provider_name(Provider::Cuda).is_ok(),
             cfg!(feature = "cuda")
         );
+    }
+
+    #[test]
+    fn coreml_provider_requires_apple_silicon() {
+        let provider = provider_name(Provider::Coreml);
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert_eq!(provider.unwrap(), "coreml");
+        } else {
+            assert!(provider.unwrap_err().to_string().contains("CoreML"));
+        }
     }
     #[test]
     fn wav_resampling_preserves_duration() {

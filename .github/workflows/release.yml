@@ -144,7 +144,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/sherpa-onnx-libs
-          key: sherpa-onnx-libs-macos-arm64-${{ hashFiles('Cargo.lock') }}
+          key: sherpa-onnx-libs-macos-arm64-${{ hashFiles('Cargo.lock', 'scripts/fetch-sherpa-libs.sh') }}
       - name: Fetch sherpa-onnx native libraries
         run: ./scripts/fetch-sherpa-libs.sh
       - name: Build and package Apple Silicon applications

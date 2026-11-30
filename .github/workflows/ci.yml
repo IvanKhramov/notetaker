@@ -111,11 +111,7 @@ jobs:
 
       - name: Prepare Apple Silicon packaging
         if: runner.os == 'macOS'
-        env:
-          SHERPA_TARGET_ARCH: arm64
-        run: |
-          rustup target add aarch64-apple-darwin
-          ./scripts/fetch-sherpa-libs.sh
+        run: rustup target add aarch64-apple-darwin
       - name: Build macOS applications
         if: runner.os == 'macOS'
         env:

@@ -174,6 +174,29 @@ CI и Release запускают `check-asr-providers.ps1`: CPU доступен
 отклоняет ML DLL imports и случайные GPU DLL в основном payload. Native libs
 продолжают кэшироваться и загружаться существующим `fetch-sherpa-libs.sh`.
 
+## macOS CoreML
+
+На Mac с Apple Silicon провайдер `coreml` доступен для GigaAM и Parakeet.
+Whisper для определения языка, Silero VAD и диаризация работают на CPU.
+Auto выбирает CPU. ONNX Runtime передаёт CoreML поддерживаемые части графа,
+остальные операции выполняются на CPU.
+
+Сравниваем CPU и CoreML на одной записи. В примере приложение установлено
+в `/Applications`, а запись сохранена в моно WAV. Команда `download auto`
+загружает недостающие модели.
+
+```sh
+asr=/Applications/notetaker.app/Contents/MacOS/notetaker-asr
+wav=/path/to/recording.wav
+"$asr" check-provider coreml
+"$asr" download auto
+"$asr" bench "$wav" --model auto --provider cpu --runs 3
+"$asr" bench "$wav" --model auto --provider coreml --runs 3
+```
+
+Сравниваем `load_s` (загрузка моделей) и `RTF` (время распознавания,
+делённое на длительность записи). В первой строке указан выбранный провайдер.
+
 ## Проверки с реальными моделями
 
 ```sh
