@@ -314,3 +314,27 @@ https://huggingface.co/Xenova/multilingual-e5-small
 The model and tokenizer are downloaded separately; they are not installer assets.
 The worker uses ort / ort-sys (MIT OR Apache-2.0), tokenizers (Apache-2.0),
 and the existing static ONNX Runtime CPU SDK (MIT).
+
+## Windows CUDA addon
+
+The separately distributed CUDA addon contains the following unmodified binary
+runtimes for use by the Notetaker CUDA ASR worker. The application source
+licenses do not apply to these runtimes.
+
+- NVIDIA CUDA Toolkit 13.0 redist: CUDA Runtime 13.0.48 (`cudart64_13.dll`),
+  cuBLAS 13.0.0.19 (`cublas64_13.dll`, `cublasLt64_13.dll`) and cuFFT
+  12.0.0.15 (`cufft64_12.dll`). The CUDA Toolkit EULA, Attachment A, lists
+  the Windows runtime libraries and their versioned names as redistributable.
+  See the `LICENSE-NVIDIA-*.txt` files in the addon and the
+  [CUDA Toolkit EULA](https://docs.nvidia.com/cuda/archive/13.0.0/eula/index.html).
+- NVIDIA cuDNN 9.15.1.9 for CUDA 13: `cudnn64_9.dll` and the seven cuDNN
+  component DLLs. The cuDNN supplement, section 2, lists runtime DLLs as
+  distributable. See `LICENSE-NVIDIA-cudnn.txt` and the
+  [cuDNN software license agreement](https://docs.nvidia.com/cudnn/latest/reference/eula/).
+- Microsoft Visual C++ v14 Runtime: `MSVCP140.dll`, `MSVCP140_1.dll`,
+  `VCRUNTIME140.dll` and `VCRUNTIME140_1.dll`. These files are provided
+  unmodified from Visual Studio's REDIST directory for app-local deployment
+  under the Visual Studio Distributable Code terms. The open-source project
+  uses Visual Studio under the applicable Community/Build Tools terms. See
+  [Microsoft's REDIST list](https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution)
+  and [app-local deployment](https://learn.microsoft.com/en-us/cpp/windows/deployment-in-visual-cpp).
