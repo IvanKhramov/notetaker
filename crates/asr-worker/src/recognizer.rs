@@ -8,7 +8,7 @@ use sherpa_onnx::{
 };
 use std::{io::Write, path::Path};
 
-const SAMPLE_RATE: u64 = 16_000;
+pub(crate) const SAMPLE_RATE: u64 = 16_000;
 
 pub struct Recognizer {
     asr: OfflineRecognizer,
@@ -110,6 +110,18 @@ impl Recognizer {
             vad,
             language: (id == models::GIGAAM.id).then_some("ru"),
         })
+    }
+
+    pub(crate) fn decode_calibration(&self, samples: &[f32]) -> Result<()> {
+        for recognizer in std::iter::once(&self.asr).chain(self.english.as_ref()) {
+            let stream = recognizer.create_stream();
+            stream.accept_waveform(SAMPLE_RATE as i32, samples);
+            recognizer.decode(&stream);
+            stream
+                .get_result()
+                .context("recognizer returned no result")?;
+        }
+        Ok(())
     }
 
     pub fn transcribe(

@@ -533,6 +533,11 @@ pub struct AppState {
     pub voices: notetaker_core::VoiceLibrary,
     pub downloading: bool,
     pub quickstart: crate::quickstart::Runtime,
+    asr_calibration: Option<(
+        notetaker_asr_proto::CancellationHandle,
+        std::thread::JoinHandle<()>,
+    )>,
+    asr_calibration_checked: Option<Instant>,
     pub download_messages: VecDeque<String>,
     pub error: Option<String>,
     pub warnings: Vec<String>,
@@ -648,6 +653,8 @@ impl AppState {
             voices: Default::default(),
             downloading: false,
             quickstart: Default::default(),
+            asr_calibration: None,
+            asr_calibration_checked: None,
             download_messages: VecDeque::new(),
             error: None,
             warnings: Vec::new(),
@@ -678,6 +685,18 @@ impl AppState {
         self.send_now(command);
     }
     fn send_now(&mut self, command: Command) {
+        if matches!(
+            &command,
+            Command::Record(_)
+                | Command::Import { .. }
+                | Command::Retranscribe { .. }
+                | Command::RecomputeProsody { .. }
+                | Command::Ktalk(..)
+                | Command::Download(..)
+                | Command::Settings { .. }
+        ) {
+            self.stop_asr_calibration();
+        }
         let selecting_ai = matches!(&command, Command::Ai(action) if matches!(action.operation, crate::ai::Operation::Default | crate::ai::Operation::Save));
         if selecting_ai {
             self.settings_pending = true;
@@ -688,6 +707,87 @@ impl AppState {
             }
             self.error = Some("Фоновый поток завершился; перезапустите приложение".into());
         }
+    }
+
+    fn stop_asr_calibration(&mut self) {
+        if let Some((cancel, job)) = self.asr_calibration.take() {
+            cancel.cancel();
+            let _ = job.join();
+            self.asr_calibration_checked = None;
+        }
+    }
+
+    pub(crate) fn poll_asr_calibration(&mut self, ctx: &eframe::egui::Context) {
+        if !cfg!(any(
+            windows,
+            all(target_os = "macos", target_arch = "aarch64")
+        )) {
+            return;
+        }
+        if self
+            .asr_calibration
+            .as_ref()
+            .is_some_and(|(_, job)| job.is_finished())
+        {
+            self.stop_asr_calibration();
+            self.asr_calibration_checked = Some(Instant::now());
+        }
+        if self.exit_requested
+            || self.recording.busy()
+            || self.ktalk.busy
+            || self.quickstart.probe_busy
+            || self.prosody_running.is_some()
+            || self.documents.values().any(|doc| doc.speaker_ui.busy)
+            || self.enhancing.is_some()
+            || self.semantic_running
+            || self.chat.busy
+            || self.settings_pending
+            || self.downloading
+            || self.settings.asr_acceleration != notetaker_asr_proto::Provider::Auto
+        {
+            self.stop_asr_calibration();
+            return;
+        }
+        if !self.ready || !self.quickstart.models.speech_ready(&self.settings.model) {
+            return;
+        }
+        // The optional Windows worker may arrive while the app is in the tray.
+        let interval = Duration::from_secs(30);
+        let now = Instant::now();
+        let delay = self
+            .asr_calibration_checked
+            .map_or(Duration::ZERO, |checked| {
+                interval.saturating_sub(now.saturating_duration_since(checked))
+            });
+        ctx.request_repaint_after(if delay.is_zero() { interval } else { delay });
+        if self.asr_calibration.is_some() || !delay.is_zero() {
+            return;
+        }
+        self.asr_calibration_checked = Some(now);
+        let Ok(mut config) = notetaker_pipeline::AsrConfig::new(&self.settings.model) else {
+            return;
+        };
+        config.num_threads = self.settings.asr_threads;
+        let Some(calibration) = config
+            .calibration()
+            .filter(|calibration| calibration.needs_measurement())
+        else {
+            return;
+        };
+        let models = self.settings.models_path();
+        let cancel = notetaker_asr_proto::CancellationHandle::default();
+        let task_cancel = cancel.clone();
+        let job = std::thread::spawn(move || {
+            if calibration
+                .run(&config, &models, &task_cancel, worker::background_process)
+                .is_err()
+                && !task_cancel.is_cancelled()
+            {
+                notetaker_runtime::diagnostics::event("ASR calibration failed");
+            }
+            worker::wake_ui();
+        });
+        self.asr_calibration = Some((cancel, job));
     }
     pub fn attach(&mut self, inputs: Vec<crate::attachments::ImageInput>) {
         if inputs.is_empty() || self.settings_pending || self.exit_requested {
@@ -909,6 +1009,7 @@ impl AppState {
         // expected transcript and refuses analysis after a failed/conflicting save.
         self.ktalk_end_undo(&path);
         self.flush();
+        self.stop_asr_calibration();
         let document = self.documents.get_mut(&path).expect("selected document");
         document.speaker_ui.busy = true;
         document.speaker_ui.recalculating = true;
@@ -2056,6 +2157,7 @@ impl AppState {
                 .edit(Instant::now(), false, self.settings_autosave.llm);
         }
         self.exit_requested = true;
+        self.stop_asr_calibration();
         self.shutdown.cancel.cancel();
         self.quickstart.cancel.cancel();
         notetaker_core::embedding::shutdown_workers();

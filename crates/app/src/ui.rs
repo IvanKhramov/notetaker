@@ -3046,6 +3046,7 @@ impl eframe::App for NotetakerApp {
         }
         self.organization.poll(ctx, &mut self.state);
         self.quickstart.tick(&mut self.state);
+        self.state.poll_asr_calibration(ctx);
         if self.maintenance.tick(
             ctx,
             self.state.ready && self.state.settings.check_updates,

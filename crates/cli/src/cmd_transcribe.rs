@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use notetaker_asr_proto::{AsrClient, AudioInput, Provider};
+use notetaker_asr_proto::{AsrClient, AudioInput};
+use notetaker_pipeline::AsrConfig;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -12,14 +13,14 @@ pub struct Args {
 
 pub fn run(args: Args) -> Result<()> {
     let file = args.file.canonicalize().context("cannot open input WAV")?;
-    let binary = worker_binary()?;
-    let mut client = spawn_worker(&binary).with_context(|| {
-        format!(
-            "launch {}; build/install notetaker-asr alongside notetaker",
-            binary.display()
-        )
-    })?;
-    client.load_model(&args.model, Provider::Cpu)?;
+    let settings = notetaker_core::app_config::AppSettings::load()?;
+    let mut asr = AsrConfig::new(args.model)?;
+    asr.provider = settings.asr_acceleration;
+    asr.num_threads = settings.asr_threads;
+    let (mut client, notice) = asr.start_client(|path| std::process::Command::new(path))?;
+    if let Some(notice) = notice {
+        eprintln!("{notice}");
+    }
     for segment in client.transcribe("cli", AudioInput::WavPath(file), "file", 0)? {
         println!(
             "[{} - {}] {}",

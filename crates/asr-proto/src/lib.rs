@@ -27,6 +27,15 @@ pub enum Provider {
     Auto,
 }
 
+/// ORT version pinned by the packaged CoreML and CUDA SDK archives.
+pub const CALIBRATION_ORT_VERSION: &str = "1.28.2";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsrTiming {
+    pub load_us: u64,
+    pub run_us: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum AudioInput {
@@ -59,6 +68,11 @@ impl AudioInput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
+    Measure {
+        model_id: String,
+        provider: Provider,
+        num_threads: u32,
+    },
     LoadModel {
         model_id: String,
         #[serde(default)]
@@ -140,6 +154,9 @@ pub enum Response {
     ModelLoaded {
         model_id: String,
         provider: Provider,
+    },
+    Measured {
+        timing: AsrTiming,
     },
     Segments {
         id: String,

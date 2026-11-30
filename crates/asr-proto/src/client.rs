@@ -128,6 +128,26 @@ impl AsrClient {
         self.cancel.clone()
     }
 
+    pub fn measure(
+        &mut self,
+        model_id: &str,
+        provider: Provider,
+        num_threads: u32,
+    ) -> Result<crate::AsrTiming, ClientError> {
+        self.send(&Request::Measure {
+            model_id: model_id.into(),
+            provider,
+            num_threads,
+        })?;
+        match self.receive()? {
+            Response::Measured { timing } => Ok(timing),
+            Response::Error { message, .. } => Err(ClientError::Worker(message)),
+            response => Err(ClientError::Protocol(format!(
+                "expected measured, got {response:?}"
+            ))),
+        }
+    }
+
     pub fn send(&mut self, request: &Request) -> Result<(), ClientError> {
         let deadline = Instant::now() + self.timeout;
         self.deadline = Some(deadline);

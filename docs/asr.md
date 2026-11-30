@@ -57,10 +57,6 @@ GigaAM в одиночном режиме помечает сегменты `ru`
 segmentation и voice embedding. Настройка передаётся в `load_model.num_threads`;
 старые клиенты без этого поля получают автоматический выбор.
 
-```sh
-notetaker-asr bench input.wav --model auto --provider cpu --threads 0 --runs 3
-```
-
 RTF = время прохода / длительность WAV. Значение меньше 1 означает быстрее
 реального времени. `load_s` выводится отдельно и не входит в RTF; проход
 включает чтение/ресемплинг WAV, VAD, Language ID и декодирование, без диаризации
@@ -127,66 +123,43 @@ cargo test --release -p notetaker-asr-worker -p notetaker-pipeline -p notetaker-
 1,26-1,32 GiB соответственно. Это память всего Linux-воркера, не размер
 установщика. Смена языка внутри уже загруженного Авто не перезагружает модели.
 
-## Windows GPU
+## Авто и калибровка
 
-CI собирает `notetaker-gpu-addon-windows-x64-cuda13` для замеров на NVIDIA.
-Основной пакет Windows содержит статический CPU-воркер. DirectML недоступен.
+В режиме ускорения Auto приложение после установки выбранной модели сравнивает CPU
+и GPU в фоне. На Mac с Apple Silicon проверяется CoreML, на Windows проверяется
+CUDA, если доступен GPU-воркер. Пока результата нет, используется CPU.
+Запись и транскрибация прерывают замер. Явный выбор CPU или GPU действует
+сразу. CLI использует сохранённый результат для той же модели.
 
-Для замера нужны драйвер NVIDIA с поддержкой CUDA 13, CUDA Toolkit 13.x,
-cuDNN 9.x для CUDA 13 и Microsoft Visual C++ Redistributable x64.
-Добавляем каталоги `bin` CUDA и cuDNN в `PATH`. В них нужны
-`cudart64_13.dll`, `cublas64_13.dll`, `cublasLt64_13.dll`, `cufft64_12.dll`,
-`nvrtc64_13*.dll`, `cudnn64_9.dll` и DLL компонентов cuDNN из той же установки.
-Распаковываем артефакт в `cuda-addon` рядом с `notetaker-asr.exe`.
-DLL из артефакта лежат в `cuda-addon` вместе с `notetaker-asr-gpu.exe`.
+Воркер дважды декодирует синтетический сигнал без VAD и определения языка.
+Для одиночной модели это 30 секунд, для модели `auto` это по 15 секунд для
+GigaAM и Parakeet. Один и тот же ненулевой сигнал даёт encoder вход одинаковой
+длины на CPU и GPU. Берём время второго прохода.
 
-В PowerShell запускаем оба воркера на одной реальной записи (моно WAV):
+GPU выбирается, если проход занимает минимум на 15% меньше времени, а загрузка
+модели занимает максимум втрое больше времени, чем на CPU. Ошибка загрузки
+или замера GPU сохраняется как выбор CPU. При сбое загрузки уже выбранного
+GPU приложение продолжает на CPU и показывает уведомление.
 
-```powershell
-.\notetaker-asr.exe download auto
-.\cuda-addon\notetaker-asr-gpu.exe check-provider cuda
-.\notetaker-asr.exe bench .\recording.wav --model auto --provider cpu --threads 0 --runs 3
-.\cuda-addon\notetaker-asr-gpu.exe bench .\recording.wav --model auto --provider cuda --threads 0 --runs 3
-```
+Результат хранится в `asr-calibration` в локальном каталоге данных приложения.
+Ключ содержит версию приложения, ID модели, провайдер и версию ONNX Runtime
+из поставки. Для нового ключа приложение повторяет замер. В журнале строка
+`ASR calibration` содержит времена загрузки и второго прохода и поле `winner`.
 
-Сравниваем `load_s` и `RTF` отдельно. Во время CUDA-прогона запускаем
-`nvidia-smi -l 1` в другом окне и проверяем, что
-`notetaker-asr-gpu.exe` появился в списке процессов и занял память GPU.
-С CUDA запускаются GigaAM и Parakeet. Whisper LID, Silero VAD и диаризация
-работают на CPU.
+### Ручной замер для разработки
 
-Для проверки через приложение задаём `NOTETAKER_ASR_GPU_BIN` или кладём воркер
-с его DLL рядом с CPU-воркером. Авто использует CPU, если дополнения нет.
-Если дополнение найдено и загрузка CUDA не удалась, Авто переходит на CPU
-с уведомлением. Явный режим «GPU (CUDA)» возвращает ошибку загрузки.
-
-## macOS CoreML
-
-На Mac с Apple Silicon провайдер `coreml` доступен для GigaAM и Parakeet.
-Whisper для определения языка, Silero VAD и диаризация работают на CPU.
-Auto выбирает CPU. ONNX Runtime передаёт CoreML поддерживаемые части графа,
-остальные операции выполняются на CPU.
-
-Сравниваем CPU и CoreML на одной записи. В примере приложение установлено
-в `/Applications`, а запись сохранена в моно WAV. Команда `download auto`
-загружает недостающие модели.
+Команда `notetaker-asr bench` измеряет полный ASR-проход на заданном WAV.
 
 ```sh
-asr=/Applications/notetaker.app/Contents/MacOS/notetaker-asr
-wav=/path/to/recording.wav
-"$asr" check-provider coreml
-"$asr" download auto
-"$asr" bench "$wav" --model auto --provider cpu --runs 3
-"$asr" bench "$wav" --model auto --provider coreml --runs 3
+notetaker-asr bench input.wav --model auto --provider cpu --threads 0 --runs 3
 ```
 
-Сравниваем `load_s` (загрузка моделей) и `RTF` (время распознавания,
-делённое на длительность записи). В первой строке указан выбранный провайдер.
-Во время обоих прогонов смотрим нагрузку GPU в Activity Monitor через
-[Window → GPU History](https://support.apple.com/guide/activity-monitor/actm9329b315/mac).
-Для GPU и Apple Neural Engine можно использовать
-`sudo powermetrics --samplers gpu_power,ane_power`, если оба sampler есть в
-выводе `powermetrics -h`.
+Для CoreML используем воркер из `Contents/MacOS/notetaker-asr` внутри
+установленного `.app` с `--provider coreml`. Для CUDA запускаем
+`notetaker-asr-gpu.exe` с `--provider cuda`. CUDA-воркеру нужны драйвер с
+поддержкой CUDA 13 и соответствующие CUDA 13.x, cuDNN 9.x и Visual C++ runtime.
+Whisper LID, Silero VAD и диаризация работают на CPU. CoreML получает
+поддерживаемые части графа, остальные операции ONNX Runtime выполняет на CPU.
 
 ## Проверки с реальными моделями
 

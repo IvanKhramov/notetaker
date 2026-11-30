@@ -1,5 +1,6 @@
 //! Isolated speech recognition process. stdout is exclusively JSON lines.
 mod bench;
+mod calibration;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod coreml;
 #[cfg(feature = "cuda")]
@@ -88,6 +89,15 @@ fn serve(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
         let id = request.id().map(str::to_owned);
         let result: Result<Response> = match request {
             Request::Shutdown => return Ok(()),
+            Request::Measure {
+                model_id,
+                provider,
+                num_threads,
+            } => {
+                recognizer = None;
+                calibration::measure(&model_id, provider, num_threads)
+                    .map(|timing| Response::Measured { timing })
+            }
             Request::LoadModel {
                 model_id,
                 provider,
