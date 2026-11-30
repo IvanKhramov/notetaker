@@ -1,3 +1,6 @@
+#[cfg(any(test, all(windows, feature = "addon-download")))]
+#[path = "gpu_addon.rs"]
+mod gpu_addon;
 #[path = "../../model_download.rs"]
 mod model_download;
 use anyhow::{Context, Result, bail, ensure};
@@ -378,6 +381,10 @@ fn downloads(id: &str) -> Result<Vec<&'static ModelManifest>> {
     })
 }
 pub fn download_plan(id: &str) -> Result<()> {
+    #[cfg(all(windows, feature = "addon-download"))]
+    if id == notetaker_runtime::gpu_addon::ID {
+        return gpu_addon::plan();
+    }
     let root = models_dir()?;
     for model in downloads(id)? {
         let ready = u8::from(installed(&root, model).is_ok());
@@ -389,6 +396,10 @@ pub fn download_plan(id: &str) -> Result<()> {
     Ok(())
 }
 pub fn download(id: &str) -> Result<()> {
+    #[cfg(all(windows, feature = "addon-download"))]
+    if id == notetaker_runtime::gpu_addon::ID {
+        return gpu_addon::download();
+    }
     let root = models_dir()?;
     fs::create_dir_all(&root)?;
     for model in downloads(id)? {

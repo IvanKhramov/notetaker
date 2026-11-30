@@ -25,6 +25,9 @@ function Install-Smoke([string]$Installer, [string]$Phase) {
     foreach ($exe in 'notetaker-app.exe', 'notetaker.exe', 'notetaker-asr.exe', 'unins000.exe') {
         if (-not (Test-Path (Join-Path $install $exe))) { throw "Missing installed $exe" }
     }
+    if ($Phase -ne 'previous' -and -not (Test-Path (Join-Path $install 'notetaker-asr-gpu.exe'))) {
+        throw 'Missing installed notetaker-asr-gpu.exe'
+    }
 }
 function Get-InstalledVersion {
     $version = & (Join-Path $install 'notetaker.exe') --version

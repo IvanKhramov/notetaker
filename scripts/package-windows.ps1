@@ -3,7 +3,8 @@
 param(
     [string]$Version,
     [string]$BinaryDir = 'target/release',
-    [string]$OutputDir = 'target/package'
+    [string]$OutputDir = 'target/package',
+    [string]$GpuBinary = 'target/cuda-worker/release/notetaker-asr.exe'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -26,20 +27,27 @@ try {
     if (-not (Test-Path $vswhere)) { throw 'vswhere is required to verify static CRT linkage' }
     $dumpbin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' | Select-Object -First 1
     if ($LASTEXITCODE -ne 0 -or -not $dumpbin) { throw 'dumpbin is required to verify static CRT linkage' }
-    foreach ($exe in 'notetaker-app.exe', 'notetaker.exe', 'notetaker-asr.exe', 'notetaker-embed.exe') {
-        $dependencies = & $dumpbin /nologo /dependents (Join-Path $BinaryDir $exe) 2>&1 | Out-String
+    $mlDll = '^(?:onnxruntime.*|DirectML|sherpa-onnx.*|cu(?:dart|blas|fft|dnn).*|nvrtc.*)\.dll$'
+    foreach ($exe in 'notetaker-app.exe', 'notetaker.exe', 'notetaker-asr.exe', 'notetaker-embed.exe', 'notetaker-asr-gpu.exe') {
+        $source = if ($exe -eq 'notetaker-asr-gpu.exe') { $GpuBinary } else { Join-Path $BinaryDir $exe }
+        $dependencies = & $dumpbin /nologo /dependents $source 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $exe" }
         if ($dependencies -match '(?im)^\s*(?:vcruntime[^\s]*|msvcp[^\s]*|ucrtbase|api-ms-win-crt-[^\s]*)\.dll\s*$') {
             throw "$exe imports a dynamic CRT: $($Matches[0].Trim())"
         }
-        if ($dependencies -match '(?im)^\s*(?:onnxruntime[^\s]*|DirectML|sherpa-onnx[^\s]*)\.dll\s*$') {
+        $mlImports = @($dependencies -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match $mlDll })
+        if ($exe -eq 'notetaker-asr-gpu.exe') {
+            if ($mlImports.Count -ne 2 -or $mlImports -notcontains 'onnxruntime.dll' -or $mlImports -notcontains 'sherpa-onnx-c-api.dll') {
+                throw "Unexpected ML imports in $exe : $($mlImports -join ', ')"
+            }
+        } elseif ($mlImports.Count -gt 0) {
             throw "$exe imports an optional ML runtime in the CPU package: $($Matches[0].Trim())"
         }
-        if ($exe -ne 'notetaker-embed.exe') { Copy-Item (Join-Path $BinaryDir $exe) $stage.FullName }
+        if ($exe -ne 'notetaker-embed.exe') { Copy-Item $source (Join-Path $stage.FullName $exe) }
     }
     # Optional GPU runtimes must never leak into the portable CPU payload.
     $dlls = @(Get-ChildItem $BinaryDir -Filter '*.dll' -File)
-    if ($dlls | Where-Object Name -Match '^(?:onnxruntime.*|DirectML|sherpa-onnx.*)\.dll$') {
+    if ($dlls | Where-Object Name -Match $mlDll) {
         throw 'Optional ML DLLs found in the CPU binary directory; use a separate addon directory'
     }
     $dlls | Copy-Item -Destination $stage.FullName

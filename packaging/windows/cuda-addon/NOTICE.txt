@@ -1,0 +1,11 @@
+Notetaker CUDA 13 native runtime
+
+ONNX Runtime 1.28.2 is distributed under the MIT license.
+sherpa-onnx 2.0.0 is distributed under the Apache License, Version 2.0.
+
+The CUDA and cuDNN runtime files are distributed for use with Notetaker under
+the respective NVIDIA licenses included in this archive.
+
+The app-local Visual C++ runtime files are unmodified Distributable Code
+from Visual Studio REDIST and are subject to the Microsoft license terms:
+https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution

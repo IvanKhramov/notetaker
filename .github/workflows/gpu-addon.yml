@@ -1,0 +1,77 @@
+name: GPU addon
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/gpu-addon.yml
+      - crates/asr-worker/src/gpu_addon.rs
+      - crates/runtime/src/gpu_addon.rs
+      - packaging/windows/cuda-addon/**
+      - scripts/fetch-sherpa-libs.sh
+      - scripts/package-cuda-addon.ps1
+      - scripts/publish-cuda-addon.ps1
+  workflow_dispatch:
+  push:
+    tags: ['gpu-addon-*']
+
+permissions:
+  contents: read
+
+jobs:
+  windows-cuda:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/sherpa-onnx-cuda-libs
+          key: sherpa-onnx-cuda13-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'scripts/fetch-sherpa-libs.sh', 'scripts/build-onnxruntime-import-lib.ps1') }}
+      - name: Fetch sherpa-onnx CUDA 13 native libraries
+        shell: bash
+        run: ./scripts/fetch-sherpa-libs.sh --windows-cuda
+      - name: Stage native runtime DLLs
+        shell: pwsh
+        run: |
+          $stage = New-Item -ItemType Directory 'target/cuda-addon'
+          foreach ($dll in @(
+            'onnxruntime.dll',
+            'onnxruntime_providers_cuda.dll',
+            'onnxruntime_providers_shared.dll',
+            'sherpa-onnx-c-api.dll',
+            'sherpa-onnx-cxx-api.dll'
+          )) {
+            Copy-Item (Join-Path $env:SHERPA_ONNX_LIB_DIR $dll) $stage.FullName
+          }
+      - name: Package and reproduce the native runtime ZIP
+        shell: pwsh
+        run: ./scripts/package-cuda-addon.ps1
+      - name: Verify the app pin
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: ./scripts/publish-cuda-addon.ps1 -VerifyOnly
+      - name: Upload the CUDA addon
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notetaker-gpu-addon-windows-x64-cuda13
+          path: target/cuda-release
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/gpu-addon-')
+    needs: windows-cuda
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: notetaker-gpu-addon-windows-x64-cuda13
+          path: target/cuda-release
+      - name: Verify the app pin and publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/publish-cuda-addon.ps1

@@ -156,10 +156,34 @@ notetaker-asr bench input.wav --model auto --provider cpu --threads 0 --runs 3
 
 Для CoreML используем воркер из `Contents/MacOS/notetaker-asr` внутри
 установленного `.app` с `--provider coreml`. Для CUDA запускаем
-`notetaker-asr-gpu.exe` с `--provider cuda`. CUDA-воркеру нужны драйвер с
-поддержкой CUDA 13 и соответствующие CUDA 13.x, cuDNN 9.x и Visual C++ runtime.
+`notetaker-asr-gpu.exe` из папки установленного рантайма с `--provider cuda`.
 Whisper LID, Silero VAD и диаризация работают на CPU. CoreML получает
 поддерживаемые части графа, остальные операции ONNX Runtime выполняет на CPU.
+
+## Windows GPU
+
+Если Windows видит видеокарту NVIDIA с драйвером серии R580 или новее,
+Notetaker скачивает CUDA-дополнение в фоне. Прогресс и ошибки видны рядом
+со статусом моделей. Загрузка приостанавливается на время записи и
+продолжается с того же места. На остальных машинах загрузка не запускается.
+
+В ZIP входят ONNX Runtime для CUDA 13, sherpa-onnx, CUDA и cuDNN DLL
+и Visual C++ Runtime. Воркер входит в основной Windows-пакет и обновляется
+вместе с приложением. Драйвера NVIDIA достаточно, CUDA Toolkit и cuDNN
+вручную устанавливать не нужно. После проверки размера и SHA-256 приложение
+атомарно устанавливает дополнение в `gpu-addon/cuda13-v1/` в папке данных.
+
+`NOTETAKER_ASR_GPU_BIN` задаёт путь к внешнему воркеру. При штатном запуске
+Notetaker сверяет SHA-256 воркера из основного пакета и синхронизирует его
+в папку установленного рантайма. Воркер запускается из папки с DLL.
+Распознавание GigaAM и Parakeet можно запускать на CUDA. Whisper LID,
+Silero VAD и диаризация работают на CPU.
+DirectML недоступен.
+
+Workflow `GPU addon` дважды собирает ZIP из закреплённых DLL и проверяет,
+что SHA-256 совпадает. Тег `gpu-addon-cuda13-v1` запускает публикацию после
+проверки размера и SHA-256 по константам загрузчика. Релиз дополнения
+публикуется с `--latest=false`, чтобы `/releases/latest` указывал на приложение.
 
 ## Проверки с реальными моделями
 

@@ -5,6 +5,7 @@ use crate::{
     worker::{self, Command},
 };
 use eframe::egui;
+use notetaker_runtime::gpu_addon::ID as GPU_ADDON;
 use std::{
     process::Stdio,
     sync::mpsc::{self, Receiver},
@@ -28,6 +29,7 @@ pub struct Models {
     pub diarization: Status,
     pub semantic: Status,
     pub local_llm: Status,
+    pub gpu_addon: Option<Status>,
 }
 impl Models {
     pub fn get(&self, model: &str) -> &Status {
@@ -175,6 +177,7 @@ impl Transfer {
                 "diarization" => "разделение собеседников",
                 "semantic" => "поиск по смыслу",
                 "local-llm" => "локальный AI",
+                GPU_ADDON => "дополнение NVIDIA CUDA",
                 _ => "модель распознавания речи",
             },
         };
@@ -224,7 +227,7 @@ pub struct Runtime {
 }
 
 pub fn optional(model: &str) -> bool {
-    matches!(model, "diarization" | "semantic" | "local-llm")
+    matches!(model, "diarization" | "semantic" | "local-llm" | GPU_ADDON)
 }
 fn next_download(state: &AppState) -> Option<String> {
     let models = &state.quickstart.models;
@@ -250,7 +253,7 @@ fn next_download(state: &AppState) -> Option<String> {
     {
         return Some("local-llm".into());
     }
-    None
+    (models.gpu_addon == Some(Status::Missing)).then(|| GPU_ADDON.into())
 }
 pub fn auto_download(state: &mut AppState) {
     if !state.ready
@@ -286,6 +289,9 @@ pub fn auto_download(state: &mut AppState) {
             return;
         }
         state.quickstart.retry_at = None;
+        if model == GPU_ADDON {
+            state.quickstart.optional_errors.remove(GPU_ADDON);
+        }
         state.download(model);
     } else if state
         .quickstart
@@ -352,6 +358,20 @@ pub fn check_models() -> Models {
             Status::Missing
         },
         local_llm: check_speech("local-llm"),
+        #[cfg(windows)]
+        gpu_addon: notetaker_runtime::gpu_addon::eligible().then(|| {
+            if std::env::var_os("NOTETAKER_ASR_GPU_BIN").is_some()
+                || notetaker_runtime::gpu_addon::directory()
+                    .as_deref()
+                    .is_some_and(notetaker_runtime::gpu_addon::is_installed)
+            {
+                Status::Ready
+            } else {
+                Status::Missing
+            }
+        }),
+        #[cfg(not(windows))]
+        gpu_addon: None,
     }
 }
 /// Shared phase and per-file byte progress for welcome, library and storage.
@@ -457,7 +477,7 @@ pub fn optional_download_status(ui: &mut egui::Ui, state: &mut AppState) {
     {
         transfer_status(ui, state);
     }
-    for model in ["diarization", "semantic", "local-llm"] {
+    for model in ["diarization", "semantic", "local-llm", GPU_ADDON] {
         if let Some(error) = state.quickstart.optional_errors.get(model).cloned() {
             ui.horizontal(|ui| {
                 if theme::button(ui, "Повторить", theme::ButtonStyle::Ghost).clicked() {
@@ -471,6 +491,7 @@ pub fn optional_download_status(ui: &mut egui::Ui, state: &mut AppState) {
                             match model {
                                 "semantic" => "Поиск по смыслу",
                                 "local-llm" => "Локальный AI",
+                                GPU_ADDON => "Дополнение NVIDIA CUDA",
                                 _ => "Разделение собеседников",
                             }
                         ))
@@ -1037,6 +1058,32 @@ mod required_models_tests {
         assert!(state.can_prepare_recording());
         assert!(state.quickstart.download_error.is_none());
         assert!(state.quickstart.optional_errors.contains_key("semantic"));
+    }
+    #[test]
+    fn cuda_addon_download_starts_when_eligible_and_pauses_for_recording() {
+        let (mut state, commands, _events) = crate::test_ui::state();
+        state.ready = true;
+        state.settings.diarize = false;
+        state.settings.voice_library = false;
+        state
+            .quickstart
+            .models
+            .set(&state.settings.model, Status::Ready);
+        state
+            .quickstart
+            .models
+            .set(&state.record_model, Status::Ready);
+        auto_download(&mut state);
+        assert!(commands.try_recv().is_err());
+        state.quickstart.models.gpu_addon = Some(Status::Missing);
+        auto_download(&mut state);
+        let Command::Download(id, cancel) = commands.try_recv().unwrap() else {
+            panic!("CUDA addon download was not started");
+        };
+        assert_eq!(id, GPU_ADDON);
+        state.start_recording();
+        assert!(cancel.is_cancelled());
+        assert!(matches!(commands.try_recv().unwrap(), Command::Record(_)));
     }
     #[test]
     fn installed_file_markers_update_only_the_required_counter() {

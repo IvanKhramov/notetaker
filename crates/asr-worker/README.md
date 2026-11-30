@@ -24,7 +24,7 @@ prints model loading time, pass duration and RTF (excluding load/diarization).
 `check-provider cpu|coreml|cuda|directml` checks the selected provider without loading
 models. On Apple Silicon, `--provider coreml` enables CoreML for the ASR models.
 
-For explicit `provider: "cuda"`, build with `--features cuda` and point
+For explicit `provider: "cuda"`, build with `--no-default-features --features cuda` and point
 `SHERPA_ONNX_LIB_DIR` to a compatible CUDA-enabled sherpa-onnx **shared** native
 library directory. This feature switches native linking to shared libraries;
 it does not install CUDA. Distribute the native DLLs/shared libraries with the
