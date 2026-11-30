@@ -176,6 +176,20 @@ jobs:
           }
           & $exe check-provider cpu
           if ($LASTEXITCODE -ne 0) { throw 'The staged CUDA worker failed to start' }
+      - name: Verify CUDA registration reports an error without a GPU
+        shell: pwsh
+        run: |
+          $exe = 'target/cuda-addon/notetaker-asr-gpu.exe'
+          $stderr = Join-Path $env:RUNNER_TEMP 'notetaker-cuda-check.stderr'
+          $PSNativeCommandUseErrorActionPreference = $false
+          & $exe check-provider cuda 2> $stderr
+          $code = $LASTEXITCODE
+          $output = Get-Content -Raw $stderr
+          if ($code -ne 1 -or $output -notmatch '(?is)notetaker-asr: ONNX Runtime CUDA registration failed:\s*.*(?:CUDA|cuDNN)') {
+            throw "Expected a normal CUDA registration error, got exit ${code}: $output"
+          }
+          Write-Output $output
+          exit 0
       - name: Upload the CUDA addon
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

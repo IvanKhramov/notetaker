@@ -4,7 +4,7 @@
 use std::{ffi::CStr, ptr};
 
 use anyhow::{Context, Result, ensure};
-use ort_sys::{OrtApi, OrtGetApiBase, OrtStatusPtr};
+use ort_sys::{OrtApi, OrtEnv, OrtGetApiBase, OrtLoggingLevel, OrtStatusPtr};
 
 // ORT 1.28 retains the C ABI prefix described by our existing ort-sys bindings.
 const ORT_API_VERSION: u32 = 28;
@@ -41,6 +41,33 @@ unsafe fn status(api: &OrtApi, status: OrtStatusPtr) -> Result<()> {
 
 pub fn check() -> Result<()> {
     let api = api()?;
+    let env = create_env(api)?;
+    // SAFETY: env is live until registration has finished, including error paths.
+    unsafe {
+        let result = check_registration(api);
+        (api.ReleaseEnv)(env);
+        result
+    }
+}
+
+fn create_env(api: &OrtApi) -> Result<*mut OrtEnv> {
+    let mut env = ptr::null_mut();
+    // SAFETY: The log ID is a static C string and ORT initializes env on success.
+    unsafe {
+        status(
+            api,
+            (api.CreateEnv)(
+                OrtLoggingLevel::ORT_LOGGING_LEVEL_WARNING,
+                c"notetaker-cuda-check".as_ptr(),
+                &mut env,
+            ),
+        )
+        .context("cannot initialize the ONNX Runtime environment")?;
+    }
+    Ok(env)
+}
+
+unsafe fn check_registration(api: &OrtApi) -> Result<()> {
     // SAFETY: The out pointers are initialized by ORT on success. The provider
     // strings are borrowed until their list is released. Both options handles
     // are released even if configuration or registration fails.
@@ -102,5 +129,22 @@ mod tests {
             status(api, error).unwrap_err()
         };
         assert_eq!(error.to_string(), "cudnn64_9.dll could not be loaded");
+    }
+
+    #[test]
+    fn ort_environment_can_be_shared_and_recreated() {
+        let api = api().unwrap();
+        let first = create_env(api).unwrap();
+        let second = create_env(api).unwrap();
+        // SAFETY: Each successful CreateEnv call owns one reference, even
+        // when both calls return the same pointer.
+        unsafe {
+            (api.ReleaseEnv)(first);
+            (api.ReleaseEnv)(second);
+        }
+        assert_eq!(first, second);
+        let next = create_env(api).unwrap();
+        // SAFETY: next owns a reference from CreateEnv.
+        unsafe { (api.ReleaseEnv)(next) };
     }
 }
