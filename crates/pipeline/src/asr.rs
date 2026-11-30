@@ -4,6 +4,8 @@ use anyhow::{Context, Result, ensure};
 use notetaker_asr_proto::{AsrClient, AudioInput, Provider, Segment};
 use notetaker_capture::Channel;
 
+use crate::AsrCalibration;
+
 /// `start` must dispose of any old worker before starting its replacement.
 /// Results already include `offset_ms`, just like the wire protocol.
 pub trait Asr: Send + 'static {
@@ -112,12 +114,39 @@ impl AsrConfig {
         &self,
         command: impl FnMut(&std::path::Path) -> Command,
     ) -> Result<(AsrClient, Option<String>)> {
-        self.start_client_with_gpu(self.gpu_binary(), command)
+        let gpu = self.gpu_binary();
+        let calibration = self.calibration_with_gpu(gpu.clone());
+        self.start_client_with_gpu(gpu, calibration.as_ref(), command)
+    }
+
+    pub fn calibration(&self) -> Option<AsrCalibration> {
+        self.calibration_with_gpu(self.gpu_binary())
+    }
+
+    fn calibration_with_gpu(&self, gpu: Option<PathBuf>) -> Option<AsrCalibration> {
+        if self.provider != Provider::Auto
+            || !matches!(self.model.as_str(), "auto" | "gigaam-v3" | "parakeet-v3")
+        {
+            return None;
+        }
+        let (binary, provider) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            (self.binary.clone(), Provider::Coreml)
+        } else {
+            (gpu?, Provider::Cuda)
+        };
+        let dirs = directories::ProjectDirs::from("", "", "notetaker")?;
+        Some(AsrCalibration::new(
+            &dirs.data_local_dir().join("asr-calibration"),
+            &self.model,
+            binary,
+            provider,
+        ))
     }
 
     fn start_client_with_gpu(
         &self,
         gpu: Option<PathBuf>,
+        calibration: Option<&AsrCalibration>,
         mut command: impl FnMut(&std::path::Path) -> Command,
     ) -> Result<(AsrClient, Option<String>)> {
         let load = |path: &std::path::Path,
@@ -144,17 +173,16 @@ impl AsrConfig {
             Ok(client)
         };
         let mut notice = None;
-        if matches!(self.provider, Provider::Auto | Provider::Cuda) {
-            if let Some(gpu) = gpu {
-                match load(&gpu, Provider::Cuda, &mut command) {
-                    Ok(client) => return Ok((client, None)),
-                    Err(error) if self.provider == Provider::Cuda => return Err(error),
-                    Err(_) => {
-                        notice = Some("GPU недоступен. Распознавание продолжится на CPU.".into())
-                    }
-                }
-            } else if self.provider == Provider::Cuda {
-                anyhow::bail!("GPU (CUDA): не найден notetaker-asr-gpu.exe");
+        if self.provider == Provider::Cuda {
+            let gpu = gpu.context("GPU (CUDA): не найден notetaker-asr-gpu.exe")?;
+            return Ok((load(&gpu, Provider::Cuda, &mut command)?, None));
+        }
+        if self.provider == Provider::Auto
+            && let Some(calibration) = calibration.filter(|result| result.cached() == Some(true))
+        {
+            match load(&calibration.binary, calibration.provider, &mut command) {
+                Ok(client) => return Ok((client, None)),
+                Err(_) => notice = Some("GPU недоступен. Распознавание продолжится на CPU.".into()),
             }
         }
         let provider = if self.provider == Provider::Auto {
@@ -298,6 +326,15 @@ while read -r request; do :; done
         command
     }
 
+    fn calibrated_gpu(root: &Path, path: &Path) -> AsrCalibration {
+        let result = AsrCalibration::new(root, "auto", path.into(), Provider::Cuda);
+        result.seed(Some(notetaker_asr_proto::AsrTiming {
+            load_us: 90,
+            run_us: 80,
+        }));
+        result
+    }
+
     #[test]
     fn auto_falls_back_after_gpu_load_failure_or_cpu_acknowledgement() {
         let directory = tempfile::tempdir().unwrap();
@@ -307,44 +344,73 @@ while read -r request; do :; done
         let mut config = AsrConfig::new("auto").unwrap();
         config.binary = cpu;
         config.timeout = Duration::from_secs(5);
+        let calibration = calibrated_gpu(directory.path(), &gpu);
         // Missing/unloadable addon, then a worker silently using CPU.
         for silently_cpu in [false, true] {
             if silently_cpu {
                 worker(&gpu, "cuda", "cpu");
             }
             let (client, notice) = config
-                .start_client_with_gpu(Some(gpu.clone()), shell)
+                .start_client_with_gpu(Some(gpu.clone()), Some(&calibration), shell)
                 .unwrap();
             assert!(notice.unwrap().contains("CPU"));
             drop(client);
         }
-        let (client, notice) = config.start_client_with_gpu(None, shell).unwrap();
+        let (client, notice) = config.start_client_with_gpu(None, None, shell).unwrap();
         assert!(notice.is_none());
         drop(client);
         config.provider = Provider::Cuda;
-        assert!(config.start_client_with_gpu(Some(gpu), shell).is_err());
-        assert!(config.start_client_with_gpu(None, shell).is_err());
+        assert!(
+            config
+                .start_client_with_gpu(Some(gpu), None, shell)
+                .is_err()
+        );
+        assert!(config.start_client_with_gpu(None, None, shell).is_err());
     }
 
     #[test]
     fn cpu_selection_skips_gpu_and_auto_uses_acknowledged_gpu() {
         let directory = tempfile::tempdir().unwrap();
         let gpu = directory.path().join("gpu.sh");
-        worker(&gpu, "cuda", "cuda");
         let mut config = AsrConfig::new("auto").unwrap();
+        let cpu = directory.path().join("cpu.sh");
+        worker(&cpu, "cpu", "cpu");
+        config.binary = cpu;
+        let no_result = AsrCalibration::new(directory.path(), "auto", gpu.clone(), Provider::Cuda);
+        assert!(
+            config
+                .start_client_with_gpu(Some(gpu.clone()), Some(&no_result), shell)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        no_result.seed(None);
+        assert!(
+            config
+                .start_client_with_gpu(Some(gpu.clone()), Some(&no_result), shell)
+                .unwrap()
+                .1
+                .is_none()
+        );
         config.binary = directory.path().join("missing-cpu.sh");
+        worker(&gpu, "cuda", "cuda");
+        let calibration = calibrated_gpu(directory.path(), &gpu);
         let (client, notice) = config
-            .start_client_with_gpu(Some(gpu.clone()), shell)
+            .start_client_with_gpu(Some(gpu.clone()), Some(&calibration), shell)
             .unwrap();
         assert!(notice.is_none());
         drop(client);
         config.provider = Provider::Cuda;
         let (client, notice) = config
-            .start_client_with_gpu(Some(gpu.clone()), shell)
+            .start_client_with_gpu(Some(gpu.clone()), None, shell)
             .unwrap();
         assert!(notice.is_none());
         drop(client);
         config.provider = Provider::Cpu;
-        assert!(config.start_client_with_gpu(Some(gpu), shell).is_err());
+        assert!(
+            config
+                .start_client_with_gpu(Some(gpu), Some(&calibration), shell)
+                .is_err()
+        );
     }
 }

@@ -1,5 +1,6 @@
 //! Recording continues independently of the single, sequential ASR worker.
 mod asr;
+mod asr_calibration;
 mod diarization;
 mod voices;
 pub use diarization::{DiarizationConfig, rediarize};
@@ -21,5 +22,6 @@ pub mod live_speakers;
 mod session;
 
 pub use asr::{Asr, AsrConfig, WorkerAsr};
+pub use asr_calibration::AsrCalibration;
 pub use audio::ChunkConfig;
 pub use session::{PipelineEvent, RecordingConfig, RecordingSession, StopHandle};
