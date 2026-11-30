@@ -1,10 +1,11 @@
 //! Shared location of the independently versioned Windows CUDA worker.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const ID: &str = "gpu-addon";
 pub const VERSION: &str = "cuda13-v1";
 pub const BINARY: &str = "notetaker-asr-gpu.exe";
+pub const MANIFEST: &str = "manifest.json";
 
 pub fn directory() -> Option<PathBuf> {
     Some(
@@ -13,6 +14,13 @@ pub fn directory() -> Option<PathBuf> {
             .join(ID)
             .join(VERSION),
     )
+}
+
+pub fn is_installed(path: &Path) -> bool {
+    path.join(MANIFEST).is_file()
+        && ["onnxruntime.dll", "sherpa-onnx-c-api.dll"]
+            .into_iter()
+            .all(|name| path.join(name).is_file())
 }
 
 #[cfg(any(windows, test))]

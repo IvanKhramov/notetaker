@@ -55,6 +55,23 @@ jobs:
       - name: Build Windows applications
         if: runner.os == 'Windows'
         run: cargo build --locked --release -p notetaker-cli -p notetaker-asr-worker -p notetaker-embed-worker -p notetaker-app -j 2
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os == 'Windows'
+        with:
+          path: ~/sherpa-onnx-cuda-libs
+          key: sherpa-onnx-cuda13-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'scripts/fetch-sherpa-libs.sh', 'scripts/build-onnxruntime-import-lib.ps1') }}
+      - name: Fetch the CUDA worker SDK
+        if: runner.os == 'Windows'
+        shell: bash
+        run: ./scripts/fetch-sherpa-libs.sh --windows-cuda
+      - name: Generate ONNX Runtime import library
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/build-onnxruntime-import-lib.ps1
+      - name: Build the bundled CUDA worker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/build-windows-cuda-worker.ps1 -Test
       - name: Verify portable ASR providers
         if: runner.os == 'Windows'
         shell: pwsh

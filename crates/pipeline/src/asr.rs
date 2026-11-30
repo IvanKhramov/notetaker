@@ -1,4 +1,11 @@
-use std::{path::PathBuf, process::Command, time::Duration};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+use sha2::{Digest, Sha256};
 
 use anyhow::{Context, Result, ensure};
 use notetaker_asr_proto::{AsrClient, AudioInput, Provider, Segment};
@@ -102,7 +109,11 @@ impl AsrConfig {
         }
         resolve_gpu_binary(
             std::env::var_os("NOTETAKER_ASR_GPU_BIN").map(PathBuf::from),
-            &self.binary,
+            || {
+                notetaker_runtime::paths::executable()
+                    .ok()
+                    .map(|exe| exe.with_file_name(notetaker_runtime::gpu_addon::BINARY))
+            },
             notetaker_runtime::gpu_addon::directory(),
         )
     }
@@ -195,45 +206,86 @@ impl AsrConfig {
 
 fn resolve_gpu_binary(
     override_path: Option<PathBuf>,
-    cpu: &std::path::Path,
+    bundled: impl FnOnce() -> Option<PathBuf>,
     addon: Option<PathBuf>,
 ) -> Option<PathBuf> {
-    let name = notetaker_runtime::gpu_addon::BINARY;
     override_path.or_else(|| {
-        let sibling = cpu.with_file_name(name);
-        [Some(sibling), addon.map(|path| path.join(name))]
-            .into_iter()
-            .flatten()
-            .find(|path| path.is_file())
+        let addon = addon.filter(|path| notetaker_runtime::gpu_addon::is_installed(path))?;
+        sync_gpu_binary(&bundled()?, &addon).ok()
     })
+}
+
+fn sync_gpu_binary(source: &Path, addon: &Path) -> Result<PathBuf> {
+    let target = addon.join(notetaker_runtime::gpu_addon::BINARY);
+    let _lock = notetaker_runtime::file_lock::exclusive(
+        &addon.join(".worker.lock"),
+        Duration::from_secs(5),
+    )?;
+    fn checksum(path: &Path) -> std::io::Result<sha2::digest::Output<Sha256>> {
+        let mut hash = Sha256::new();
+        std::io::copy(&mut File::open(path)?, &mut hash)?;
+        Ok(hash.finalize())
+    }
+    let expected = checksum(source)?;
+    match checksum(&target) {
+        Ok(installed) if installed == expected => return Ok(target),
+        Ok(_) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // A mapped executable denies a write handle. Persist also
+                // refuses to replace it if a worker starts after this check.
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .share_mode(0)
+                    .open(&target)?;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(addon)?;
+    std::io::copy(&mut File::open(source)?, &mut staged)?;
+    staged.as_file().sync_all()?;
+    ensure!(
+        checksum(staged.path())? == expected,
+        "bundled CUDA worker changed during synchronization"
+    );
+    staged.persist(&target).map_err(|error| error.error)?;
+    Ok(target)
 }
 
 #[cfg(test)]
 #[test]
-fn gpu_binary_prefers_override_then_sibling_then_addon() {
+fn gpu_binary_uses_override_or_synchronizes_the_bundled_worker() {
+    use notetaker_runtime::gpu_addon::{BINARY, MANIFEST};
     let root = tempfile::tempdir().unwrap();
-    let cpu = root.path().join("notetaker-asr.exe");
-    let installed = root.path().join("addon");
-    let name = notetaker_runtime::gpu_addon::BINARY;
-    let addon = installed.join(name);
-    let sibling = cpu.with_file_name(name);
+    let source = root.path().join(BINARY);
+    let addon = root.path().join("addon");
+    let target = addon.join(BINARY);
     let override_path = root.path().join("custom.exe");
-    assert_eq!(resolve_gpu_binary(None, &cpu, None), None);
-    std::fs::create_dir(&installed).unwrap();
-    std::fs::write(&addon, []).unwrap();
+    std::fs::write(&source, b"first").unwrap();
     assert_eq!(
-        resolve_gpu_binary(None, &cpu, Some(installed.clone())),
-        Some(addon)
-    );
-    std::fs::write(&sibling, []).unwrap();
-    assert_eq!(
-        resolve_gpu_binary(None, &cpu, Some(installed.clone())),
-        Some(sibling)
+        resolve_gpu_binary(None, || Some(source.clone()), Some(addon.clone())),
+        None
     );
     assert_eq!(
-        resolve_gpu_binary(Some(override_path.clone()), &cpu, Some(installed)),
+        resolve_gpu_binary(Some(override_path.clone()), || unreachable!(), None),
         Some(override_path)
     );
+    std::fs::create_dir(&addon).unwrap();
+    for name in [MANIFEST, "onnxruntime.dll", "sherpa-onnx-c-api.dll"] {
+        std::fs::write(addon.join(name), []).unwrap();
+    }
+    let resolve = || resolve_gpu_binary(None, || Some(source.clone()), Some(addon.clone()));
+    assert_eq!(resolve(), Some(target.clone()));
+    assert_eq!(std::fs::read(&target).unwrap(), b"first");
+    let modified = target.metadata().unwrap().modified().unwrap();
+    assert_eq!(resolve(), Some(target.clone()));
+    assert_eq!(target.metadata().unwrap().modified().unwrap(), modified);
+    std::fs::write(&source, b"later").unwrap();
+    assert_eq!(resolve(), Some(target.clone()));
+    assert_eq!(std::fs::read(target).unwrap(), b"later");
 }
 
 pub struct WorkerAsr {

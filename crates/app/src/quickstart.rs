@@ -360,10 +360,10 @@ pub fn check_models() -> Models {
         local_llm: check_speech("local-llm"),
         #[cfg(windows)]
         gpu_addon: notetaker_runtime::gpu_addon::eligible().then(|| {
-            if notetaker_pipeline::AsrConfig::new("auto")
-                .ok()
-                .and_then(|config| config.gpu_binary())
-                .is_some()
+            if std::env::var_os("NOTETAKER_ASR_GPU_BIN").is_some()
+                || notetaker_runtime::gpu_addon::directory()
+                    .as_deref()
+                    .is_some_and(notetaker_runtime::gpu_addon::is_installed)
             {
                 Status::Ready
             } else {

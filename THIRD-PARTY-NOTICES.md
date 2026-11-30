@@ -8,7 +8,8 @@ LICENSE-APACHE). Its dependencies retain their own licenses.
 The default CPU build statically links sherpa-onnx 2.0.0 and ONNX Runtime;
 no sherpa-onnx or onnxruntime DLL is required. `sherpa-onnx-sys` selects
 `win-x64-static-MT-Release-lib` and emits static link directives for both.
-The optional CUDA/shared feature is not enabled in CI or release builds.
+The bundled Windows CUDA worker is built separately from the static CPU worker.
+The CUDA addon supplies its native DLLs.
 
 - sherpa-onnx, Kaldi and kaldifst: Apache-2.0;
   <https://github.com/k2-fsa/sherpa-onnx>, <https://github.com/kaldi-asr/kaldi>.

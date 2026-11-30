@@ -1,4 +1,4 @@
-# Package the CUDA worker and the app-local runtimes for its separate release.
+# Package the native CUDA runtimes for their independent release.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $stage = (Resolve-Path 'target/cuda-addon').Path
@@ -45,18 +45,24 @@ $vs = $installations[0]
 $tools = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe')
 if ($LASTEXITCODE -ne 0 -or $tools.Count -eq 0) { throw 'Could not locate dumpbin' }
 $dumpbin = $tools[0]
-$crt = @('MSVCP140.dll', 'MSVCP140_1.dll', 'VCRUNTIME140.dll', 'VCRUNTIME140_1.dll')
+$version = [version]'14.52.37025'
+$crt = [ordered]@{
+    'MSVCP140.dll' = '59d325227321d52b9a523ea401ce6787a5d59f78229a0ff3a6f124e5d3445685'
+    'MSVCP140_1.dll' = '1c6522f4d005539109aa040f063659704bfda94a224142f50942573cfbcf7ec9'
+    'VCRUNTIME140.dll' = 'eb1ee979bf02324712346e5bdbfc59c785388bc50d18cc2688aae4b0734915a0'
+    'VCRUNTIME140_1.dll' = 'a14b4a42a2c6df04d6d53a8340816023d953406f7f3d94996c7cab30c414ff63'
+}
 
 # The PE linker version is the MSVC toolset floor for binaries importing v14 CRT.
 $minimum = [version]'14.0'
 $required = @()
-foreach ($file in Get-ChildItem $stage -File | Where-Object Extension -in '.dll', '.exe') {
+foreach ($file in Get-ChildItem $stage -File -Filter '*.dll') {
     $imports = & $dumpbin /nologo /dependents $file.FullName
     if ($LASTEXITCODE -ne 0) { throw "Could not audit imports of $($file.Name)" }
     $dependencies = @($imports | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[\w.-]+\.dll$' })
     $vcImports = @($dependencies | Where-Object { $_ -match '^(msvcp|vcruntime)' })
     foreach ($dependency in $vcImports) {
-        if ($crt -notcontains $dependency) { throw "Unexpected VC++ import: $dependency" }
+        if ($crt.Keys -notcontains $dependency) { throw "Unexpected VC++ import: $dependency" }
         $required += $dependency
     }
     foreach ($dependency in $dependencies | Where-Object { $_ -match '^(cu(?:dart|blas|dnn|fft)|nvrtc|onnxruntime|sherpa-onnx)' }) {
@@ -74,44 +80,58 @@ foreach ($file in Get-ChildItem $stage -File | Where-Object Extension -in '.dll'
         if ($linker -gt $minimum) { $minimum = $linker }
     }
 }
-foreach ($dll in $crt) {
+foreach ($dll in $crt.Keys) {
     if ($required -notcontains $dll) { throw "No addon binary imports $dll" }
 }
 
-$redist = Get-ChildItem (Join-Path $vs 'VC/Redist/MSVC') -Directory |
-    Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } |
-    Sort-Object { [version]$_.Name } -Descending |
-    ForEach-Object { Get-ChildItem (Join-Path $_.FullName 'x64') -Directory -Filter 'Microsoft.VC14*.CRT' } |
-    Select-Object -First 1
-if (-not $redist) { throw 'No x64 Visual Studio REDIST CRT directory found' }
-$version = [version]$redist.Parent.Parent.Name
+$redist = @(Get-ChildItem (Join-Path $vs "VC/Redist/MSVC/$version/x64") -Directory -Filter 'Microsoft.VC14*.CRT')
+if ($redist.Count -ne 1) { throw "Pinned Visual Studio REDIST $version is unavailable" }
 if ($version -lt $minimum) { throw "Visual C++ REDIST $version is older than required toolset $minimum" }
 Write-Output "App-local Visual C++ REDIST: $version (required toolset: $minimum)"
-foreach ($dll in $crt) {
-    Copy-Item (Join-Path $redist.FullName $dll) $stage
+foreach ($dll in $crt.Keys) {
+    $file = Join-Path $redist[0].FullName $dll
+    if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $crt[$dll]) {
+        throw "SHA-256 mismatch for Visual Studio REDIST $version file $dll"
+    }
+    Copy-Item $file $stage
 }
-@{ version = 'cuda13-v1'; onnxruntime = '1.28.2'; msvc_redist = "$version" } |
-    ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $stage 'manifest.json')
-Copy-Item LICENSE-MIT, LICENSE-APACHE, THIRD-PARTY-NOTICES.md $stage
+$manifest = '{"version":"cuda13-v1","onnxruntime":"1.28.2","msvc_redist":"' + "$version" + '"}'
+[IO.File]::WriteAllText((Join-Path $stage 'manifest.json'), $manifest)
+foreach ($notice in Get-ChildItem 'packaging/windows/cuda-addon' -File) {
+    $text = [IO.File]::ReadAllText($notice.FullName).Replace([Environment]::NewLine, [string][char]10)
+    [IO.File]::WriteAllText((Join-Path $stage $notice.Name), $text)
+}
+
+function Write-Archive($path) {
+    $archive = [IO.Compression.ZipFile]::Open($path, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        [string[]]$names = @(Get-ChildItem $stage -File | ForEach-Object Name)
+        [Array]::Sort($names, [StringComparer]::Ordinal)
+        foreach ($name in $names) {
+            $entry = $archive.CreateEntry($name, [IO.Compression.CompressionLevel]::Optimal)
+            $entry.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+            $source = [IO.File]::OpenRead((Join-Path $stage $name))
+            try {
+                $destination = $entry.Open()
+                try { $source.CopyTo($destination) } finally { $destination.Dispose() }
+            } finally { $source.Dispose() }
+        }
+    } finally { $archive.Dispose() }
+}
 
 $out = New-Item -ItemType Directory 'target/cuda-release'
 $name = 'notetaker-gpu-addon-windows-x64-cuda13-v1.zip'
 $zip = Join-Path $out.FullName $name
-$archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
-try {
-    foreach ($file in Get-ChildItem $stage -File | Sort-Object Name) {
-        $entry = $archive.CreateEntry($file.Name, [IO.Compression.CompressionLevel]::Optimal)
-        $entry.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
-        $source = $file.OpenRead()
-        try {
-            $destination = $entry.Open()
-            try { $source.CopyTo($destination) } finally { $destination.Dispose() }
-        } finally { $source.Dispose() }
-    }
-} finally { $archive.Dispose() }
+$second = Join-Path $scratch.FullName 'repeat.zip'
+Write-Archive $zip
+Write-Archive $second
 $size = (Get-Item $zip).Length
 if ($size -ge 2GB) { throw "CUDA addon is too large for GitHub Releases: $size bytes" }
 $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+if ((Get-FileHash $second -Algorithm SHA256).Hash -ne $sha) {
+    throw 'Two builds of the CUDA runtime archive produced different SHA-256 hashes'
+}
+Remove-Item $second
 "$sha  $name" | Set-Content -Encoding ascii "$zip.sha256"
 "$size" | Set-Content -Encoding ascii "$zip.size"
-Write-Output "CUDA addon: $size bytes, SHA-256 $sha"
+Write-Output "CUDA addon: $size bytes, SHA-256 $sha (reproduced twice)"
