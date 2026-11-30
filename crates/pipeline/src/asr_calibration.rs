@@ -71,7 +71,7 @@ impl AsrCalibration {
         self.cached().is_none()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn seed(&self, gpu: Option<AsrTiming>) {
         let value = Measurement {
             key: self.key.clone(),
