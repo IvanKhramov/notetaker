@@ -1449,6 +1449,11 @@ impl AppState {
                 })
         });
         self.cancel_prosody();
+        if self.downloading
+            && self.quickstart.download_model.as_deref() == Some(notetaker_runtime::gpu_addon::ID)
+        {
+            self.retry_download();
+        }
         self.recording = Recording {
             phase: Phase::Starting,
             process_id: self.process_id,
@@ -2006,10 +2011,10 @@ impl AppState {
         self.download_messages.clear();
         self.download_messages.push_back(format!(
             "Загрузка {}…",
-            if model == "semantic" {
-                "модели поиска по смыслу"
-            } else {
-                &model
+            match model.as_str() {
+                "semantic" => "модели поиска по смыслу",
+                notetaker_runtime::gpu_addon::ID => "дополнения NVIDIA CUDA",
+                _ => &model,
             }
         ));
         self.quickstart.cancel = Default::default();
@@ -3175,7 +3180,14 @@ impl AppState {
                 match result {
                     Ok(()) => {
                         self.start_semantic_index();
-                        self.download_messages.push_back("Модель готова".into());
+                        let message = if self.quickstart.download_model.as_deref()
+                            == Some(notetaker_runtime::gpu_addon::ID)
+                        {
+                            "Дополнение NVIDIA CUDA установлено"
+                        } else {
+                            "Модель готова"
+                        };
+                        self.download_messages.push_back(message.into());
                     }
                     Err(_) => { /* The quiet status line owns errors and retry. */ }
                 }

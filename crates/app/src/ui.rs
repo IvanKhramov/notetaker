@@ -5311,6 +5311,7 @@ mod tests {
             diarization: crate::quickstart::Status::Ready,
             semantic: crate::quickstart::Status::Ready,
             local_llm: crate::quickstart::Status::Ready,
+            gpu_addon: None,
         };
         crate::quickstart::auto_download(&mut state);
         assert!(next_state_wake(&state, Instant::now()).unwrap() >= Duration::from_secs(59));
@@ -6438,6 +6439,7 @@ mod direct_action_tests {
             diarization: crate::quickstart::Status::Ready,
             semantic: crate::quickstart::Status::Ready,
             local_llm: crate::quickstart::Status::Ready,
+            gpu_addon: None,
         };
     }
     #[test]

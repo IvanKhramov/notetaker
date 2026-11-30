@@ -100,12 +100,11 @@ impl AsrConfig {
         if !cfg!(windows) {
             return None;
         }
-        if let Some(path) = std::env::var_os("NOTETAKER_ASR_GPU_BIN") {
-            return Some(path.into());
-        }
-        let name = "notetaker-asr-gpu.exe";
-        let sibling = self.binary.with_file_name(name);
-        sibling.is_file().then_some(sibling)
+        resolve_gpu_binary(
+            std::env::var_os("NOTETAKER_ASR_GPU_BIN").map(PathBuf::from),
+            &self.binary,
+            notetaker_runtime::gpu_addon::directory(),
+        )
     }
 
     /// The caller supplies process flags (CREATE_NO_WINDOW in the desktop app).
@@ -192,6 +191,49 @@ impl AsrConfig {
         };
         Ok((load(&self.binary, provider, &mut command)?, notice))
     }
+}
+
+fn resolve_gpu_binary(
+    override_path: Option<PathBuf>,
+    cpu: &std::path::Path,
+    addon: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let name = notetaker_runtime::gpu_addon::BINARY;
+    override_path.or_else(|| {
+        let sibling = cpu.with_file_name(name);
+        [Some(sibling), addon.map(|path| path.join(name))]
+            .into_iter()
+            .flatten()
+            .find(|path| path.is_file())
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_binary_prefers_override_then_sibling_then_addon() {
+    let root = tempfile::tempdir().unwrap();
+    let cpu = root.path().join("notetaker-asr.exe");
+    let installed = root.path().join("addon");
+    let name = notetaker_runtime::gpu_addon::BINARY;
+    let addon = installed.join(name);
+    let sibling = cpu.with_file_name(name);
+    let override_path = root.path().join("custom.exe");
+    assert_eq!(resolve_gpu_binary(None, &cpu, None), None);
+    std::fs::create_dir(&installed).unwrap();
+    std::fs::write(&addon, []).unwrap();
+    assert_eq!(
+        resolve_gpu_binary(None, &cpu, Some(installed.clone())),
+        Some(addon)
+    );
+    std::fs::write(&sibling, []).unwrap();
+    assert_eq!(
+        resolve_gpu_binary(None, &cpu, Some(installed.clone())),
+        Some(sibling)
+    );
+    assert_eq!(
+        resolve_gpu_binary(Some(override_path.clone()), &cpu, Some(installed)),
+        Some(override_path)
+    );
 }
 
 pub struct WorkerAsr {
