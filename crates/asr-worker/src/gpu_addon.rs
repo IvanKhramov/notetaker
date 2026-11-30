@@ -16,9 +16,9 @@ const URL: &str = concat!(
     "notetaker-gpu-addon-windows-x64-cuda13-v1.zip"
 );
 #[cfg(all(windows, not(feature = "cuda")))]
-const SIZE: u64 = 1_189_639_301;
+const SIZE: u64 = 1_188_485_164;
 #[cfg(all(windows, not(feature = "cuda")))]
-const SHA256: &str = "46b9777f99e211e3ad99494f8324e1a860d52944dd4b3e468ea0fb172c521c24";
+const SHA256: &str = "a6a042d0346b4da9e8133be9ff8577e4b9874a9005f5c353a6ebca70cd5d57f0";
 
 #[cfg(all(windows, not(feature = "cuda")))]
 pub fn plan() -> Result<()> {
