@@ -26,9 +26,12 @@ impl Subscription {
         ensure!(!self.name.trim().is_empty(), "Укажите название календаря");
         Ok(())
     }
-    pub fn save_url(&self, url: &str, store: &dyn CredentialStore) -> Result<()> {
+    pub fn validate_url(&self, url: &str) -> Result<()> {
         self.validate()?;
-        validate_url(url)?;
+        validate_url(url).map(|_| ())
+    }
+    pub fn save_url(&self, url: &str, store: &dyn CredentialStore) -> Result<()> {
+        self.validate_url(url)?;
         store.write(&self.id, url)
     }
 }

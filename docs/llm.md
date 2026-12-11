@@ -50,15 +50,15 @@ Claude запускается с `--tools "" --strict-mcp-config --setting-sourc
 пользовательские MCP, настройки, skills и команды отключены. Флаги проверены
 по `claude --help`; старый CLI без этих флагов завершится с ошибкой.
 
-Codex использует `--ignore-user-config --ignore-rules --ephemeral` и `-c`
+Codex использует `--ignore-user-config --ignore-rules --ephemeral --disable view_image` и `-c`
 переопределения: `features.shell_tool=false`, `web_search="disabled"`,
 `mcp_servers={}`, `features.apps=false`, `features.remote_plugin=false`,
 `features.multi_agent=false`, `features.hooks=false`, `features.memories=false`,
-`tools.view_image=false`, `project_doc_max_bytes=0`. Пользовательский config
+`project_doc_max_bytes=0`. Пользовательский config
 не загружается, авторизация остаётся штатной, auth.json не читается приложением.
-Флаги проверены на Codex 0.164.0 через `codex exec --help`, ключи по
-[официальному справочнику](https://developers.openai.com/codex/config-reference);
-изоляция config описана в [CLI reference](https://developers.openai.com/codex/cli/reference).
+Команда `codex exec` с этими флагами проверена на Codex CLI 0.175.0.
+`codex features list --disable view_image` показывает `view_image` со значением `false`.
+[Справочник CLI](https://developers.openai.com/codex/cli/reference).
 Старый CLI без обязательных флагов завершится с ошибкой.
 
 Остаточный риск: это ограничение возможностей установленного CLI, а не отдельная

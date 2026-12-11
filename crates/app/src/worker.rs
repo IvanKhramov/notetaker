@@ -1134,21 +1134,14 @@ pub fn spawn() -> (Sender<Command>, Receiver<Event>) {
                         let llm_text = llm.validate()?;
                         let previous = Settings::load().unwrap_or_default();
                         crate::recording_options::apply_default_changes(&previous, &mut settings);
-                        for (id, url) in &calendar_secrets {
-                            let subscription = settings
-                                .calendars
-                                .iter()
-                                .find(|s| &s.id == id)
-                                .context("Нет календаря для URL")?;
-                            subscription.save_url(url, &OsCredentialStore)?;
-                        }
-                        for subscription in &settings.calendars {
-                            OsCredentialStore
-                                .read(&subscription.id)
-                                .context("Укажите приватный URL календаря")?;
-                        }
                         Library::open(&settings.library)?;
                         fs::create_dir_all(settings.models_path())?;
+                        save_calendar_urls(
+                            &previous,
+                            &settings,
+                            &calendar_secrets,
+                            &OsCredentialStore,
+                        )?;
                         if persist_llm {
                             notetaker_llm::config_write::save(
                                 &notetaker_llm::Config::path()?,
@@ -1157,11 +1150,13 @@ pub fn spawn() -> (Sender<Command>, Receiver<Event>) {
                             )?;
                         }
                         atomic_write(&Settings::path()?, &toml::to_string_pretty(&settings)?)?;
-                        for subscription in &previous.calendars {
-                            if !settings.calendars.iter().any(|s| s.id == subscription.id) {
-                                let _ = OsCredentialStore.delete(&subscription.id);
-                            }
-                        }
+                        let removed: Vec<_> = previous
+                            .calendars
+                            .iter()
+                            .filter(|s| !settings.calendars.iter().any(|new| new.id == s.id))
+                            .map(|s| s.id.as_str())
+                            .collect();
+                        let _ = OsCredentialStore.delete_many(&removed);
                         if previous.models_path() != settings.models_path() {
                             notetaker_core::embedding::set_models_dir(settings.models_path());
                             let _ = events.send(Event::Models(crate::quickstart::check_models()));
@@ -1187,6 +1182,35 @@ pub fn spawn() -> (Sender<Command>, Receiver<Event>) {
         }
     });
     (commands, messages)
+}
+
+fn save_calendar_urls(
+    previous: &Settings,
+    settings: &Settings,
+    secrets: &[(String, String)],
+    store: &dyn CredentialStore,
+) -> Result<()> {
+    let mut entries = Vec::with_capacity(secrets.len());
+    for (id, url) in secrets {
+        let subscription = settings
+            .calendars
+            .iter()
+            .find(|s| &s.id == id)
+            .context("Нет календаря для URL")?;
+        subscription.validate_url(url)?;
+        entries.push((id.as_str(), url.as_str()));
+    }
+    for subscription in &settings.calendars {
+        anyhow::ensure!(
+            previous.calendars.iter().any(|s| s.id == subscription.id)
+                || entries.iter().any(|&(id, _)| id == subscription.id),
+            "Укажите приватный URL календаря"
+        );
+    }
+    if !entries.is_empty() {
+        store.write_many(&entries)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn edit_live_speakers(
@@ -1939,6 +1963,59 @@ fn open_call(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_save_only_batches_edited_calendar_urls() {
+        #[derive(Default)]
+        struct Store(std::cell::RefCell<Vec<Vec<(String, String)>>>);
+        impl CredentialStore for Store {
+            fn read(&self, _: &str) -> Result<String> {
+                panic!("settings save must not read existing URLs");
+            }
+            fn write(&self, _: &str, _: &str) -> Result<()> {
+                panic!("settings save must batch URL writes");
+            }
+            fn write_many(&self, entries: &[(&str, &str)]) -> Result<()> {
+                self.0.borrow_mut().push(
+                    entries
+                        .iter()
+                        .map(|&(id, url)| (id.into(), url.into()))
+                        .collect(),
+                );
+                Ok(())
+            }
+        }
+        let subscription = |id: &str| notetaker_llm::calendar::Subscription {
+            id: id.into(),
+            name: "Календарь".into(),
+        };
+        let previous = Settings {
+            calendars: vec![subscription("calendar-old")],
+            ..Settings::default()
+        };
+        let mut settings = previous.clone();
+        settings.user_name = "Иван".into();
+        let store = Store::default();
+        save_calendar_urls(&previous, &settings, &[], &store).unwrap();
+        assert!(store.0.borrow().is_empty());
+
+        settings.calendars.push(subscription("calendar-new"));
+        let old = ("calendar-old".into(), "https://example.org/old.ics".into());
+        let invalid = ("calendar-new".into(), "http://example.org/new.ics".into());
+        assert!(
+            save_calendar_urls(&previous, &settings, std::slice::from_ref(&old), &store).is_err()
+        );
+        assert!(save_calendar_urls(&previous, &settings, &[old.clone(), invalid], &store).is_err());
+        assert!(store.0.borrow().is_empty());
+
+        let entries = [
+            old,
+            ("calendar-new".into(), "https://example.org/new.ics".into()),
+        ];
+        save_calendar_urls(&previous, &settings, &entries, &store).unwrap();
+        assert_eq!(*store.0.borrow(), [entries.to_vec()]);
+    }
+
     #[test]
     fn configured_self_name_does_not_replace_confirmed_name() {
         let root = tempfile::tempdir().unwrap();

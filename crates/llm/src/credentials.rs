@@ -1,16 +1,46 @@
 use anyhow::{Context, Result};
+#[cfg(any(target_os = "macos", test))]
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
+};
 
 use crate::{KeySource, ProviderConfig};
 
 pub trait CredentialStore {
     fn read(&self, id: &str) -> Result<String>;
     fn write(&self, id: &str, key: &str) -> Result<()>;
+    fn write_many(&self, entries: &[(&str, &str)]) -> Result<()> {
+        for &(id, key) in entries {
+            self.write(id, key)?;
+        }
+        Ok(())
+    }
     fn delete(&self, _id: &str) -> Result<()> {
         anyhow::bail!("Удаление учётных данных недоступно")
+    }
+    /// Attempts every deletion and returns an error if any deletion fails.
+    fn delete_many(&self, ids: &[&str]) -> Result<()> {
+        let mut result = Ok(());
+        for id in ids {
+            result = result.and(self.delete(id));
+        }
+        result
     }
 }
 
 pub struct OsCredentialStore;
+
+#[derive(Debug)]
+pub(crate) struct KeychainAccessDenied;
+
+impl std::fmt::Display for KeychainAccessDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Доступ к Keychain запрещён")
+    }
+}
+
+impl std::error::Error for KeychainAccessDenied {}
 
 pub fn resolve_key(config: &ProviderConfig, store: &dyn CredentialStore) -> Result<Option<String>> {
     match config.key_source {
@@ -108,7 +138,24 @@ trait RawItems {
 #[cfg(any(target_os = "macos", test))]
 struct Bundled<R> {
     raw: R,
-    cache: std::sync::Mutex<Option<std::collections::BTreeMap<String, String>>>,
+    cache: Mutex<Cache>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+enum BundleState {
+    #[default]
+    Unloaded,
+    Loaded(BTreeMap<String, String>),
+    Denied,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct Cache {
+    bundle: BundleState,
+    denied_legacy: BTreeSet<String>,
+    missing_legacy: BTreeSet<String>,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -118,63 +165,135 @@ impl<R: RawItems> Bundled<R> {
     /// One item per secret, written by versions up to 0.37.0.
     const LEGACY: &str = "notetaker/llm";
 
-    fn load(&self) -> Result<std::collections::BTreeMap<String, String>> {
-        match self.raw.get(Self::SERVICE, Self::ACCOUNT)? {
-            Some(bytes) => {
-                serde_json::from_slice(&bytes).context("Хранилище ключей в Keychain повреждено")
-            }
-            None => Ok(Default::default()),
+    fn loaded_map<'a>(
+        &self,
+        state: &'a mut BundleState,
+        retry_denied: bool,
+    ) -> Result<&'a mut BTreeMap<String, String>> {
+        if matches!(state, BundleState::Unloaded)
+            || (retry_denied && matches!(state, BundleState::Denied))
+        {
+            *state = BundleState::Unloaded;
+            let map = match self.raw.get(Self::SERVICE, Self::ACCOUNT) {
+                Ok(Some(bytes)) => serde_json::from_slice(&bytes)
+                    .context("Хранилище ключей в Keychain повреждено")?,
+                Ok(None) => BTreeMap::new(),
+                Err(error) => {
+                    *state = BundleState::Denied;
+                    return Err(error);
+                }
+            };
+            *state = BundleState::Loaded(map);
+        }
+        match state {
+            BundleState::Loaded(map) => Ok(map),
+            BundleState::Denied => Err(KeychainAccessDenied.into()),
+            BundleState::Unloaded => unreachable!("bundle loaded above"),
         }
     }
-    fn store(&self, map: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    fn store(&self, map: &BTreeMap<String, String>) -> Result<()> {
         self.raw
             .set(Self::SERVICE, Self::ACCOUNT, &serde_json::to_vec(map)?)
     }
-    fn lock(
-        &self,
-    ) -> std::sync::MutexGuard<'_, Option<std::collections::BTreeMap<String, String>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
         self.cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     fn read(&self, id: &str) -> Result<String> {
-        let mut cache = self.lock();
-        if cache.is_none() {
-            *cache = Some(self.load()?);
-        }
-        let map = cache.as_mut().expect("loaded above");
+        let Cache {
+            bundle,
+            denied_legacy,
+            missing_legacy,
+        } = &mut *self.lock();
+        let map = self.loaded_map(bundle, false)?;
         if let Some(secret) = map.get(id) {
             return Ok(secret.clone());
         }
-        // Move a secret of an older version into the shared item on first use.
-        let bytes = self
-            .raw
-            .get(Self::LEGACY, id)?
-            .context("Ключ не найден в Keychain")?;
+        if denied_legacy.contains(id) {
+            return Err(KeychainAccessDenied.into());
+        }
+        if missing_legacy.contains(id) {
+            anyhow::bail!("Ключ не найден в Keychain");
+        }
+        let bytes = match self.raw.get(Self::LEGACY, id) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                missing_legacy.insert(id.into());
+                anyhow::bail!("Ключ не найден в Keychain");
+            }
+            Err(error) => {
+                denied_legacy.insert(id.into());
+                return Err(error);
+            }
+        };
         let secret = String::from_utf8(bytes).context("Некорректный ключ в Keychain")?;
-        let mut fresh = self.load()?;
-        fresh.insert(id.into(), secret.clone());
-        self.store(&fresh)?;
-        *map = fresh;
+        map.insert(id.into(), secret.clone());
+        // Keep the readable legacy secret available for this run even if migration fails.
+        // A later successful write persists it along with the rest of the bundle.
+        let _ = self.store(map);
         Ok(secret)
     }
     fn write(&self, id: &str, key: &str) -> Result<()> {
+        self.write_many(&[(id, key)])
+    }
+    fn write_many(&self, entries: &[(&str, &str)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        for &(_, key) in entries {
+            anyhow::ensure!(
+                !key.trim().is_empty() && key.len() <= 2560,
+                "Пустой или слишком длинный ключ"
+            );
+        }
         let mut cache = self.lock();
-        // Re-read: another notetaker process may have changed the item.
-        let mut map = self.load()?;
-        map.insert(id.into(), key.into());
-        self.store(&map)?;
-        *cache = Some(map);
+        let map = self.loaded_map(&mut cache.bundle, true)?;
+        let mut updated = map.clone();
+        for &(id, key) in entries {
+            updated.insert(id.into(), key.into());
+        }
+        self.store(&updated)?;
+        *map = updated;
+        for &(id, _) in entries {
+            cache.missing_legacy.remove(id);
+            cache.denied_legacy.remove(id);
+        }
         Ok(())
     }
     fn delete(&self, id: &str) -> Result<()> {
-        let mut cache = self.lock();
-        let mut map = self.load()?;
-        map.remove(id);
-        self.store(&map)?;
-        *cache = Some(map);
-        // A legacy copy would otherwise come back on the next read.
-        self.raw.remove(Self::LEGACY, id)
+        self.delete_many(&[id])
+    }
+    fn delete_many(&self, ids: &[&str]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let Cache {
+            bundle,
+            denied_legacy,
+            missing_legacy,
+        } = &mut *self.lock();
+        let map = self.loaded_map(bundle, true)?;
+        let mut updated = map.clone();
+        let mut result = Ok(());
+        for &id in ids {
+            if !missing_legacy.contains(id) {
+                // Remove the legacy copy before dropping the bundled one, so a failed
+                // legacy deletion cannot resurrect an old secret in a fresh process.
+                if let Err(error) = self.raw.remove(Self::LEGACY, id) {
+                    result = result.and(Err(error));
+                    continue;
+                }
+                denied_legacy.remove(id);
+                missing_legacy.insert(id.into());
+            }
+            updated.remove(id);
+        }
+        if updated.len() != map.len() {
+            self.store(&updated)?;
+            *map = updated;
+        }
+        result
     }
 }
 
@@ -190,7 +309,7 @@ impl RawItems for Keychain {
             Err(error) if error.code() == security_framework_sys::base::errSecItemNotFound => {
                 Ok(None)
             }
-            Err(_) => anyhow::bail!("Доступ к Keychain запрещён"),
+            Err(_) => Err(KeychainAccessDenied.into()),
         }
     }
     fn set(&self, service: &str, account: &str, data: &[u8]) -> Result<()> {
@@ -211,7 +330,11 @@ impl RawItems for Keychain {
 #[cfg(target_os = "macos")]
 static KEYCHAIN: Bundled<Keychain> = Bundled {
     raw: Keychain,
-    cache: std::sync::Mutex::new(None),
+    cache: Mutex::new(Cache {
+        bundle: BundleState::Unloaded,
+        denied_legacy: BTreeSet::new(),
+        missing_legacy: BTreeSet::new(),
+    }),
 };
 
 #[cfg(target_os = "macos")]
@@ -220,14 +343,16 @@ impl CredentialStore for OsCredentialStore {
         KEYCHAIN.read(id)
     }
     fn write(&self, id: &str, key: &str) -> Result<()> {
-        anyhow::ensure!(
-            !key.trim().is_empty() && key.len() <= 2560,
-            "Пустой или слишком длинный ключ"
-        );
         KEYCHAIN.write(id, key)
+    }
+    fn write_many(&self, entries: &[(&str, &str)]) -> Result<()> {
+        KEYCHAIN.write_many(entries)
     }
     fn delete(&self, id: &str) -> Result<()> {
         KEYCHAIN.delete(id)
+    }
+    fn delete_many(&self, ids: &[&str]) -> Result<()> {
+        KEYCHAIN.delete_many(ids)
     }
 }
 
@@ -261,25 +386,32 @@ mod tests {
 
     #[derive(Default)]
     struct Items {
-        data: RefCell<std::collections::BTreeMap<(String, String), Vec<u8>>>,
+        data: RefCell<BTreeMap<(String, String), Vec<u8>>>,
         gets: std::cell::Cell<usize>,
+        sets: std::cell::Cell<usize>,
+        removes: std::cell::Cell<usize>,
+        denied: RefCell<BTreeSet<(String, String)>>,
+        fail_set: std::cell::Cell<bool>,
     }
     impl RawItems for Items {
         fn get(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>> {
             self.gets.set(self.gets.get() + 1);
-            Ok(self
-                .data
-                .borrow()
-                .get(&(service.into(), account.into()))
-                .cloned())
+            let item = (service.into(), account.into());
+            if self.denied.borrow().contains(&item) {
+                return Err(KeychainAccessDenied.into());
+            }
+            Ok(self.data.borrow().get(&item).cloned())
         }
         fn set(&self, service: &str, account: &str, data: &[u8]) -> Result<()> {
+            self.sets.set(self.sets.get() + 1);
+            anyhow::ensure!(!self.fail_set.get(), "Не удалось сохранить ключ в Keychain");
             self.data
                 .borrow_mut()
                 .insert((service.into(), account.into()), data.to_vec());
             Ok(())
         }
         fn remove(&self, service: &str, account: &str) -> Result<()> {
+            self.removes.set(self.removes.get() + 1);
             self.data
                 .borrow_mut()
                 .remove(&(service.into(), account.into()));
@@ -314,7 +446,13 @@ mod tests {
         store.raw.set("notetaker/llm", "llm", b"old").unwrap();
         store.raw.set("notetaker/llm", "ktalk/1", b"token").unwrap();
         assert_eq!(store.read("llm").unwrap(), "old");
-        let shared: std::collections::BTreeMap<String, String> =
+        assert_eq!(
+            store.raw.gets.get(),
+            2,
+            "one bundle read and one legacy read"
+        );
+        assert_eq!(store.raw.sets.get(), 3, "one migration write");
+        let shared: BTreeMap<String, String> =
             serde_json::from_slice(&store.raw.get("notetaker", "secrets").unwrap().unwrap())
                 .unwrap();
         assert_eq!(shared.get("llm").map(String::as_str), Some("old"));
@@ -324,9 +462,233 @@ mod tests {
             cache: Default::default(),
         };
         assert_eq!(later.read("llm").unwrap(), "old");
+        let sets = later.raw.sets.get();
         later.delete("ktalk/1").unwrap();
+        assert_eq!(later.raw.sets.get(), sets);
+        let gets = later.raw.gets.get();
         assert!(later.read("ktalk/1").is_err());
+        assert_eq!(later.raw.gets.get(), gets);
+        assert!(
+            !later
+                .raw
+                .data
+                .borrow()
+                .contains_key(&("notetaker/llm".into(), "ktalk/1".into()))
+        );
         later.write("llm", "new").unwrap();
         assert_eq!(later.read("llm").unwrap(), "new");
+    }
+
+    #[test]
+    fn denied_bundle_is_cached_across_ids() {
+        let store = bundled();
+        store
+            .raw
+            .denied
+            .borrow_mut()
+            .insert(("notetaker".into(), "secrets".into()));
+        for id in ["llm", "calendar-1", "llm"] {
+            assert_eq!(
+                store.read(id).unwrap_err().to_string(),
+                "Доступ к Keychain запрещён"
+            );
+        }
+        assert_eq!(store.raw.gets.get(), 1);
+        assert_eq!(store.raw.sets.get(), 0);
+    }
+
+    #[test]
+    fn denied_and_missing_legacy_lookups_are_cached_per_id() {
+        let store = bundled();
+        store
+            .raw
+            .denied
+            .borrow_mut()
+            .insert(("notetaker/llm".into(), "denied".into()));
+        for _ in 0..2 {
+            assert!(
+                store
+                    .read("denied")
+                    .unwrap_err()
+                    .is::<KeychainAccessDenied>()
+            );
+            assert_eq!(
+                store.read("missing").unwrap_err().to_string(),
+                "Ключ не найден в Keychain"
+            );
+            assert_eq!(
+                store.raw.gets.get(),
+                3,
+                "bundle and one legacy lookup per id"
+            );
+        }
+        store
+            .write_many(&[("denied", "one"), ("missing", "two")])
+            .unwrap();
+        let cache = store.lock();
+        assert!(cache.denied_legacy.is_empty());
+        assert!(cache.missing_legacy.is_empty());
+    }
+
+    #[test]
+    fn explicit_writes_retry_denied_bundle_and_keep_existing_values() {
+        for batch in [false, true] {
+            let store = bundled();
+            store
+                .raw
+                .set("notetaker", "secrets", br#"{"existing":"old"}"#)
+                .unwrap();
+            store
+                .raw
+                .denied
+                .borrow_mut()
+                .insert(("notetaker".into(), "secrets".into()));
+            assert!(
+                store
+                    .read("existing")
+                    .unwrap_err()
+                    .is::<KeychainAccessDenied>()
+            );
+            store.raw.denied.borrow_mut().clear();
+            if batch {
+                store
+                    .write_many(&[("first", "one"), ("second", "two")])
+                    .unwrap();
+                assert_eq!(store.read("second").unwrap(), "two");
+            } else {
+                store.write("first", "one").unwrap();
+            }
+            assert_eq!(store.read("existing").unwrap(), "old");
+            assert_eq!(store.read("first").unwrap(), "one");
+            assert_eq!(store.raw.gets.get(), 2);
+            assert_eq!(store.raw.sets.get(), 2);
+        }
+    }
+
+    #[test]
+    fn warm_cache_writes_only_store_once_per_call() {
+        let store = bundled();
+        store.write("llm", "old").unwrap();
+        store.write("llm", "new").unwrap();
+        assert_eq!(store.raw.gets.get(), 1);
+        assert_eq!(store.raw.sets.get(), 2);
+        store
+            .write_many(&[("calendar-1", "one"), ("calendar-2", "two")])
+            .unwrap();
+        assert_eq!(store.raw.gets.get(), 1);
+        assert_eq!(store.raw.sets.get(), 3);
+        assert_eq!(store.read("llm").unwrap(), "new");
+        assert_eq!(store.read("calendar-1").unwrap(), "one");
+        assert_eq!(store.read("calendar-2").unwrap(), "two");
+    }
+
+    #[test]
+    fn invalid_batch_changes_nothing_and_never_opens_keychain() {
+        let store = bundled();
+        for invalid in [" ", &"x".repeat(2561)] {
+            assert!(
+                store
+                    .write_many(&[("valid", "one"), ("invalid", invalid)])
+                    .is_err()
+            );
+        }
+        store.write_many(&[]).unwrap();
+        assert_eq!(store.raw.gets.get(), 0);
+        assert_eq!(store.raw.sets.get(), 0);
+    }
+
+    #[test]
+    fn failed_migration_keeps_legacy_secret_without_repeating_the_write() {
+        let store = bundled();
+        store.raw.set("notetaker/llm", "legacy", b"old").unwrap();
+        store.raw.fail_set.set(true);
+        for _ in 0..2 {
+            assert_eq!(store.read("legacy").unwrap(), "old");
+            assert_eq!(store.raw.gets.get(), 2);
+            assert_eq!(store.raw.sets.get(), 2);
+        }
+        assert!(
+            !store
+                .raw
+                .data
+                .borrow()
+                .contains_key(&("notetaker".into(), "secrets".into()))
+        );
+        store.raw.fail_set.set(false);
+        store.write("new", "new").unwrap();
+        let later = Bundled {
+            raw: store.raw,
+            cache: Default::default(),
+        };
+        assert_eq!(later.read("legacy").unwrap(), "old");
+        assert_eq!(later.raw.gets.get(), 3);
+    }
+
+    #[test]
+    fn failed_explicit_write_preserves_cached_values() {
+        let store = bundled();
+        store.write("llm", "old").unwrap();
+        store.raw.fail_set.set(true);
+        assert!(store.write("llm", "new").is_err());
+        assert_eq!(store.read("llm").unwrap(), "old");
+        assert_eq!(store.raw.gets.get(), 1);
+    }
+
+    #[test]
+    fn delete_batch_updates_bundle_once_and_does_not_probe_deleted_ids() {
+        let store = bundled();
+        store
+            .write_many(&[("calendar-1", "one"), ("calendar-2", "two")])
+            .unwrap();
+        store.delete("missing").unwrap();
+        assert_eq!(store.raw.sets.get(), 1);
+        store
+            .delete_many(&["calendar-1", "calendar-2", "missing"])
+            .unwrap();
+        assert_eq!(store.raw.sets.get(), 2);
+        assert_eq!(store.raw.removes.get(), 3);
+        assert!(store.read("calendar-1").is_err());
+        assert!(store.read("calendar-2").is_err());
+        assert!(store.read("missing").is_err());
+        assert_eq!(store.raw.gets.get(), 1);
+    }
+
+    #[test]
+    fn explicit_delete_retries_denied_bundle() {
+        let store = bundled();
+        store
+            .raw
+            .set("notetaker", "secrets", br#"{"calendar-1":"one"}"#)
+            .unwrap();
+        store
+            .raw
+            .denied
+            .borrow_mut()
+            .insert(("notetaker".into(), "secrets".into()));
+        assert!(
+            store
+                .read("calendar-1")
+                .unwrap_err()
+                .is::<KeychainAccessDenied>()
+        );
+        store.raw.denied.borrow_mut().clear();
+        store.delete("calendar-1").unwrap();
+        assert_eq!(
+            store.read("calendar-1").unwrap_err().to_string(),
+            "Ключ не найден в Keychain"
+        );
+        assert_eq!(store.raw.gets.get(), 2);
+        assert_eq!(store.raw.sets.get(), 2);
+    }
+
+    #[test]
+    fn corrupt_bundle_is_not_cached_as_denied_or_overwritten() {
+        let store = bundled();
+        store.raw.set("notetaker", "secrets", b"invalid").unwrap();
+        let error = store.read("llm").unwrap_err().to_string();
+        assert_eq!(error, "Хранилище ключей в Keychain повреждено");
+        assert_eq!(store.write("llm", "new").unwrap_err().to_string(), error);
+        assert_eq!(store.raw.gets.get(), 2);
+        assert_eq!(store.raw.sets.get(), 1);
     }
 }
