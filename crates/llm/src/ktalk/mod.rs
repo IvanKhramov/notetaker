@@ -86,8 +86,10 @@ impl Settings {
             .origin()
             .ascii_serialization();
         ensure!(!self.credential_id.is_empty(), "Укажите имя ключа Толка");
-        store.write(&format!("ktalk/{}", self.credential_id), key)?;
-        store.write(&format!("ktalk-origin/{}", self.credential_id), &origin)
+        store.write_many(&[
+            (&format!("ktalk/{}", self.credential_id), key),
+            (&format!("ktalk-origin/{}", self.credential_id), &origin),
+        ])
     }
     pub fn client(&self, store: &dyn CredentialStore) -> Result<Client> {
         let origin = client::base_url(&self.base_url)?

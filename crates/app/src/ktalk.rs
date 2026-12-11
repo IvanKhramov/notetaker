@@ -482,15 +482,19 @@ fn read_progress(meeting: &Meeting) -> Result<Progress> {
 fn load(root: &Path, store: &dyn CredentialStore) -> Result<Message> {
     let tasks = pickup(root, Utc::now())?;
     let settings = Settings::from_path(&notetaker_llm::Config::path()?)?;
-    let saved = settings.as_ref().is_some_and(|settings| {
-        if let Some(env) = &settings.api_key_env {
-            std::env::var(env).is_ok_and(|key| !key.is_empty())
-        } else {
-            store
-                .read(&format!("ktalk/{}", settings.credential_id))
-                .is_ok_and(|key| !key.is_empty())
-        }
-    });
+    let saved = settings
+        .as_ref()
+        .filter(|settings| settings.validate().is_ok())
+        .is_some_and(|settings| {
+            if let Some(env) = &settings.api_key_env {
+                std::env::var(env).is_ok_and(|key| !key.is_empty())
+            } else {
+                !settings.credential_id.is_empty()
+                    && store
+                        .read(&format!("ktalk/{}", settings.credential_id))
+                        .is_ok_and(|key| !key.is_empty())
+            }
+        });
     Ok(Message::Loaded {
         settings,
         saved,

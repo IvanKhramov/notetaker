@@ -78,8 +78,10 @@ pub fn save_secret(
 ) -> Result<()> {
     ensure!(!config.credential_id.is_empty(), "Укажите имя ключа");
     let origin = origin(config)?;
-    store.write(&format!("tracker/{}", config.credential_id), secret)?;
-    store.write(&format!("tracker-origin/{}", config.credential_id), &origin)
+    store.write_many(&[
+        (&format!("tracker/{}", config.credential_id), secret),
+        (&format!("tracker-origin/{}", config.credential_id), &origin),
+    ])
 }
 /// Reads a tracker key only for the origin it was saved for.
 fn secret_for(config: &TrackerConfig, store: &dyn CredentialStore) -> Result<String> {
@@ -91,6 +93,7 @@ fn secret_for(config: &TrackerConfig, store: &dyn CredentialStore) -> Result<Str
             saved == origin,
             "Адрес трекера изменился после сохранения ключа: был {saved}, стал {origin}. Если это ваше изменение, введите ключ заново в настройках папки."
         ),
+        Err(error) if error.is::<crate::credentials::KeychainAccessDenied>() => return Err(error),
         // Keys saved before the binding existed are bound on their first use.
         Err(_) => store.write(&binding, &origin)?,
     }

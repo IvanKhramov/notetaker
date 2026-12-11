@@ -118,21 +118,11 @@ fn error(ui: &mut egui::Ui, result: anyhow::Result<()>) {
 }
 
 pub fn validate_calendar_secret(id: &str, secret: &str) -> anyhow::Result<()> {
-    // Reuse the authoritative URL validator without touching the OS store.
-    struct ValidateOnly;
-    impl notetaker_llm::CredentialStore for ValidateOnly {
-        fn read(&self, _: &str) -> anyhow::Result<String> {
-            anyhow::bail!("Validation only")
-        }
-        fn write(&self, _: &str, _: &str) -> anyhow::Result<()> {
-            Ok(())
-        }
-    }
     notetaker_llm::calendar::Subscription {
         id: id.into(),
         name: "Календарь".into(),
     }
-    .save_url(secret.trim(), &ValidateOnly)
+    .validate_url(secret.trim())
 }
 
 impl Panel {

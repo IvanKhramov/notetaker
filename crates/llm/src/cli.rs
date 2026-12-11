@@ -231,11 +231,10 @@ fn codex_isolation(command: &mut Command) {
         "features.multi_agent=false",
         "features.hooks=false",
         "features.memories=false",
-        "tools.view_image=false",
-        "project_doc_max_bytes=0",
     ] {
         command.args(["-c", setting]);
     }
+    command.args(["--disable", "view_image", "-c", "project_doc_max_bytes=0"]);
 }
 
 // File-backed stdin/stdout avoid pipe deadlocks for long transcripts and CLI logs.
@@ -723,15 +722,18 @@ printf '%s' '{"result":"summary","is_error":false}'
 [ "$1" = 'exec' ] && [ "$2" = '--skip-git-repo-check' ] || exit 1
 [ "$3" = '-s' ] && [ "$4" = 'read-only' ] || exit 1
 [ "$5" = '-o' ] || exit 1
+[ "$7" = '-' ] || exit 1
 output="$6"
 shift 7
 [ "$1" = '--ignore-user-config' ] || exit 1
 [ "$2" = '--ignore-rules' ] && [ "$3" = '--ephemeral' ] || exit 1
 shift 3
-for setting in 'features.shell_tool=false' 'web_search="disabled"' 'mcp_servers={}' 'features.apps=false' 'features.remote_plugin=false' 'features.multi_agent=false' 'features.hooks=false' 'features.memories=false' 'tools.view_image=false' 'project_doc_max_bytes=0'; do
+for setting in 'features.shell_tool=false' 'web_search="disabled"' 'mcp_servers={}' 'features.apps=false' 'features.remote_plugin=false' 'features.multi_agent=false' 'features.hooks=false' 'features.memories=false'; do
     [ "$1" = '-c' ] && [ "$2" = "$setting" ] || exit 1
     shift 2
 done
+[ "$1" = '--disable' ] && [ "$2" = 'view_image' ] || exit 1
+[ "$3" = '-c' ] && [ "$4" = 'project_doc_max_bytes=0' ] || exit 1
 [ -z "$(ls -A)" ] || exit 1
 cat >/dev/null
 printf '%s' 'last message' > "$output"
