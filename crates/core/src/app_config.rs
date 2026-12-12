@@ -125,6 +125,8 @@ macro_rules! app_settings_schema {
             /// Only credential IDs and display names, never subscription URLs.
             pub calendars: Vec<$calendar>,
             pub calendar_timezone: String,
+            /// Substring patterns (case-insensitive) of calendar event titles to never record or show.
+            pub calendar_ignored: Vec<String>,
             pub mcp_exclude_local: bool,
             pub check_updates: bool,
             /// Meeting actions shown as buttons in the header, in menu order.
@@ -201,6 +203,7 @@ macro_rules! app_settings_schema {
                     automatic_voice_names: true,
                     calendars: Vec::new(),
                     calendar_timezone: "Europe/Moscow".into(),
+                    calendar_ignored: Vec::new(),
                     mcp_exclude_local: true,
                     check_updates: true,
                     pinned_actions: vec![$pinned],

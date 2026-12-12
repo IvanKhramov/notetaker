@@ -9,6 +9,7 @@ import {
   Plus,
   Clock3,
   RefreshCw,
+  EyeOff,
 } from "lucide-react";
 import { useWorkspace } from "../context";
 import {
@@ -155,6 +156,7 @@ export function LibraryView() {
     recording,
     calendarBusy,
     refreshCalendar,
+    ignoreCalendarEvent,
   } = useWorkspace();
   const searching = page === "Поиск";
   const [query, setQuery] = useState("");
@@ -327,6 +329,14 @@ export function LibraryView() {
                       <button onClick={() => prepare(event)}>
                         Подготовиться
                         <ChevronRight />
+                      </button>
+                      <button
+                        className="icon muted"
+                        aria-label={`Не записывать «${event.title}»`}
+                        title="Не записывать эту встречу (скрыть из календаря)"
+                        onClick={() => ignoreCalendarEvent(event.title)}
+                      >
+                        <EyeOff />
                       </button>
                     </div>
                   </article>

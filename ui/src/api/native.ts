@@ -1,6 +1,12 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { AppInfo, Bridge, UpdateCheck } from "./bridge";
-import { day, type Appointment, type Meeting, type Preferences } from "../model";
+import {
+  day,
+  isIgnoredEvent,
+  type Appointment,
+  type Meeting,
+  type Preferences,
+} from "../model";
 
 interface Detail {
   status?: string;
@@ -83,7 +89,7 @@ const get = async (id: string) =>
 const preferenceKey = "notetaker.preferences";
 const calendarCacheKey = "notetaker.calendar.cache";
 
-function readCachedCalendar(): Appointment[] {
+function readCachedCalendar(ignored?: string[]): Appointment[] {
   try {
     const raw = localStorage.getItem(calendarCacheKey);
     if (!raw) return [];
@@ -95,7 +101,8 @@ function readCachedCalendar(): Appointment[] {
         item &&
         typeof item.title === "string" &&
         typeof item.time === "string" &&
-        (!item.endMs || item.endMs > now),
+        (!item.endMs || item.endMs > now) &&
+        !isIgnoredEvent(item.title, ignored),
     );
   } catch {
     return [];
@@ -165,6 +172,7 @@ export function nativeBridge(): Bridge {
       const sources = await invoke<string[]>("list_sources");
       const stored = JSON.parse(localStorage.getItem(preferenceKey) ?? "{}");
       if (!prefs.providers.includes(stored.provider)) delete stored.provider;
+      delete stored.calendarIgnored;
       provider = stored.provider;
       devices = (await invoke<Device[]>("list_audio_devices"))
         .filter((d) => d.channel === "mic")
@@ -181,7 +189,9 @@ export function nativeBridge(): Bridge {
             ...meetings.map((m) => m.folder).filter(Boolean),
           ]),
         ],
-        calendar: preferences.calendar ? readCachedCalendar() : [],
+        calendar: preferences.calendar
+          ? readCachedCalendar(preferences.calendarIgnored)
+          : [],
         preferences,
         microphones: devices.map((d) => d.name),
       };
@@ -248,7 +258,13 @@ export function nativeBridge(): Bridge {
         name: p.name,
         dark: p.dark,
         onboarded: p.onboarded,
+        ...(p.calendarIgnored !== undefined
+          ? { calendarIgnored: p.calendarIgnored }
+          : {}),
       });
+      if (p.calendarIgnored) {
+        writeCachedCalendar(readCachedCalendar(p.calendarIgnored));
+      }
     },
     async folder(name) {
       await invoke("create_folder", { name });

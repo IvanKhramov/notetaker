@@ -50,9 +50,34 @@ export type Preferences = {
   name: string;
   provider: string;
   calendar: boolean;
+  calendarIgnored?: string[];
   dark: boolean;
   onboarded: boolean;
 };
+
+export function normalizeIgnoredPatterns(patterns: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of patterns) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+export function isIgnoredEvent(title: string, patterns?: string[]): boolean {
+  if (!patterns?.length) return false;
+  const hay = title.toLowerCase();
+  return patterns.some((raw) => {
+    const needle = raw.trim().toLowerCase();
+    return needle.length > 0 && hay.includes(needle);
+  });
+}
 export type Library = {
   providers?: string[];
   sources?: string[];
