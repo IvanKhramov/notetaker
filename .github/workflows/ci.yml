@@ -158,3 +158,61 @@ jobs:
         run: cargo install cargo-audit --version 0.22.2 --locked
       - name: Check dependency advisories
         run: cargo audit
+
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+      - name: Typecheck and build UI
+        working-directory: ui
+        run: npm run build
+      - name: Run UI tests
+        working-directory: ui
+        run: npm test
+
+  desktop-tauri:
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Build UI bundle
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: tauri-v1
+          workspaces: crates/desktop-tauri -> target
+      - name: Check Tauri desktop shell with Clippy
+        run: cargo clippy --manifest-path crates/desktop-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Build Tauri desktop shell
+        run: cargo build --manifest-path crates/desktop-tauri/Cargo.toml --release --features custom-protocol -j 2
+      - name: Upload Tauri desktop binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notetaker-desktop-tauri-${{ runner.os }}
+          path: |
+            crates/desktop-tauri/target/release/notetaker-desktop
+            crates/desktop-tauri/target/release/notetaker-desktop.exe
+          if-no-files-found: error
