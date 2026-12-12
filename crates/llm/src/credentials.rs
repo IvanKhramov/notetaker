@@ -67,16 +67,141 @@ pub fn resolve_key(config: &ProviderConfig, store: &dyn CredentialStore) -> Resu
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-impl CredentialStore for OsCredentialStore {
-    fn read(&self, _id: &str) -> Result<String> {
-        anyhow::bail!(
-            "Хранилище ключей доступно на Windows и macOS; используйте api_key_env в Расширенных"
-        )
+mod secret_service {
+    use super::*;
+    use std::{
+        io::Write,
+        process::{Command, Output, Stdio},
+    };
+
+    const UNAVAILABLE: &str = "Не удалось обратиться к Secret Service. Проверьте secret-tool и сеанс D-Bus или используйте api_key_env";
+
+    fn command(action: &str, id: &str) -> Command {
+        let mut cmd = Command::new("secret-tool");
+        cmd.arg(action);
+        if action == "store" {
+            cmd.arg("--label=notetaker");
+        }
+        cmd.args(["service", "notetaker", "account", id]);
+        cmd
     }
-    fn write(&self, _id: &str, _key: &str) -> Result<()> {
-        anyhow::bail!(
-            "Хранилище ключей доступно на Windows и macOS; используйте api_key_env в Расширенных"
-        )
+
+    // Diagnostics may contain sensitive data. Never include tool output in errors.
+    fn classify(output: Output) -> Result<Option<Vec<u8>>> {
+        if output.status.success() {
+            Ok(Some(output.stdout))
+        } else if output.status.code() == Some(1)
+            && output.stdout.is_empty()
+            && output.stderr.is_empty()
+        {
+            Ok(None)
+        } else {
+            anyhow::bail!(UNAVAILABLE)
+        }
+    }
+
+    fn run(mut cmd: Command, key: Option<&str>) -> Result<Option<Vec<u8>>> {
+        let mut child = cmd
+            .stdin(if key.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context(UNAVAILABLE)?;
+        // Close stdin to finish the secret, and reap even on a broken pipe.
+        let written = key.map(|value| {
+            child
+                .stdin
+                .take()
+                .expect("piped stdin")
+                .write_all(value.as_bytes())
+        });
+        let output = child.wait_with_output().context(UNAVAILABLE)?;
+        written.transpose().context(UNAVAILABLE)?;
+        classify(output)
+    }
+
+    impl CredentialStore for OsCredentialStore {
+        fn read(&self, id: &str) -> Result<String> {
+            let bytes = run(command("lookup", id), None)?.ok_or(CredentialNotFound)?;
+            let key = String::from_utf8(bytes).context("Некорректный ключ в Secret Service")?;
+            anyhow::ensure!(!key.trim().is_empty(), "Пустой ключ в Secret Service");
+            Ok(key)
+        }
+
+        fn write(&self, id: &str, key: &str) -> Result<()> {
+            anyhow::ensure!(
+                !key.trim().is_empty() && key.len() <= 2560,
+                "Пустой или слишком длинный ключ"
+            );
+            run(command("store", id), Some(key))?.context(UNAVAILABLE)?;
+            Ok(())
+        }
+
+        fn delete(&self, id: &str) -> Result<()> {
+            run(command("clear", id), None)?;
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn arguments_address_one_account_and_store_uses_stdin() {
+            for action in ["lookup", "store", "clear"] {
+                let cmd = command(action, "calendar/a b");
+                assert_eq!(cmd.get_program(), "secret-tool");
+                let mut expected = vec![action];
+                if action == "store" {
+                    expected.push("--label=notetaker");
+                }
+                expected.extend(["service", "notetaker", "account", "calendar/a b"]);
+                assert!(cmd.get_args().eq(expected));
+            }
+            let bytes = run(Command::new("cat"), Some("test value"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(bytes, b"test value");
+        }
+
+        #[test]
+        fn only_silent_exit_one_means_absent() {
+            let execute = |script: &str| {
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", script]);
+                run(cmd, None)
+            };
+            assert_eq!(execute("exit 1").unwrap(), None);
+            assert_eq!(execute("exit 0").unwrap(), Some(vec![]));
+            for failure in [
+                execute("echo 'D-Bus unavailable' >&2; exit 1"),
+                execute("echo sensitive; exit 1"),
+                execute("exit 2"),
+                run(Command::new("/nonexistent/notetaker/secret-tool"), None),
+            ] {
+                let error = failure.unwrap_err();
+                assert!(!error.is::<CredentialNotFound>());
+                assert!(error.to_string().contains("secret-tool"));
+                assert!(!format!("{error:#}").contains("sensitive"));
+            }
+        }
+
+        #[test]
+        fn invalid_keys_are_rejected_before_starting_secret_tool() {
+            for key in [" ", &"x".repeat(2561)] {
+                let error = OsCredentialStore.write("test", key).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Пустой или слишком длинный ключ")
+                );
+            }
+        }
     }
 }
 

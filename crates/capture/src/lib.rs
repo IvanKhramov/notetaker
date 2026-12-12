@@ -5,6 +5,8 @@
 
 mod file;
 mod level;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 mod normalize;
@@ -16,6 +18,8 @@ mod windows;
 
 pub use file::{FileSource, PlaybackPace};
 pub use level::{LevelMeter, Levels, SILENCE_DBFS};
+#[cfg(target_os = "linux")]
+pub use linux::{LinuxSource, LinuxSource as LiveSource, inventory, live_sources};
 #[cfg(target_os = "macos")]
 pub use macos::{LiveSource, inventory, live_sources, microphone_processes};
 pub use normalize::Normalizer;
@@ -151,10 +155,10 @@ pub struct Inventory {
     pub warnings: Vec<String>,
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub struct LiveSource;
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 impl AudioSource for LiveSource {
     fn start(&mut self, _: std::sync::mpsc::SyncSender<CaptureMessage>) -> anyhow::Result<()> {
         anyhow::bail!("live capture not supported on this OS yet")
@@ -165,12 +169,12 @@ impl AudioSource for LiveSource {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn live_sources(_: LiveOptions) -> anyhow::Result<[LiveSource; 2]> {
     anyhow::bail!("live capture not supported on this OS yet")
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn inventory() -> anyhow::Result<Inventory> {
     anyhow::bail!("live capture not supported on this OS yet")
 }
