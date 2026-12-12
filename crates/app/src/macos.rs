@@ -34,7 +34,7 @@ extern "C-unwind" fn should_terminate(
     repaint();
     // TerminateCancel would abort a logout or restart. TerminateLater keeps the
     // session waiting while state.exit() finalizes the recording; the run loop
-    // stays in common modes, so the UI keeps drawing. finish_termination() replies.
+    // stays in common modes, so the UI keeps drawing. reply_to_termination() replies.
     NSApplicationTerminateReply::TerminateLater
 }
 
@@ -116,16 +116,15 @@ pub fn reopen_requested() -> bool {
     REOPEN.replace(false)
 }
 
-/// Let AppKit end the process once shutdown is complete. Returns false when no
-/// AppKit termination is waiting and the caller closes the window as usual.
-pub fn finish_termination() -> bool {
+/// Resolve a pending AppKit quit request, including a return to settings.
+pub fn reply_to_termination(terminate: bool) -> bool {
     if !TERMINATE_PENDING.replace(false) {
         return false;
     }
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
     };
-    NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(true);
+    NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(terminate);
     true
 }
 

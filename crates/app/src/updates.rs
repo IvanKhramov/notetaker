@@ -106,8 +106,11 @@ impl Updates {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.receiver = None;
+                    self.manual = false;
+                    self.message =
+                        Some("Операция обновления прервалась. Повторите попытку.".into());
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_secs(1)),
             }
         }
         if enabled

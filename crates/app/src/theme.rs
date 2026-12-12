@@ -45,6 +45,7 @@ pub struct Palette {
     pub accent_hover: Color32,
     pub on_accent: Color32,
     pub red: Color32,
+    pub danger_fill: Color32,
     pub warning: Color32,
 }
 impl Palette {
@@ -53,7 +54,7 @@ impl Palette {
         if dark {
             Self {
                 bg: rgb(27, 27, 26),
-                tertiary: rgb(119, 118, 112),
+                tertiary: rgb(155, 154, 148),
                 border_strong: rgb(61, 61, 58),
                 sidebar: rgb(22, 22, 21),
                 card: rgb(35, 35, 34),
@@ -66,6 +67,7 @@ impl Palette {
                 accent: rgb(95, 176, 108),
                 accent_hover: rgb(81, 158, 94),
                 on_accent: rgb(15, 36, 19),
+                danger_fill: rgb(181, 60, 50),
                 red: rgb(224, 103, 91),
                 warning: rgb(218, 170, 72),
             }
@@ -85,6 +87,7 @@ impl Palette {
                 accent: rgb(47, 122, 61),
                 accent_hover: rgb(40, 106, 53),
                 on_accent: Color32::WHITE,
+                danger_fill: rgb(196, 69, 58),
                 red: rgb(196, 69, 58),
                 warning: rgb(153, 103, 18),
             }
@@ -496,10 +499,10 @@ impl<'a> Dialog<'a> {
                         }),
                 )
                 .show(ctx, body);
-            close |= modal_should_close(&response);
+            close |= self.closable && modal_should_close(&response);
         }
         // Esc closes the dialog unless a menu or combo box is open and takes it first.
-        close |= self.anchored && !popup_was_open && escape_to_close(ctx);
+        close |= self.closable && self.anchored && !popup_was_open && escape_to_close(ctx);
         if close && let Some(open) = self.open {
             *open = false;
         }
@@ -651,8 +654,8 @@ impl egui::Widget for Button<'_> {
             ),
             ButtonStyle::Danger => (Color32::TRANSPARENT, p.hover, p.red, Stroke::NONE),
             ButtonStyle::DangerFilled => (
-                p.red,
-                p.red.gamma_multiply(0.85),
+                p.danger_fill,
+                p.danger_fill.gamma_multiply(0.85),
                 Color32::WHITE,
                 Stroke::NONE,
             ),
@@ -671,6 +674,8 @@ impl egui::Widget for Button<'_> {
             mix(base, hover, hovering),
             if self.variant == ButtonStyle::Primary {
                 p.accent_hover
+            } else if self.variant == ButtonStyle::DangerFilled {
+                hover
             } else {
                 p.selected
             },
@@ -1456,6 +1461,12 @@ mod refresh_tests {
                 assert!(contrast(p.tertiary, bg) >= 3.0);
             }
             assert!(contrast(p.accent, p.on_accent) >= 4.5);
+            assert!(contrast(p.danger_fill, Color32::WHITE) >= 4.5);
+            if dark {
+                for bg in [p.bg, p.sidebar, p.card, p.hover, p.selected] {
+                    assert!(contrast(p.tertiary, bg) >= 4.5);
+                }
+            }
         }
     }
     #[test]
@@ -1782,9 +1793,8 @@ pub fn toast(
                                 if !hovered && !focused && !ui.input(|i| i.has_touch_screen()) {
                                     ui.multiply_opacity(0.0);
                                 }
-                                result.close = icon_button(ui, icons::X, "Закрыть уведомление")
-                                    .on_hover_text("Закрыть уведомление")
-                                    .clicked();
+                                result.close =
+                                    icon_button(ui, icons::X, "Закрыть уведомление").clicked();
                             });
                             ui.vertical(|ui| {
                                 ui.horizontal_wrapped(|ui| {
@@ -1990,6 +2000,24 @@ mod interaction_tests {
         }
     }
     #[test]
+    fn escape_does_not_dismiss_a_nonclosable_modal() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let mut open = true;
+        for input in [egui::RawInput::default(), escape_input()] {
+            ctx.run_pass(input, |ctx| {
+                assert!(
+                    !modal(ctx, "Обработка")
+                        .open(&mut open)
+                        .closable(false)
+                        .show(ctx, |_| {})
+                );
+            })
+            .drop_without_applying_deltas();
+        }
+        assert!(open);
+    }
+    #[test]
     fn escape_closes_modal_but_not_through_an_open_popup() {
         for popup in [false, true] {
             let ctx = egui::Context::default();
@@ -2183,7 +2211,7 @@ impl egui::Widget for Checkbox<'_> {
             egui::StrokeKind::Inside,
         );
         if *self.value {
-            paint_icon(ui, square.center(), icons::CHECK, 12.0, Color32::WHITE);
+            paint_icon(ui, square.center(), icons::CHECK, 12.0, p.on_accent);
         }
         focus_ring(ui, &response.clone().with_new_rect(square), 4);
         if !self.label.is_empty() {
@@ -2391,6 +2419,7 @@ pub fn meeting_row(
         );
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), title));
+    focus_ring(ui, &response, RADIUS_CONTROL);
     (response, record)
 }
 pub fn submenu<R>(
@@ -2767,28 +2796,26 @@ pub fn recording_status(
 
 /// The same thin track for measured and indeterminate preparation progress.
 pub fn progress(ui: &mut egui::Ui, fraction: Option<f32>, width: f32) -> egui::Response {
-    if let Some(fraction) = fraction {
-        return ui.add(
-            egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
-                .desired_width(width)
-                .desired_height(3.0),
-        );
-    }
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width.max(1.0), 3.0), egui::Sense::hover());
     if ui.is_rect_visible(rect) {
-        ui.ctx().request_repaint();
-        ui.painter()
-            .rect_filled(rect, 1, ui.visuals().extreme_bg_color);
-        let t = ui.input(|input| input.time) as f32;
-        let start = rect.left() + (t.sin() + 1.0) * 0.5 * rect.width() * 0.75;
+        let p = Palette::of(ui);
+        ui.painter().rect_filled(rect, 1, p.border);
+        let (offset, fill) = if let Some(fraction) = fraction {
+            (0.0, fraction.clamp(0.0, 1.0))
+        } else {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+            let t = ui.input(|input| input.time) as f32;
+            ((t.sin() + 1.0) * 0.375, 0.25)
+        };
         ui.painter().rect_filled(
             egui::Rect::from_min_size(
-                egui::pos2(start, rect.top()),
-                egui::vec2(rect.width() * 0.25, 3.0),
+                rect.left_top() + egui::vec2(rect.width() * offset, 0.0),
+                egui::vec2(rect.width() * fill, rect.height()),
             ),
             1,
-            ui.visuals().selection.bg_fill,
+            p.accent,
         );
     }
     response
@@ -2797,7 +2824,8 @@ pub fn progress(ui: &mut egui::Ui, fraction: Option<f32>, width: f32) -> egui::R
 pub fn spinner(ui: &mut egui::Ui) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
     if ui.is_rect_visible(rect) {
-        ui.ctx().request_repaint();
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
         let phase = ui.input(|input| input.time) as f32 * std::f32::consts::TAU;
         let points = (0..=32)
             .map(|index| {

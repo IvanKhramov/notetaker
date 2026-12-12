@@ -305,6 +305,7 @@ pub struct SummaryStatus {
 
 pub struct Document {
     pub speaker_ui: crate::speakers::SpeakerUi,
+    pub series_busy: bool,
     pub attachments_pending: usize,
     pub notes_cursor: Option<std::ops::Range<usize>>,
     pub inserted_cursor: Option<usize>,
@@ -326,6 +327,7 @@ impl Document {
             .unwrap_or_else(|| "general".into());
         Self {
             speaker_ui: Default::default(),
+            series_busy: false,
             attachments_pending: 0,
             notes_cursor: None,
             inserted_cursor: None,
@@ -483,7 +485,6 @@ pub struct AppState {
     prefilled_title: Option<String>,
     selected_event: Option<notetaker_core::calendar::CalendarEvent>,
     pub generation_cancel: notetaker_llm::Cancellation,
-    generation_is_cli: bool,
     pending_summary: Option<PathBuf>,
     pub skipped_summaries: HashMap<PathBuf, String>,
     pub ready: bool,
@@ -504,7 +505,8 @@ pub struct AppState {
     pub listing: bool,
     request: u64,
     pub documents: HashMap<PathBuf, Document>,
-    loading: HashSet<PathBuf>,
+    loading: HashMap<PathBuf, Meeting>,
+    pub load_error: Option<(Meeting, String)>,
     prosody_running: Option<ProsodyJob>,
     prosody_pending: Option<PathBuf>,
     prosody_errors: HashMap<PathBuf, String>,
@@ -602,7 +604,6 @@ impl AppState {
             prefilled_title: None,
             selected_event: None,
             generation_cancel: notetaker_llm::Cancellation::default(),
-            generation_is_cli: false,
             pending_summary: None,
             skipped_summaries: HashMap::new(),
             ready: false,
@@ -626,7 +627,8 @@ impl AppState {
             prosody_running: None,
             prosody_pending: None,
             prosody_errors: HashMap::new(),
-            loading: HashSet::new(),
+            loading: HashMap::new(),
+            load_error: None,
             selected: None,
             ktalk: Default::default(),
             tab: Tab::Enhanced,
@@ -800,6 +802,9 @@ impl AppState {
         else {
             return;
         };
+        if document.series_busy {
+            return;
+        }
         let command = Command::Attach {
             meeting: document.data.meeting.clone(),
             inputs,
@@ -877,9 +882,16 @@ impl AppState {
         let Some(doc) = self.documents.get_mut(&path) else {
             return;
         };
-        if doc.saving || doc.dirty.any() || self.enhancing.is_some() || self.recording.busy() {
+        if doc.saving
+            || doc.speaker_ui.busy
+            || doc.attachments_pending > 0
+            || doc.dirty.any()
+            || self.enhancing.is_some()
+            || self.recording.busy()
+        {
             return;
         }
+        doc.series_busy = true;
         doc.saving = true;
         doc.speaker_ui.busy = true;
         let command = Command::InsertSeriesContext {
@@ -887,18 +899,39 @@ impl AppState {
             previous,
             revision: doc.data.revisions.notes,
         };
-        self.send(command);
+        if self.tx.send(command).is_err() {
+            self.apply(Event::SeriesContext {
+                path,
+                result: Err("Фоновый поток завершился; перезапустите приложение".into()),
+            });
+        }
     }
     pub fn select(&mut self, meeting: Meeting) {
         self.flush();
         let path = meeting.path().to_owned();
         self.tasks_open = false;
         self.refresh_tasks();
+        self.load_error = None;
+        self.task_target = None;
+        self.search_target = self.search_target.take().filter(|(p, _)| p == &path);
         self.selected = Some(path.clone());
         if self.documents.contains_key(&path) {
             self.maybe_recompute_prosody(&path);
-        } else if self.loading.insert(path) {
-            self.send(Command::Load(meeting));
+        } else {
+            self.load_document(meeting);
+        }
+    }
+    pub fn load_document(&mut self, meeting: Meeting) {
+        let path = meeting.path().to_owned();
+        if self.loading.contains_key(&path) {
+            return;
+        }
+        self.loading.insert(path.clone(), meeting.clone());
+        if self.tx.send(Command::Load(meeting)).is_err() {
+            self.apply(Event::Loaded {
+                path,
+                result: Err("Фоновый поток завершился; перезапустите приложение".into()),
+            });
         }
     }
     fn maybe_recompute_prosody(&mut self, path: &std::path::Path) {
@@ -1064,7 +1097,7 @@ impl AppState {
         if self.ktalk.editing(&path) {
             return;
         }
-        if self.ktalk.busy
+        if (self.ktalk.busy || self.ktalk.learning.busy() || self.exit_requested)
             && self.settings.voice_library
             && matches!(&edit,notetaker_core::SpeakerEdit::Rename {speaker,..} if self.documents.get(&path).is_some_and(|document|document.data.transcript.ktalk_sources.contains_key(speaker)))
         {
@@ -1367,6 +1400,8 @@ impl AppState {
         ) {
             if matches!(prompt, CallPrompt::Stop { .. }) {
                 self.recording.call_ended = true;
+            } else if !self.settings.detect_calls {
+                return;
             }
             self.call_prompt = Some(prompt);
         }
@@ -1558,6 +1593,9 @@ impl AppState {
         self.title.clear();
         self.prefilled_title = None;
         self.selected_event = Some(event);
+        self.process_id = None;
+        self.record_source_missing = false;
+        self.record_options_pending = None;
         self.record_source_guard = None;
         self.record_microphone_id = None;
         self.record_model = self.settings.model.clone();
@@ -1618,13 +1656,19 @@ impl AppState {
         });
     }
     pub fn open_task(&mut self, task: &notetaker_core::Task) {
-        // Task source paths have already been checked by the index reader.
-        if let Ok(library) = notetaker_core::Library::open(&self.settings.library)
-            && let Ok(meeting) = task.meeting(&library)
-        {
-            self.select(meeting);
-            self.tab = Tab::Enhanced;
-            self.task_target = Some((task.path.clone(), task.line));
+        self.task_target = None;
+        let result = notetaker_core::Library::open(&self.settings.library)
+            .and_then(|library| task.meeting(&library));
+        match result {
+            Ok(meeting) => {
+                let path = meeting.path().to_owned();
+                self.select(meeting);
+                self.tab = Tab::Enhanced;
+                if self.load_error.is_none() {
+                    self.task_target = Some((path, task.line));
+                }
+            }
+            Err(error) => self.error = Some(format!("Не удалось открыть встречу: {error}")),
         }
     }
     #[allow(dead_code)] // Retained backend; this feature is no longer exposed in the UI.
@@ -1740,7 +1784,11 @@ impl AppState {
             root: self.settings.library.clone(),
             scope: self.chat.scope.clone(),
             live,
-            folder: self.folder_filter.clone(),
+            folder: if self.chat.scope.is_none() {
+                self.folder_filter.clone()
+            } else {
+                None
+            },
             question: self.chat.pending.clone(),
             history: self.chat.messages.iter().map(|m| m.turn.clone()).collect(),
             cancel: self.chat.cancel.clone(),
@@ -1975,7 +2023,6 @@ impl AppState {
             }
         };
         self.skipped_summaries.remove(&path);
-        self.generation_is_cli = provider.kind.is_cli();
         self.generation_cancel = notetaker_llm::Cancellation::default();
         document.template_pending = false;
         document.generation = Some(String::new());
@@ -1990,7 +2037,7 @@ impl AppState {
         self.send(command);
     }
     pub fn generation_cancellable(&self) -> bool {
-        self.enhancing.is_some() && self.generation_is_cli
+        self.enhancing.is_some()
     }
     pub fn retry_download(&mut self) {
         if self.downloading {
@@ -2157,7 +2204,7 @@ impl AppState {
             return;
         }
         self.connections.blur();
-        if self.settings_autosave.pending {
+        if self.settings_autosave.pending && self.settings_autosave.error.is_none() {
             self.settings_autosave
                 .edit(Instant::now(), false, self.settings_autosave.llm);
         }
@@ -2179,19 +2226,26 @@ impl AppState {
         }
         self.poll_settings(Instant::now());
     }
+    fn shutdown_work_finished(&self) -> bool {
+        self.prosody_running.is_none()
+            && self.pending_ai.is_empty()
+            && !self.ktalk.busy
+            && !self.ktalk.learning.busy()
+            && !self.connections.busy()
+            && !self.recording.busy()
+            && self.recording.assist.bookmarks_pending == 0
+            && !self.unsaved()
+            && !self.settings_pending
+    }
+    pub fn can_discard_settings(&self) -> bool {
+        self.exit_requested
+            && self.settings_autosave.error.is_some()
+            && self.shutdown_work_finished()
+    }
     pub fn can_exit(&self) -> bool {
         self.exit_requested
             && (self.shutdown.forced()
-                || (self.prosody_running.is_none()
-                    && self.pending_ai.is_empty()
-                    && !self.ktalk.busy
-                    && !self.ktalk.learning.busy()
-                    && !self.connections.busy()
-                    && !self.settings_autosave.pending
-                    && !self.recording.busy()
-                    && self.recording.assist.bookmarks_pending == 0
-                    && !self.unsaved()
-                    && !self.settings_pending))
+                || (!self.settings_autosave.pending && self.shutdown_work_finished()))
     }
     pub fn poll(&mut self) {
         // Bound one UI update even if ASR/LLM produced a burst.
@@ -2286,16 +2340,21 @@ impl AppState {
     }
     fn poll_detection(&mut self) {
         self.detector.configure(
-            self.ready && self.settings.detect_calls,
+            self.ready && (self.settings.detect_calls || self.settings.stop_on_call_end),
             self.settings.detect_browsers,
             self.settings.detect_any_microphone,
             &self.settings.call_apps,
         );
-        if !self.settings.detect_calls || self.exit_requested {
+        if self.exit_requested
+            || (!self.settings.detect_calls
+                && matches!(self.call_prompt, Some(CallPrompt::Start { .. })))
+        {
             self.call_prompt = None;
         }
         for event in self.detector.poll() {
-            if self.settings.detect_calls && !self.exit_requested {
+            if (self.settings.detect_calls || self.settings.stop_on_call_end)
+                && !self.exit_requested
+            {
                 self.detected(&event, Instant::now());
             }
         }
@@ -2382,15 +2441,23 @@ impl AppState {
             }
             Event::SeriesContext { path, result } => {
                 if let Some(doc) = self.documents.get_mut(&path) {
+                    doc.series_busy = false;
                     doc.saving = false;
                     doc.speaker_ui.busy = false;
-                }
-                match result {
-                    Ok(data) => {
-                        self.documents.insert(path, Document::new(*data));
-                        self.tab = Tab::Notes;
+                    if let Ok(data) = result.as_ref() {
+                        // Carry-over writes notes and can promote the meeting to Local.
+                        // Preserve concurrent edits in the summary and transcript.
+                        doc.data.meta = data.meta.clone();
+                        doc.data.notes.clone_from(&data.notes);
+                        doc.data.revisions.notes = data.revisions.notes;
+                        doc.changed();
+                        if self.selected.as_ref() == Some(&path) {
+                            self.tab = Tab::Notes;
+                        }
                     }
-                    Err(error) => self.error = Some(error),
+                }
+                if let Err(error) = result {
+                    self.error = Some(error);
                 }
             }
             Event::Tasks { root, result } => {
@@ -2425,9 +2492,8 @@ impl AppState {
                         if let Some(document) = self.documents.get(&path)
                             && !document.saving
                             && !document.dirty.any()
-                            && self.loading.insert(path)
                         {
-                            self.send(Command::Load(document.data.meeting.clone()));
+                            self.load_document(document.data.meeting.clone());
                         }
                     }
                 }
@@ -2487,7 +2553,9 @@ impl AppState {
                     }
                     Err(error) => {
                         self.chat.error = Some(error);
-                        self.chat.question = self.chat.pending.clone();
+                        if self.chat.question.is_empty() {
+                            self.chat.question = std::mem::take(&mut self.chat.pending);
+                        }
                     }
                 }
             }
@@ -2603,7 +2671,10 @@ impl AppState {
             }
             Event::Listed { .. } => {}
             Event::Loaded { path, result } => {
-                let opening = self.loading.remove(&path) && self.selected.as_ref() == Some(&path);
+                let opening = self
+                    .loading
+                    .remove(&path)
+                    .filter(|_| self.selected.as_ref() == Some(&path));
                 match result {
                     Ok(data) => {
                         if let Some(document) = self.documents.get_mut(&path) {
@@ -2614,11 +2685,22 @@ impl AppState {
                         } else {
                             self.documents.insert(path.clone(), Document::new(data));
                         }
-                        if opening {
+                        if opening.is_some() {
+                            self.load_error = None;
                             self.maybe_recompute_prosody(&path);
                         }
                     }
-                    Err(error) => self.error = Some(error),
+                    Err(error) => {
+                        if let Some(meeting) = opening {
+                            self.task_target = None;
+                            self.search_target = None;
+                            if !self.documents.contains_key(&path) {
+                                self.load_error = Some((meeting, error));
+                                return;
+                            }
+                        }
+                        self.error = Some(error);
+                    }
                 }
             }
             Event::Saved { path, result } => {
@@ -2755,9 +2837,8 @@ impl AppState {
                                 .is_some_and(|doc| !doc.saving && !doc.dirty.any())
                         {
                             let document = self.documents.remove(&other).expect("cached meeting");
-                            if self.selected.as_ref() == Some(&other) && self.loading.insert(other)
-                            {
-                                self.send(Command::Load(document.data.meeting));
+                            if self.selected.as_ref() == Some(&other) {
+                                self.load_document(document.data.meeting);
                             }
                         }
                     }
@@ -2792,6 +2873,9 @@ impl AppState {
                     self.documents.remove(&path);
                     if self.selected.as_ref() == Some(&path) {
                         self.selected = None;
+                        self.task_target = None;
+                        self.search_target = None;
+                        self.load_error = None;
                     }
                     self.notices.push((
                         crate::theme::ToastLevel::Success,
@@ -2847,6 +2931,9 @@ impl AppState {
                 let path = document.meeting.path().to_owned();
                 self.tasks_open = false;
                 self.selected = Some(path.clone());
+                self.task_target = None;
+                self.search_target = None;
+                self.load_error = None;
                 self.tab = Tab::Notes;
                 self.recording.path = Some(path.clone());
                 self.recording.stop = Some(stop);
@@ -2895,17 +2982,9 @@ impl AppState {
                             }
                         }
                         PipelineEvent::CaptureEvent(CaptureEvent::Error { channel, .. }) => {
-                            if cfg!(target_os = "macos")
-                                || *channel == notetaker_capture::Channel::Mic
-                            {
-                                self.permissions.capture_failed(
-                                    if *channel == notetaker_capture::Channel::Mic {
-                                        0
-                                    } else {
-                                        1
-                                    },
-                                );
-                            }
+                            self.permissions.capture_failed(usize::from(
+                                *channel != notetaker_capture::Channel::Mic,
+                            ));
                         }
                         PipelineEvent::Levels { mic, system } => {
                             if *mic > 0.0005 {
@@ -3091,7 +3170,6 @@ impl AppState {
             }
             Event::Enhanced { path, result } => {
                 self.enhancing = None;
-                self.generation_is_cli = false;
                 if let Some(doc) = self.documents.get_mut(&path) {
                     doc.generation = None;
                     match result {
@@ -3239,10 +3317,12 @@ impl AppState {
                             self.calendar_generation += 1;
                             self.calendar_checked = None;
                         }
-                        if self.settings.detect_calls != settings.detect_calls
-                            || self.settings.detect_browsers != settings.detect_browsers
-                            || self.settings.detect_any_microphone != settings.detect_any_microphone
-                            || self.settings.call_apps != settings.call_apps
+                        if matches!(self.call_prompt, Some(CallPrompt::Start { .. }))
+                            && (self.settings.detect_calls != settings.detect_calls
+                                || self.settings.detect_browsers != settings.detect_browsers
+                                || self.settings.detect_any_microphone
+                                    != settings.detect_any_microphone
+                                || self.settings.call_apps != settings.call_apps)
                         {
                             self.call_prompt = None;
                         }
@@ -3270,6 +3350,9 @@ impl AppState {
                             self.semantic_note = None;
                             self.search_target = None;
                             self.loading.clear();
+                            self.load_error = None;
+                            self.task_target = None;
+                            self.search_target = None;
                         }
                         self.status = "Настройки сохранены".into();
                         if changed_library {
@@ -3339,6 +3422,20 @@ pub fn edit_segment(transcript: &mut Transcript, id: Uuid, text: String) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_settings_require_explicit_discard_and_cannot_bypass_meeting_edits() {
+        let (mut state, _commands, _root, path) = fixture();
+        state.exit_requested = true;
+        state.settings_autosave.pending = true;
+        state.settings_autosave.error = Some("invalid".into());
+        assert!(!state.can_exit());
+        assert!(state.can_discard_settings());
+        state.documents.get_mut(&path).unwrap().dirty.notes = true;
+        assert!(!state.can_discard_settings());
+        state.documents.get_mut(&path).unwrap().dirty.notes = false;
+        state.settings_autosave = Default::default();
+        assert!(state.can_exit());
+    }
     #[test]
     fn exit_guards_cover_only_durable_work_and_force_overrides_them() {
         type Block = fn(&mut AppState, &PathBuf);
@@ -5262,6 +5359,55 @@ mod tests {
         assert!(state.error.is_none());
     }
     #[test]
+    fn failed_chat_restores_the_question_without_overwriting_a_new_draft() {
+        let (mut state, commands, _root, path) = fixture();
+        state.folder_filter = Some("other".into());
+        state.chat.open(
+            Some(state.documents[&path].data.meeting.clone()),
+            "Meeting".into(),
+        );
+        state.chat.question = "/question".into();
+        state.ask();
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::Chat { folder: None, .. }
+        ));
+        state.apply(Event::ChatDone(Err("failed".into())));
+        assert_eq!(state.chat.question, "/question");
+        state.ask();
+        state.chat.question = "next".into();
+        state.apply(Event::ChatDone(Err("failed".into())));
+        assert_eq!(state.chat.question, "next");
+    }
+    #[test]
+    fn carry_over_locks_notes_and_preserves_other_edits() {
+        let (mut state, commands, _root, path) = fixture();
+        state.insert_series_context(Uuid::now_v7());
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::InsertSeriesContext { .. }
+        ));
+        assert!(state.documents[&path].series_busy);
+        state.attach(vec![crate::attachments::ImageInput::File(
+            "image.png".into(),
+        )]);
+        assert!(commands.try_recv().is_err());
+        let doc = state.documents.get_mut(&path).unwrap();
+        doc.data.enhanced = "draft".into();
+        doc.dirty.enhanced = true;
+        let mut data = DocumentData::read(doc.data.meeting.clone()).unwrap();
+        data.notes = "context".into();
+        state.apply(Event::SeriesContext {
+            path: path.clone(),
+            result: Ok(Box::new(data)),
+        });
+        let doc = &state.documents[&path];
+        assert!(!doc.series_busy && !doc.saving && !doc.speaker_ui.busy);
+        assert_eq!(doc.data.notes, "context");
+        assert!(doc.dirty.enhanced);
+        assert_eq!(doc.data.enhanced, "draft");
+    }
+    #[test]
     fn search_and_chat_commands_carry_selected_filters() {
         let (mut state, commands, _root, _path) = fixture();
         state.folder_filter = Some("client".into());
@@ -5818,17 +5964,17 @@ mod tests {
             ..Default::default()
         });
         // HTTP default with a CLI scenario, then CLI default with HTTP scenario.
-        for (default, scenario, expected) in [("ollama", "cli", true), ("cli", "ollama", false)] {
+        for (default, scenario) in [("ollama", "cli"), ("cli", "ollama")] {
             state.llm.defaults.hybrid = default.into();
             state.llm.scenarios.summary.provider = scenario.into();
             state.enhance();
-            assert_eq!(state.generation_cancellable(), expected);
+            assert!(state.generation_cancellable());
             let Command::Enhance { provider, .. } = commands.try_recv().unwrap() else {
                 panic!("expected generation");
             };
             assert_eq!(provider.id, scenario);
             state.llm.scenarios.summary.provider = default.into();
-            assert_eq!(state.generation_cancellable(), expected);
+            assert!(state.generation_cancellable());
             state.apply(Event::Enhanced {
                 path: path.clone(),
                 result: Err("cancelled".into()),
@@ -5841,7 +5987,7 @@ mod tests {
         state.documents.get_mut(&path).unwrap().data.meta.mode = notetaker_core::Mode::Local;
         state.llm.scenarios.summary.provider = "cli".into();
         state.enhance();
-        assert!(!state.generation_cancellable());
+        assert!(state.generation_cancellable());
         let Command::Enhance { provider, .. } = commands.try_recv().unwrap() else {
             panic!("expected generation");
         };
@@ -5930,10 +6076,13 @@ mod calendar_tests {
             meeting_title: Some("Имя звонка".into()),
         }]);
         let event = state.calendar_events[0].clone();
+        state.process_id = Some(5);
+        state.settings.detect_calls = false;
         state.start_event(event.clone());
         let Command::Record(request) = commands.try_recv().unwrap() else {
             panic!("expected recording");
         };
+        assert!(request.process_id.is_none());
         assert_eq!(request.event.unwrap().link.uid, event.link.uid);
         assert_eq!(request.title, event.link.title);
         assert_eq!(state.recording.call_id, Some((42, 100)));

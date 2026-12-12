@@ -1090,7 +1090,7 @@ fn settings_draft(state: &State) -> Settings {
     settings
 }
 pub fn settings_blur(state: &mut State) -> Option<Job> {
-    if state.busy || !state.settings_edited {
+    if state.busy || state.learning.busy() || !state.settings_edited {
         return None;
     }
     let mut settings = settings_draft(state);
@@ -1101,12 +1101,10 @@ pub fn settings_blur(state: &mut State) -> Option<Job> {
     if settings.validate().is_err() || state.key.is_empty() && (!state.saved || !same_origin) {
         return None;
     }
-    let key = (!state.key.is_empty()).then(|| std::mem::take(&mut state.key));
+    let key = (!state.key.is_empty()).then(|| state.key.clone());
     if key.is_some() {
         settings.api_key_env = None;
     }
-    state.replacing = false;
-    state.settings_edited = false;
     Some(Job::Save { settings, key })
 }
 pub fn settings_ui(ui: &mut eframe::egui::Ui, state: &mut State) -> Option<Job> {
@@ -1427,7 +1425,10 @@ pub fn windows(ctx: &eframe::egui::Context, state: &mut crate::state::AppState) 
                                         &format!(
                                             "{} · {}",
                                             recording.title,
-                                            recording.created_date.format("%d.%m %H:%M")
+                                            recording
+                                                .created_date
+                                                .with_timezone(&chrono::Local)
+                                                .format("%d.%m %H:%M")
                                         ),
                                         ButtonStyle::Secondary,
                                     )
@@ -1474,7 +1475,10 @@ pub fn windows(ctx: &eframe::egui::Context, state: &mut crate::state::AppState) 
             });
         }
     }
-    if close && !state.ktalk.busy {
+    if close {
+        if state.ktalk.busy {
+            state.ktalk.cancel.cancel();
+        }
         state.ktalk.preview_open = false;
         state.ktalk.preview = None;
     }
@@ -1498,7 +1502,16 @@ pub fn windows(ctx: &eframe::egui::Context, state: &mut crate::state::AppState) 
                 if theme::button(ui, "Отмена", ButtonStyle::Ghost).clicked() {
                     state.ktalk.merge = None;
                 }
-                if theme::button(ui, "Объединить", ButtonStyle::DangerFilled).clicked() {
+                if ui
+                    .add_enabled_ui(
+                        !state.ktalk.busy
+                            && !state.ktalk.learning.busy()
+                            && !state.settings_pending,
+                        |ui| theme::button(ui, "Объединить", ButtonStyle::DangerFilled),
+                    )
+                    .inner
+                    .clicked()
+                {
                     job = Some(Job::Merge {
                         root: state.settings.library.clone(),
                         from: from.clone(),
@@ -1896,6 +1909,9 @@ impl crate::state::AppState {
                 }
             }
             Message::Saved(settings) => {
+                self.ktalk.key.clear();
+                self.ktalk.replacing = false;
+                self.ktalk.settings_edited = false;
                 self.ktalk.automatic_draft = None;
                 self.ktalk.saved = true;
                 self.llm.ktalk = Some(settings.clone());
@@ -2524,6 +2540,33 @@ mod tests {
             1
         );
         assert!(read_progress(&task.meeting).unwrap().enrol_pending);
+    }
+    #[test]
+    fn cancelling_a_busy_preview_reaches_the_job() {
+        let (mut state, _commands, _events) = crate::test_ui::state();
+        state.ktalk.busy = true;
+        state.ktalk.preview_open = true;
+        let ctx = eframe::egui::Context::default();
+        crate::theme::install(&ctx);
+        crate::test_ui::click(&ctx, &mut |ui| windows(ui.ctx(), &mut state), "Отмена");
+        assert!(state.ktalk.cancel.token.is_cancelled());
+        assert!(!state.ktalk.preview_open);
+        assert!(state.ktalk.busy);
+    }
+    #[test]
+    fn key_survives_a_failed_save_until_confirmed() {
+        let (mut state, _commands, _events) = crate::test_ui::state();
+        state.ktalk.address = settings().base_url;
+        state.ktalk.key = "draft".into();
+        state.ktalk.settings_edited = true;
+        state.ktalk.replacing = true;
+        assert!(settings_blur(&mut state.ktalk).is_some());
+        state.ktalk_result(Message::Error("failed".into()));
+        assert_eq!(state.ktalk.key, "draft");
+        assert!(settings_blur(&mut state.ktalk).is_some());
+        state.ktalk_result(Message::Saved(settings()));
+        assert!(state.ktalk.key.is_empty());
+        assert!(!state.ktalk.replacing && !state.ktalk.settings_edited);
     }
     #[test]
     fn exit_cancels_the_operation_and_waits_for_its_completion() {

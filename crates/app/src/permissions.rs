@@ -38,6 +38,9 @@ impl Access {
             self.check_requested = true;
             self.repeat_after_microphone_prompt = false;
         }
+        if channels[0] == Permission::Granted && self.channels[0] != Permission::Granted {
+            self.failed[0] = false;
+        }
         if channels[0] != Permission::Unknown || self.channels[0] != Permission::Denied {
             self.channels[0] = channels[0];
         }
@@ -45,9 +48,6 @@ impl Access {
         // until a sound check or actual capture demonstrates that audio flows.
         if channels[1] != Permission::Unknown || self.channels[1] != Permission::Denied {
             self.channels[1] = channels[1];
-        }
-        if channels[0] == Permission::Granted {
-            self.failed[0] = false;
         }
         self.checked = true;
     }
@@ -80,6 +80,11 @@ impl Access {
     pub fn blocked(&self) -> Option<&'static str> {
         (self.channels[0] == Permission::Denied).then_some(MICROPHONE_DENIED)
     }
+    pub fn microphone_warning(&self) -> Option<&'static str> {
+        self.blocked().or_else(|| {
+            self.failed[0].then_some("Микрофон недоступен. Проверьте устройство и доступ")
+        })
+    }
     pub fn system_warning(&self) -> Option<&'static str> {
         if self.channels[1] == Permission::Denied {
             Some("Нет доступа к системному звуку")
@@ -95,7 +100,7 @@ impl Access {
     ) -> Option<crate::state::RecordingStatus> {
         let mut status = recording.status()?;
         if recording.phase == crate::state::Phase::Recording && !recording.importing {
-            if let Some(reason) = self.blocked().or_else(|| self.system_warning()) {
+            if let Some(reason) = self.microphone_warning().or_else(|| self.system_warning()) {
                 status.text = reason.into();
                 status.warning = true;
             } else if cfg!(target_os = "macos")
@@ -120,21 +125,34 @@ impl Access {
                     && recording.silent_channels()[1])
     }
     pub fn needs_help(&self) -> bool {
-        self.blocked().is_some() || self.system_warning().is_some()
+        self.microphone_warning().is_some() || self.system_warning().is_some()
     }
 }
-/// Open the privacy pane for the microphone, or on macOS for system audio
-/// (Screen & System Audio Recording).
+pub fn system_guidance() -> &'static str {
+    if cfg!(windows) {
+        "Параметры → Система → Звук. Проверьте устройство вывода и громкость."
+    } else {
+        "Системные настройки → Конфиденциальность и безопасность → Запись экрана и системного звука."
+    }
+}
+pub const SETTINGS_URLS: [&str; 4] = [
+    "ms-settings:privacy-microphone",
+    "ms-settings:sound",
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+];
+
 pub fn open_settings(ui: &mut egui::Ui, system: bool) {
-    if crate::theme::button(ui, "Открыть настройки", crate::theme::ButtonStyle::Ghost).clicked()
-    {
-        ui.ctx().open_url(egui::OpenUrl::new_tab(if cfg!(windows) {
-            "ms-settings:privacy-microphone"
-        } else if system {
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-        } else {
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-        }));
+    let label = if system {
+        "Открыть настройки звука"
+    } else {
+        "Открыть настройки"
+    };
+    if crate::theme::button(ui, label, crate::theme::ButtonStyle::Ghost).clicked() {
+        let base = if cfg!(windows) { 0 } else { 2 };
+        ui.ctx().open_url(egui::OpenUrl::new_tab(
+            SETTINGS_URLS[base + usize::from(system)],
+        ));
     }
 }
 pub fn blocked_action(ui: &mut egui::Ui, reason: Option<&str>) {
@@ -165,7 +183,7 @@ pub fn panel(ui: &mut egui::Ui, access: &Access, all: bool, busy: bool) -> bool 
             ui.weak(format!("Микрофон: {}", label(access.channels[0])));
             ui.weak(format!("Системный звук: {}", label(access.channels[1])));
         }
-        if let Some(reason) = access.blocked() {
+        if let Some(reason) = access.microphone_warning() {
             ui.label(reason);
             ui.weak(if cfg!(windows) {
                 "Параметры → Конфиденциальность и защита → Микрофон."
@@ -182,14 +200,18 @@ pub fn panel(ui: &mut egui::Ui, access: &Access, all: bool, busy: bool) -> bool 
             } else {
                 reason
             });
-            ui.weak("Системные настройки → Конфиденциальность и безопасность → Запись экрана и системного звука.");
-            ui.weak("Если macOS попросит, перезапустите notetaker после разрешения.");
+            ui.weak(system_guidance());
+            if !cfg!(windows) {
+                ui.weak("Если macOS попросит, перезапустите notetaker после разрешения.");
+            }
         }
         ui.horizontal_wrapped(|ui| {
-            open_settings(
-                ui,
-                access.blocked().is_none() && access.system_warning().is_some(),
-            );
+            if access.microphone_warning().is_some() || access.system_warning().is_none() {
+                open_settings(ui, false);
+            }
+            if access.system_warning().is_some() {
+                open_settings(ui, true);
+            }
             check = ui
                 .add_enabled_ui(!busy, |ui| {
                     crate::theme::button(ui, "Проверить снова", crate::theme::ButtonStyle::Ghost)
@@ -273,6 +295,25 @@ mod tests {
         });
         crate::test_ui::text_rect(&output.shapes, "Нет доступа к микрофону");
         crate::test_ui::text_rect(&output.shapes, "Открыть настройки");
+        output.drop_without_applying_deltas();
+    }
+    #[test]
+    fn both_capture_failures_offer_help_without_assuming_denial() {
+        let access = Access {
+            failed: [true, true],
+            ..Default::default()
+        };
+        assert!(access.blocked().is_none());
+        assert!(access.microphone_warning().is_some());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let output = crate::test_ui::frame(&ctx, vec![], &mut |ui| {
+            panel(ui, &access, false, false);
+        });
+        for label in ["Открыть настройки", "Открыть настройки звука"]
+        {
+            crate::test_ui::text_rect(&output.shapes, label);
+        }
         output.drop_without_applying_deltas();
     }
     #[test]

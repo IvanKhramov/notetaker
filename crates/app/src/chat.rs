@@ -27,7 +27,6 @@ impl Panel {
         }
         if self.scope.as_ref().map(|m| m.path()) != scope.as_ref().map(|m| m.path()) {
             self.messages.clear();
-            self.question.clear();
             self.error = None;
         }
         self.scope = scope;
@@ -210,6 +209,9 @@ pub struct Recipes {
 }
 
 impl Recipes {
+    pub fn captures_input(&self, input: &str) -> bool {
+        input.starts_with('/') && self.dismissed.as_deref() != Some(input)
+    }
     pub fn show(&mut self, ui: &mut egui::Ui, input: &mut String, root: &std::path::Path) -> bool {
         let Some(query) = input.strip_prefix('/') else {
             self.query = None;
@@ -383,6 +385,7 @@ mod recipe_ui_tests {
         .drop_without_applying_deltas();
         assert_eq!(input, "/РИСКИ");
         assert_eq!(menu.dismissed.as_deref(), Some("/РИСКИ"));
+        assert!(!menu.captures_input("/РИСКИ"));
     }
     #[test]
     fn enter_in_another_field_does_not_send_a_recipe() {

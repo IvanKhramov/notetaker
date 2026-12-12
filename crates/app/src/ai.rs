@@ -217,7 +217,7 @@ impl Connections {
                         provider: card.provider.clone(),
                         key: card.key.clone(),
                         cancel: Cancellation::default(),
-                        verified: false,
+                        verified: card.verified,
                     });
                 }
                 Err(error) => {
@@ -268,12 +268,12 @@ impl Connections {
         card.busy = false;
         card.installing = false;
         card.signing_in = false;
-        // A saved change is unchecked again; a failed call proves nothing.
+        // Saving the same checked draft does not invalidate its verification.
         card.verified = response.result.is_ok()
             && match response.operation {
                 Operation::Check | Operation::Default | Operation::Login => true,
-                Operation::Models => card.verified,
-                Operation::Save | Operation::Install => false,
+                Operation::Models | Operation::Save => card.verified,
+                Operation::Install => false,
             };
         card.installed = card
             .cli
@@ -288,7 +288,9 @@ impl Connections {
                     card.status = "Установлено. Теперь войдите в подписку".into();
                     return;
                 }
-                card.status = if response.operation == Operation::Save {
+                card.status = if response.operation == Operation::Save && card.verified {
+                    "Подключено · сохранено".into()
+                } else if response.operation == Operation::Save {
                     "Сохранено · соединение не проверено".into()
                 } else if response.operation == Operation::Login {
                     // The latency of a sign-in is the user's time in the browser.
@@ -299,10 +301,11 @@ impl Connections {
                 if card.edited.is_none() {
                     card.provider = response.provider.clone();
                 }
-                if !models.is_empty() {
+                if let Some(first) = models.first() {
                     card.models = models.clone();
                     if !models.contains(&card.provider.model) {
-                        card.provider.model = models[0].clone();
+                        card.provider.model = first.clone();
+                        card.verified = false;
                     }
                 }
                 if matches!(response.operation, Operation::Default | Operation::Save)
@@ -364,6 +367,7 @@ impl Connections {
                         ui.label("API-ключ (пусто - использовать сохранённый)");
                         ui.add_enabled_ui(cfg!(any(windows, target_os = "macos")), |ui| {
                             let response = ui.add(crate::theme::text_field(&mut card.key).password(true));
+                            if response.changed() { card.verified = false; }
                             card.key_editing = response.has_focus();
                             key_blur = response.lost_focus() && !card.key.is_empty();
                         });
@@ -386,6 +390,7 @@ impl Connections {
                     }); }
                 });
                 if before != serde_json::to_value(&card.provider).expect("provider serialize") {
+                    card.verified = false;
                     card.save_error = false;
                     card.edited = Some(Instant::now() + if typing { Duration::from_millis(700) } else { Duration::ZERO });
                 }
@@ -610,11 +615,14 @@ pub fn execute(mut action: Action) -> Response {
             || (action.index == 2 && action.operation == Operation::Default)
         {
             let models = action.cancel.wait(move || provider.models())?;
+            let first = models
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("Провайдер не вернул доступных моделей"))?;
             if action.index == 2 && !models.contains(&action.provider.model) {
                 action.provider.model = if models.iter().any(|id| id == "claude-sonnet-4-6") {
                     "claude-sonnet-4-6".into()
                 } else {
-                    models[0].clone()
+                    first.clone()
                 };
             }
             models
@@ -692,6 +700,26 @@ mod tests {
         assert!(connections.autosaves().is_empty());
     }
 
+    #[test]
+    fn autosaving_a_checked_draft_keeps_it_verified() {
+        let mut connections = Connections::default();
+        connections.cards[2].edited = Some(Instant::now());
+        let mut response = Response {
+            index: 2,
+            operation: Operation::Check,
+            provider: connections.cards[2].provider.clone(),
+            result: Ok(Vec::new()),
+            latency: Duration::ZERO,
+        };
+        connections.apply(&response);
+        assert!(connections.autosaves().pop().unwrap().verified);
+        response.operation = Operation::Save;
+        connections.apply(&response);
+        assert!(connections.cards[2].verified);
+        response.result = Err("failed".into());
+        connections.apply(&response);
+        assert!(!connections.cards[2].verified);
+    }
     #[test]
     fn incomplete_connection_does_not_reach_the_worker() {
         let mut connections = Connections::default();

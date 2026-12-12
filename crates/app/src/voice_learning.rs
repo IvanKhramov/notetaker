@@ -470,7 +470,7 @@ pub fn settings(ui: &mut eframe::egui::Ui, state: &mut AppState) {
                 ui.vertical(|ui| {
                     if learning.busy() {
                         ui.horizontal(|ui| {
-                            ui.spinner();
+                            theme::spinner(ui);
                             ui.weak(if learning.control.token.is_cancelled() {
                                 "Останавливаю…"
                             } else {
@@ -506,15 +506,19 @@ pub fn settings(ui: &mut eframe::egui::Ui, state: &mut AppState) {
                 }
             });
         } else if finished || failed_plan {
-            if skipped > 0 || !learning.queue.remaining.is_empty() || failed_plan {
-                theme::settings_footer(ui, |ui| {
-                    if theme::button(ui, "Повторить", ButtonStyle::Ghost).clicked() {
-                        learning.plan = None;
-                        learning.planned_period = None;
-                        learning.status.clear();
-                    }
-                });
-            }
+            let label = if finished && skipped == 0 && learning.queue.remaining.is_empty() {
+                "Проверить новые записи"
+            } else {
+                "Повторить"
+            };
+            theme::settings_footer(ui, |ui| {
+                if theme::button(ui, label, ButtonStyle::Ghost).clicked() {
+                    learning.plan = None;
+                    learning.planned_period = None;
+                    learning.status.clear();
+                    ui.ctx().request_repaint();
+                }
+            });
         } else {
             let reason = if !state.ktalk.saved {
                 Some("Сначала сохраните настройки Толка")
@@ -630,6 +634,36 @@ pub fn voice_settings(
 mod layout_tests {
     use super::*;
     #[test]
+    fn busy_learning_rejects_ktalk_rename_without_locking_the_document() {
+        let (mut state, commands, _events) = crate::test_ui::state();
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let meeting = library
+            .create_meeting(notetaker_core::MeetingMeta::new("Test", chrono::Utc::now()))
+            .unwrap();
+        let path = meeting.path().to_owned();
+        let mut data = crate::worker::DocumentData::read(meeting).unwrap();
+        data.transcript
+            .ktalk_sources
+            .insert("s1".into(), "person".into());
+        state
+            .documents
+            .insert(path.clone(), crate::state::Document::new(data));
+        state.selected = Some(path.clone());
+        state.settings.voice_library = true;
+        let (_tx, rx) = mpsc::channel();
+        state.ktalk.learning.receiver = Some(rx);
+        state.edit_speakers(notetaker_core::SpeakerEdit::Rename {
+            speaker: "s1".into(),
+            name: "Имя".into(),
+            is_me: false,
+            everywhere: false,
+        });
+        assert!(!state.documents[&path].speaker_ui.busy);
+        assert!(state.error.is_some());
+        assert!(commands.try_recv().is_err());
+    }
+    #[test]
     fn insufficient_disk_space_stops_the_queue_without_consuming_the_recording() {
         let (mut state, _, _) = crate::test_ui::state();
         let root = tempfile::tempdir().unwrap();
@@ -715,7 +749,7 @@ mod layout_tests {
 
     #[test]
     fn learning_card_has_one_action_and_the_status_precedes_it_in_each_phase() {
-        for phase in 0..4 {
+        for phase in 0..5 {
             let ctx = eframe::egui::Context::default();
             theme::install(&ctx);
             let (mut state, _, _) = crate::test_ui::state();
@@ -742,6 +776,14 @@ mod layout_tests {
                     state.ktalk.learning.queue.people =
                         (0..9).map(|i| format!("person-{i}")).collect();
                     ("Запись 7 из 42 · выучено людей: 9", "Остановить")
+                }
+                4 => {
+                    state.ktalk.learning.queue = LearningQueue {
+                        total: 38,
+                        attempted: 38,
+                        ..Default::default()
+                    };
+                    ("Выучено людей: 0, из 38 записей", "Проверить новые записи")
                 }
                 _ => {
                     state.ktalk.learning.queue = LearningQueue {

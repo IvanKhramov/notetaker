@@ -265,8 +265,7 @@ impl Panel {
                 ..Self::default()
             };
         }
-        if let Some(response) = self.receiver.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.receiver = None;
+        if let Some(response) = crate::worker::poll_result(ctx, &mut self.receiver) {
             self.revision = self.revision.wrapping_add(1);
             self.series_layouts.clear();
             match response {

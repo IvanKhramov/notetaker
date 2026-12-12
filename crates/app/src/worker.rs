@@ -449,6 +449,26 @@ pub enum Event {
     SettingsSaved(Result<(Settings, LlmSettings), String>, bool),
 }
 
+/// A dropped sender must release the panel just like an explicit job error.
+pub fn poll_result<T>(
+    ctx: &eframe::egui::Context,
+    receiver: &mut Option<Receiver<Result<T, String>>>,
+) -> Option<Result<T, String>> {
+    let result = match receiver.as_ref()?.try_recv() {
+        Ok(result) => result,
+        Err(mpsc::TryRecvError::Empty) => {
+            // A panicking worker cannot wake the UI on its way out.
+            ctx.request_repaint_after(Duration::from_secs(1));
+            return None;
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+            Err("Фоновая операция прервалась. Повторите попытку.".into())
+        }
+    };
+    *receiver = None;
+    Some(result)
+}
+
 static WAKER: std::sync::OnceLock<eframe::egui::Context> = std::sync::OnceLock::new();
 /// Lets worker results repaint the window at once instead of on the next poll tick.
 pub fn set_waker(ctx: &eframe::egui::Context) {
@@ -729,7 +749,25 @@ pub fn spawn() -> (Sender<Command>, Receiver<Event>) {
                 Command::Ai(action) => {
                     let events = events.clone();
                     thread::spawn(move || {
-                        let _ = events.send(Event::Ai(crate::ai::execute(action)));
+                        let index = action.index;
+                        let operation = action.operation;
+                        let provider = action.provider.clone();
+                        let response =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                crate::ai::execute(action)
+                            }))
+                            .unwrap_or_else(|_| {
+                                crate::ai::Response {
+                                    index,
+                                    operation,
+                                    provider,
+                                    result: Err(
+                                        "Операция AI завершилась с внутренней ошибкой".into()
+                                    ),
+                                    latency: Duration::ZERO,
+                                }
+                            });
+                        let _ = events.send(Event::Ai(response));
                     });
                 }
                 Command::Attach {
@@ -1964,6 +2002,17 @@ fn open_call(url: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn result_channel_releases_its_owner_on_disconnect() {
+        let ctx = eframe::egui::Context::default();
+        let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        let mut receiver = Some(rx);
+        assert!(poll_result(&ctx, &mut receiver).is_none());
+        assert!(receiver.is_some());
+        drop(tx);
+        assert!(matches!(poll_result(&ctx, &mut receiver), Some(Err(_))));
+        assert!(receiver.is_none());
+    }
     #[test]
     fn settings_save_only_batches_edited_calendar_urls() {
         #[derive(Default)]
