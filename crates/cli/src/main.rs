@@ -1,9 +1,11 @@
 //! Command-line entry point for notetaker.
 
+mod cmd_chat;
 mod cmd_enhance;
 mod cmd_export;
 mod cmd_import;
 mod cmd_ktalk;
+mod cmd_list;
 mod cmd_mcp;
 mod cmd_people;
 mod cmd_probe;
@@ -12,6 +14,7 @@ mod cmd_record;
 mod cmd_rediarize;
 mod cmd_search;
 mod cmd_self_update;
+mod cmd_show;
 mod cmd_tasks;
 mod cmd_transcribe;
 mod cmd_watch;
@@ -27,7 +30,13 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Синхронизация спикеров с Контур.Толк.
+    /// List meetings, newest first.
+    List(cmd_list::Args),
+    /// Inspect a meeting by ID or directory.
+    Show(cmd_show::Args),
+    /// Ask a question about meetings.
+    Chat(cmd_chat::Args),
+    /// Synchronize speakers with Kontur Talk.
     Ktalk(cmd_ktalk::Args),
     /// Search meetings by meaning, keywords, or both.
     Search(cmd_search::SearchArgs),
@@ -37,13 +46,13 @@ enum Command {
     People(cmd_people::PeopleArgs),
     /// Show meetings and tasks for a person.
     Person(cmd_people::PersonArgs),
-    /// Generate and save a weekly digest.
+    /// Generate a weekly or custom date range digest.
     Digest(cmd_people::DigestArgs),
     /// List action items across meetings.
     Tasks(cmd_tasks::Args),
     #[command(hide = true)]
     SelfUpdateApply(cmd_self_update::Args),
-    /// Read-only MCP server over stdio.
+    /// Run a read-only MCP server over stdio.
     Mcp(cmd_mcp::Options),
     /// Export a transcript or speaker timing log to stdout.
     Export(cmd_export::Args),
@@ -61,7 +70,7 @@ enum Command {
     Transcribe(cmd_transcribe::Args),
     /// Reassign speakers in an existing meeting from retained system audio.
     Rediarize(cmd_rediarize::Args),
-    /// Пересчитать просодию по сохранённому аудио и показать отклонения.
+    /// Recompute prosody from retained audio and show deviations.
     Prosody(cmd_prosody::Args),
 }
 
@@ -74,6 +83,9 @@ fn main() -> anyhow::Result<()> {
         notetaker_core::embedding::set_models_dir(folder);
     }
     let result = match command {
+        Command::List(args) => cmd_list::run(args),
+        Command::Show(args) => cmd_show::run(args),
+        Command::Chat(args) => cmd_chat::run(args),
         Command::Ktalk(args) => cmd_ktalk::run(args),
         Command::Search(args) => cmd_search::search(args),
         Command::Reindex(args) => cmd_search::reindex(args),
@@ -97,4 +109,33 @@ fn main() -> anyhow::Result<()> {
     // otherwise outlive the command that started it.
     notetaker_runtime::process::terminate_all();
     result
+}
+
+fn open_library(path: Option<std::path::PathBuf>) -> anyhow::Result<notetaker_core::Library> {
+    Ok(notetaker_core::Library::open(match path {
+        Some(path) => path,
+        None => notetaker_core::app_config::AppSettings::load()?.library,
+    })?)
+}
+
+fn cancellation() -> anyhow::Result<notetaker_llm::Cancellation> {
+    let cancel = notetaker_llm::Cancellation::default();
+    let signal = cancel.clone();
+    ctrlc::set_handler(move || signal.cancel())?;
+    Ok(cancel)
+}
+
+fn optional_config() -> Option<notetaker_llm::Config> {
+    match notetaker_llm::Config::load() {
+        Ok(config) => Some(config),
+        Err(error) => {
+            if !error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                eprintln!("Warning: {error:#}");
+            }
+            None
+        }
+    }
 }

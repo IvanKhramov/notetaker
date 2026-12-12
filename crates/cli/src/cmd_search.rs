@@ -1,10 +1,12 @@
 use anyhow::Result;
 use clap::Parser;
-use notetaker_core::{Library, SearchFilter, SearchMode};
+use notetaker_core::{Anchor, SearchFilter, SearchMode};
 
 #[derive(Parser)]
 pub struct SearchArgs {
     pub query: String,
+    #[arg(long)]
+    json: bool,
     #[arg(long)]
     pub folder: Option<String>,
     #[arg(long, default_value = "hybrid")]
@@ -21,16 +23,23 @@ pub struct ReindexArgs {
     #[arg(long)]
     pub library: Option<std::path::PathBuf>,
 }
-fn library(path: Option<std::path::PathBuf>) -> Result<Library> {
-    Ok(Library::open(match path {
-        Some(path) => path,
-        None => notetaker_core::app_config::AppSettings::load()?.library,
-    })?)
+pub fn anchor(value: Option<&Anchor>) -> String {
+    match value {
+        Some(Anchor::Notes { line }) => format!("notes.md:{line}"),
+        Some(Anchor::Summary { line }) => format!("enhanced.md:{line}"),
+        Some(Anchor::Transcript { start_ms, .. }) => crate::cmd_record::timestamp(*start_ms),
+        None => String::new(),
+    }
 }
 
 pub fn search(args: SearchArgs) -> Result<()> {
-    let library = library(args.library)?;
-    let config = notetaker_llm::Config::load().ok();
+    let library = crate::open_library(args.library)?;
+    let config = crate::optional_config();
+    // The synchronous query API has no cancellation token.
+    ctrlc::set_handler(|| {
+        notetaker_runtime::process::terminate_all();
+        std::process::exit(130);
+    })?;
     let result = notetaker_llm::search::search(
         &library,
         &args.query,
@@ -46,15 +55,26 @@ pub fn search(args: SearchArgs) -> Result<()> {
     if let Some(note) = result.note {
         eprintln!("{note}");
     }
+    if args.json {
+        let hits: Vec<_> = result
+            .hits
+            .iter()
+            .map(|hit| {
+                serde_json::json!({
+                    "meeting_id": hit.meeting_id, "title": hit.title, "path": hit.path,
+                    "snippet": hit.snippet, "anchor": hit.anchor, "chunks": hit.chunks
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string(&hits)?);
+        return Ok(());
+    }
     for hit in result.hits {
         println!(
             "{}  {}  {}\n{}\n{}",
             hit.meeting_id,
             hit.title,
-            hit.anchor
-                .as_ref()
-                .map(|a| format!("{a:?}"))
-                .unwrap_or_default(),
+            anchor(hit.anchor.as_ref()),
             hit.path.display(),
             hit.snippet
         );
@@ -62,14 +82,14 @@ pub fn search(args: SearchArgs) -> Result<()> {
     Ok(())
 }
 pub fn reindex(args: ReindexArgs) -> Result<()> {
-    let library = library(args.library)?;
+    let library = crate::open_library(args.library)?;
     if args.semantic {
-        let config = notetaker_llm::Config::load().ok();
+        let config = crate::optional_config();
         notetaker_llm::search::reindex(
             &library,
             true,
             config.as_ref(),
-            &Default::default(),
+            &crate::cancellation()?,
             &mut |p| {
                 eprintln!(
                     "Поиск по смыслу: {}/{}; новых фрагментов {}; Local только по словам: {}",

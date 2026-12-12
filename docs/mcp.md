@@ -13,8 +13,13 @@ HTTP-сервера нет; stdout содержит только сообщен�
 notetaker.exe mcp --library C:\Users\User\Documents\notetaker
 ```
 
+Все инструменты принимают необязательный параметр `folder`. Имя включает
+подпапки, пустая строка выбирает встречи без папки, `null` или отсутствие
+параметра снимает ограничение. Фильтр Local остаётся в силе.
+
 Инструменты:
 
+- `list_folders()` возвращает имена папок доступных встреч без настроек и локальных путей.
 - `search_meetings(query, limit=10, mode="hybrid")` - hybrid BM25/cosine,
   режимы keyword/semantic/hybrid, id/название/фрагмент/anchor/chunks. limit до 100.
   Без готового semantic-индекса остаётся FTS. См. [поиск](search.md).
@@ -32,7 +37,7 @@ notetaker.exe mcp --library C:\Users\User\Documents\notetaker
   Параметры и ограничения: [люди, серии и дайджест](people.md).
 
 Встречи не изменяются. Перед поиском обновляется только пересоздаваемый
-SQLite-индекс в `.notetaker`. Голосовые отпечатки, аудио и URL подписок
+SQLite-индекс в `.notetaker` или локальном каталоге общей библиотеки. Голосовые отпечатки, аудио и URL подписок
 инструментам не доступны. Контент встречи может содержать персональные данные;
 подключайте сервер только к доверенным клиентам.
 
@@ -42,10 +47,16 @@ SQLite-индекс в `.notetaker`. Голосовые отпечатки, ау
 Режим берётся из текущего `meta.yaml`, а не из индекса. После изменения настройки
 перезапустите MCP-клиент. Нельзя запросить выключение фильтра аргументом инструмента.
 
+## Путь к программе
+
+При стандартной установке в Windows это `%LOCALAPPDATA%\Programs\notetaker\notetaker.exe`.
+В конфигурации укажите полный путь с вашим именем пользователя. На macOS
+используйте `/Applications/notetaker.app/Contents/MacOS/notetaker`.
+
 ## Claude Code
 
 ```powershell
-claude mcp add notetaker -- 'C:\Apps\notetaker\notetaker.exe' mcp
+claude mcp add notetaker -- "$env:LOCALAPPDATA\Programs\notetaker\notetaker.exe" mcp
 ```
 
 Либо добавьте `--library` после `mcp`. См.
@@ -57,7 +68,7 @@ claude mcp add notetaker -- 'C:\Apps\notetaker\notetaker.exe' mcp
 
 ```toml
 [mcp_servers.notetaker]
-command = 'C:\Apps\notetaker\notetaker.exe'
+command = 'C:\Users\User\AppData\Local\Programs\notetaker\notetaker.exe'
 args = ['mcp']
 ```
 
