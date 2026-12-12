@@ -78,6 +78,15 @@ pub fn matches_folder(meta: &MeetingMeta, filter: Option<&str>) -> bool {
         }),
     }
 }
+fn validate_folder(name: &str) -> Result<()> {
+    if name.split('/').any(|part| part.trim().is_empty()) {
+        return Err(crate::Error::TaskEdit(
+            "Имя папки содержит пустую часть".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Library {
     pub fn load_folders(&self) -> Result<Versioned<Folders>> {
         let loaded = self.load_shared_text("folders.json")?;
@@ -91,6 +100,9 @@ impl Library {
         })
     }
     pub fn save_folders(&self, folders: &Folders, revision: Revision) -> Result<Revision> {
+        for name in folders.keys() {
+            validate_folder(name)?;
+        }
         self.save_shared_text(
             "folders.json",
             &serde_json::to_string_pretty(folders)?,
@@ -111,9 +123,9 @@ impl Library {
                 .map(|(name, _)| name.clone())
         });
         let mut previous = self
-            .list_meetings()?
+            .list_meetings_with_meta()?
             .into_iter()
-            .filter_map(|m| m.read_meta().ok())
+            .map(|(_, meta)| meta)
             .filter(|m| m.started_at < meta.started_at && m.folder.is_some())
             .collect::<Vec<_>>();
         previous.sort_by_key(|m| std::cmp::Reverse(m.started_at));
@@ -129,6 +141,9 @@ impl Library {
             meta.folder = rule
                 .or(series)
                 .or_else(|| selected.filter(|s| !s.is_empty()).map(str::to_owned));
+        }
+        if let Some(name) = &meta.folder {
+            validate_folder(name)?;
         }
         let defaults = meta
             .folder
@@ -146,19 +161,23 @@ impl Library {
         Ok(defaults)
     }
     pub fn assign_folder(&self, meetings: &[Meeting], folder: Option<&str>) -> Result<()> {
+        let folder = folder.filter(|s| !s.is_empty());
+        if let Some(name) = folder {
+            validate_folder(name)?;
+        }
         for meeting in meetings {
             if meeting.path().parent() != Some(self.root()) {
                 return Err(crate::Error::TaskEdit("Встреча вне библиотеки".into()));
             }
-            meeting
-                .update_meta(|m| m.folder = folder.filter(|s| !s.is_empty()).map(str::to_owned))?;
+            meeting.update_meta(|m| m.folder = folder.map(str::to_owned))?;
         }
         self.reindex_incremental()
     }
     /// Rename includes descendants; deleting a tree only unassigns its meetings.
     pub fn rename_folder(&self, old: &str, new: Option<&str>) -> Result<()> {
-        if old.is_empty() {
-            return Err(crate::Error::TaskEdit("Пустое имя папки".into()));
+        validate_folder(old)?;
+        if let Some(name) = new {
+            validate_folder(name)?;
         }
         let mut loaded = self.load_folders()?;
         let keys = loaded
@@ -168,15 +187,12 @@ impl Library {
             .cloned()
             .collect::<Vec<_>>();
         if let Some(new) = new
-            && (new.trim().is_empty()
-                || loaded
-                    .value
-                    .keys()
-                    .any(|k| k == new || k.starts_with(&format!("{new}/"))))
+            && loaded
+                .value
+                .keys()
+                .any(|k| k == new || k.starts_with(&format!("{new}/")))
         {
-            return Err(crate::Error::TaskEdit(
-                "Папка уже существует или имя пустое".into(),
-            ));
+            return Err(crate::Error::TaskEdit("Папка уже существует".into()));
         }
         for key in keys {
             let settings = loaded.value.remove(&key).expect("existing folder");
@@ -187,15 +203,15 @@ impl Library {
             }
         }
         self.save_folders(&loaded.value, loaded.revision)?;
-        for meeting in self.list_meetings()? {
-            if matches_folder(&meeting.read_meta()?, Some(old)) {
+        for (meeting, meta) in self.list_meetings_with_meta()? {
+            if matches_folder(&meta, Some(old)) {
                 meeting.update_meta(|m| {
-                    m.folder = new.map(|new| {
-                        format!(
-                            "{new}{}",
-                            &m.folder.as_ref().expect("assigned")[old.len()..]
-                        )
-                    })
+                    if matches_folder(m, Some(old))
+                        && let Some(suffix) =
+                            m.folder.as_deref().and_then(|name| name.strip_prefix(old))
+                    {
+                        m.folder = new.map(|new| format!("{new}{suffix}"));
+                    }
                 })?;
             }
         }
@@ -208,15 +224,7 @@ impl Library {
         exclude_local: bool,
         folder: Option<&str>,
     ) -> Result<Vec<crate::Task>> {
-        Ok(self
-            .list_tasks(completed, owner, exclude_local)?
-            .into_iter()
-            .filter(|t| {
-                t.meeting(self)
-                    .and_then(|m| m.read_meta())
-                    .is_ok_and(|m| matches_folder(&m, folder))
-            })
-            .collect())
+        self.list_tasks_filtered(completed, owner, exclude_local, folder)
     }
     pub fn people_in_folder(
         &self,

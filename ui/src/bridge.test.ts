@@ -1,0 +1,122 @@
+import { expect, it, vi } from "vitest";
+import { bridge } from "./api/bridge";
+import { preview, example } from "./api/preview";
+import { day, search, tasksOf, writeTask } from "./model";
+import { hunks } from "./components/Compare";
+import css from "./style.css?raw";
+
+it("вызывает IPC в Tauri, не подменяет сбой демобиблиотекой", async () => {
+  const invoke = vi.fn().mockRejectedValue(new Error("Нет доступа"));
+  vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+  try {
+    const api = bridge();
+    expect(api.demo).toBe(false);
+    await expect(api.load()).rejects.toThrow("Нет доступа");
+    expect(invoke.mock.calls[0][0]).toBe("list_meetings");
+    invoke.mockResolvedValue(undefined);
+    await api.pause(true);
+    await api.pause(false);
+    expect(invoke.mock.calls.slice(1).map((c) => c[0])).toEqual([
+      "pause_recording",
+      "resume_recording",
+    ]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  expect(bridge().demo).toBe(true);
+});
+it("сохраняет документы и настройки демо в пределах их области", async () => {
+  const api = preview(),
+    initial = await api.load();
+  const m = initial.meetings[0];
+  await api.save({ ...m, notes: "Черновик" }, m);
+  await api.preferences({ ...initial.preferences, dark: true });
+  expect((await api.load()).meetings[0].notes).toBe("Черновик");
+  expect((await preview().load()).preferences.dark).toBe(true);
+  expect((await preview().load()).meetings[0].notes).toBe(m.notes);
+});
+it("пауза исключена из времени, тишина видна на отдельном канале", async () => {
+  vi.useFakeTimers();
+  const api = preview();
+  await api.create(
+    { mic: "Без сигнала", folder: "Команда", template: "Обычный", app: "Толк" },
+    "Тест",
+    undefined,
+    "",
+    true,
+  );
+  vi.advanceTimersByTime(3000);
+  const status = await api.status();
+  expect(status?.mic).toBe(0);
+  expect(status?.system).toBeGreaterThan(0);
+  await api.pause(true);
+  vi.advanceTimersByTime(30000);
+  expect((await api.status())?.elapsed).toBe(3);
+  await api.pause(false);
+  vi.advanceTimersByTime(2000);
+  expect((await api.status())?.elapsed).toBe(5);
+  expect((await api.stop()).duration).toBe(5);
+  expect(await api.status()).toBeUndefined();
+});
+it("показывает источник и игнорирует пример задачи в коде", () => {
+  const m = example();
+  expect(search(m, "ПРИГЛАШЕНИЯ")?.source).toBe("Заметки");
+  expect(search(m, "Метрика")?.source).toBe("Конспект");
+  expect(search(m, "воронку")?.segment?.seconds).toBe(44);
+  const original = "~~~\n- [ ] Пример\n~~~\n  - [ ] Вложенная";
+  const task = tasksOf({ ...m, summary: original });
+  expect(task).toHaveLength(1);
+  const summary = writeTask(original, { ...task[0], done: true, due: day() });
+  expect(tasksOf({ ...m, summary })[0]).toMatchObject({
+    done: true,
+    due: day(),
+    owner: "",
+  });
+  expect(summary).toContain("  - [x]");
+});
+it("разделяет вставку, удаление и общий контекст", () => {
+  expect(hunks("a\nb\nc", "a\nc\nd")).toEqual([
+    { same: ["a"], ours: [], theirs: [] },
+    { ours: ["b"], theirs: [] },
+    { same: ["c"], ours: [], theirs: [] },
+    { ours: [], theirs: ["d"] },
+  ]);
+});
+it("обеспечивает контраст текста с поверхностями и основной кнопкой", () => {
+  function luminance(hex: string) {
+    const channels = hex
+      .match(/../g)!
+      .map((s) => Number.parseInt(s, 16) / 255)
+      .map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+    return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+  }
+  const blocks = css.match(
+    /\.app(?:\[data-theme=["']?dark["']?\])?\s*\{[^}]*--bg:[^}]+\}/g,
+  )!;
+  expect(blocks).toHaveLength(2);
+  blocks.forEach((block, i) => {
+    const values = Object.fromEntries(
+      [...block.matchAll(/--(\w+):\s*#([a-f\d]+)/gi)].map(([, k, hex]) => [
+        k,
+        luminance(
+          hex.length === 3
+            ? hex
+                .split("")
+                .map((c) => c + c)
+                .join("")
+            : hex,
+        ),
+      ]),
+    );
+    function ratio(a: string, b: string) {
+      return (
+        (Math.max(values[a], values[b]) + 0.05) /
+        (Math.min(values[a], values[b]) + 0.05)
+      );
+    }
+    for (const bg of ["bg", "side", "paper", "hover"])
+      for (const fg of ["ink", "muted", "red"])
+        expect(ratio(bg, fg)).toBeGreaterThanOrEqual(4.5);
+    expect(ratio("on", "green")).toBeGreaterThan(i ? 6 : 4.5);
+  });
+});

@@ -3,7 +3,14 @@ use std::{fs, io, path::Path};
 
 #[derive(Clone, Debug, Default)]
 pub struct Vocabulary {
-    entries: Vec<(String, Vec<String>)>,
+    entries: Vec<Entry>,
+}
+
+#[derive(Clone, Debug)]
+struct Entry {
+    term: String,
+    lower: String,
+    aliases: Vec<String>,
 }
 
 impl Vocabulary {
@@ -38,35 +45,41 @@ impl Vocabulary {
         {
             let (term, aliases) = line.split_once('=').unwrap_or((line, ""));
             let term = term.trim();
-            if term.is_empty()
-                || !term
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c.is_whitespace() || c == '-')
+            if !term.chars().any(char::is_alphanumeric)
+                || !term.chars().all(|c| {
+                    c.is_alphanumeric()
+                        || c.is_whitespace()
+                        || matches!(c, '-' | '.' | '+' | '#' | '/' | '_')
+                })
             {
                 continue;
             }
-            self.entries
-                .retain(|(name, _)| name.to_lowercase() != term.to_lowercase());
-            self.entries.push((
-                term.into(),
-                aliases
+            let lower = term.to_lowercase();
+            self.entries.retain(|entry| entry.lower != lower);
+            self.entries.push(Entry {
+                term: term.into(),
+                lower,
+                aliases: aliases
                     .split(',')
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_lowercase)
                     .collect(),
-            ));
+            });
         }
     }
 
     pub fn terms(&self) -> Vec<String> {
-        self.entries.iter().map(|(term, _)| term.clone()).collect()
+        self.entries
+            .iter()
+            .map(|entry| entry.term.clone())
+            .collect()
     }
 
     pub fn hotwords(&self) -> Vec<String> {
         self.entries
             .iter()
-            .flat_map(|(term, aliases)| {
+            .flat_map(|Entry { term, aliases, .. }| {
                 std::iter::once(term.clone()).chain(aliases.iter().cloned())
             })
             .filter(|term| {
@@ -84,7 +97,7 @@ impl Vocabulary {
             "\n\nПравильное написание терминов: {}",
             self.entries
                 .iter()
-                .map(|(term, aliases)| {
+                .map(|Entry { term, aliases, .. }| {
                     if aliases.is_empty() {
                         term.clone()
                     } else {
@@ -97,41 +110,80 @@ impl Vocabulary {
     }
 
     pub fn correct(&self, text: &str) -> String {
-        // Preserve punctuation and spacing verbatim. Aliases are explicit whole
-        // tokens; no automatic transliteration or cross-script fuzzy matching.
-        text.split_inclusive(|c: char| !c.is_alphanumeric())
-            .map(|part| {
-                let end = part
-                    .find(|c: char| !c.is_alphanumeric())
-                    .unwrap_or(part.len());
-                let (word, suffix) = part.split_at(end);
-                let lower = word.to_lowercase();
-                let exact = self.entries.iter().rev().find(|(term, aliases)| {
-                    term.to_lowercase() == lower || aliases.contains(&lower)
-                });
-                let replacement = if let Some((term, _)) = exact {
-                    Some(term)
-                } else if lower.chars().count() >= 5 {
-                    let mut candidates = self.entries.iter().filter(|(term, _)| {
-                        let target = term.to_lowercase();
-                        target.chars().count() >= 5
-                            && target.chars().all(char::is_alphabetic)
-                            && same_script(&lower, &target)
-                            && edit_one(&lower, &target)
-                    });
-                    let first = candidates.next();
-                    if candidates.next().is_none() {
-                        first.map(|(term, _)| term)
-                    } else {
-                        None
+        if self.entries.is_empty() {
+            return text.to_owned();
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while !rest.is_empty() {
+            let first = rest.chars().next().expect("nonempty");
+            if first.is_alphanumeric() || first == '.' {
+                // Longest explicit phrase wins. Later library entries win ties.
+                let mut best = None;
+                for entry in &self.entries {
+                    for spelling in std::iter::once(&entry.lower).chain(&entry.aliases) {
+                        if let Some(len) = match_phrase(rest, spelling)
+                            && best.is_none_or(|(n, _)| len >= n)
+                        {
+                            best = Some((len, &entry.term));
+                        }
                     }
-                } else {
-                    None
-                };
-                format!("{}{suffix}", replacement.map_or(word, String::as_str))
-            })
-            .collect()
+                }
+                if let Some((len, term)) = best {
+                    out.push_str(term);
+                    rest = &rest[len..];
+                    continue;
+                }
+            }
+            if !first.is_alphanumeric() {
+                out.push(first);
+                rest = &rest[first.len_utf8()..];
+                continue;
+            }
+            let end = rest
+                .find(|c: char| !c.is_alphanumeric())
+                .unwrap_or(rest.len());
+            let word = &rest[..end];
+            let lower = word.to_lowercase();
+            let mut replacement = word;
+            if lower.chars().count() >= 5 {
+                let mut candidates = self.entries.iter().filter(|entry| {
+                    let target = &entry.lower;
+                    target.chars().count() >= 5
+                        && same_script(&lower, target)
+                        && edit_one(&lower, target)
+                });
+                if let Some(entry) = candidates.next()
+                    && candidates.next().is_none()
+                {
+                    replacement = &entry.term;
+                }
+            }
+            out.push_str(replacement);
+            rest = &rest[end..];
+        }
+        out
     }
+}
+
+fn match_phrase(text: &str, spelling: &str) -> Option<usize> {
+    let mut rest = text;
+    let mut words = spelling.split_whitespace();
+    let mut word = words.next()?;
+    loop {
+        let raw = rest.get(..word.len())?;
+        if !raw.eq_ignore_ascii_case(word) && raw.to_lowercase() != word {
+            return None;
+        }
+        rest = &rest[word.len()..];
+        let Some(next) = words.next() else { break };
+        if !rest.starts_with([' ', '\t']) {
+            return None;
+        }
+        rest = rest.trim_start_matches([' ', '\t']);
+        word = next;
+    }
+    (!rest.starts_with(char::is_alphanumeric)).then_some(text.len() - rest.len())
 }
 
 fn same_script(a: &str, b: &str) -> bool {
@@ -141,6 +193,13 @@ fn same_script(a: &str, b: &str) -> bool {
 }
 
 fn edit_one(a: &str, b: &str) -> bool {
+    // An extra final case vowel is not a typo ("Фланта", "Кластеру").
+    if !b.is_ascii()
+        && a.strip_prefix(b)
+            .is_some_and(|ending| ending.chars().count() == 1 && "аеиоуыэюяё".contains(ending))
+    {
+        return false;
+    }
     let a: Vec<_> = a.chars().collect();
     let b: Vec<_> = b.chars().collect();
     if a.len().abs_diff(b.len()) > 1 {
@@ -184,6 +243,20 @@ mod tests {
         );
         assert_eq!(Vocabulary::parse("house\nmouse").correct("louse"), "louse");
         assert_eq!(Vocabulary::parse("werf").correct("вёрф"), "вёрф");
+    }
+    #[test]
+    fn preserves_declensions_and_matches_whole_phrases_and_technical_terms() {
+        let v = Vocabulary::parse(
+            "Флант\nКластер\nC++\nC#\n.NET\nNode.js\nCI/CD\nk8s_prod\nNew\nNew York = нью йорк\nGit-Lab = гит-лаб",
+        );
+        assert_eq!(
+            v.correct("Фланта Кластеру, c++ c# .net node.JS ci/cd K8S_PROD."),
+            "Фланта Кластеру, C++ C# .NET Node.js CI/CD k8s_prod."
+        );
+        assert_eq!(
+            v.correct("new  york, Нью Йорк! гит-лаб git-lab; new yorker"),
+            "New York, New York! Git-Lab Git-Lab; New yorker"
+        );
     }
     #[test]
     fn library_overrides_global_and_keeps_other_terms() {

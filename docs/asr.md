@@ -1,4 +1,4 @@
-# Распознавание речи (0.10.0)
+# Распознавание речи
 
 ASR работает локально в отдельном процессе `notetaker-asr`. Модели не входят
 в установщик. Язык и модель выбираются на встречу, ускорение и число потоков
@@ -6,17 +6,17 @@ ASR работает локально в отдельном процессе `no
 
 ## Модели и Авто
 
-- **GigaAM v3**: русский, RNNT с пунктуацией, архив 170,2 МБ.
+- **GigaAM v3**: русский, RNNT с пунктуацией, около 232 МБ.
 - **Parakeet TDT v3 int8**: 25 европейских языков, включая английский и русский,
-  архив 487,2 МБ. В одиночном режиме язык сегмента остаётся неизвестным.
+  около 670 МБ. В одиночном режиме язык сегмента остаётся неизвестным.
 - **Авто (рус/англ)**: Silero VAD разбивает речь на чанки до примерно 29 секунд,
   Whisper tiny определяет язык каждого чанка. Русский декодируется GigaAM,
   остальные языки направляются в Parakeet. В `lang` сохраняется фактический
   код языка, например `ru` или `en`.
 
-При первом запуске без `app.toml` Авто выбирается, если обе ASR-модели уже
-установлены. Если tiny отсутствует, строка Авто в «Быстром старте» предлагает
-докачать его. Сохранённый выбор существующих пользователей не меняется.
+При первом запуске язык системы определяет начальную модель. Для русского
+выбирается GigaAM, для других языков Parakeet. Сохранённый выбор в `app.toml`
+имеет приоритет. Режим «Авто» можно включить отдельно.
 Одиночный режим требует только выбранную модель и Silero; Авто требует обе
 ASR-модели, Silero и tiny:
 
@@ -25,14 +25,12 @@ notetaker-asr download auto
 notetaker-asr check-model auto
 ```
 
-Whisper tiny multilingual поддерживается Rust API sherpa-onnx 2.0.0 через
-`SpokenLanguageIdentification`. Архив `sherpa-onnx-whisper-tiny.tar.bz2` занимает
-116 204 861 байт, сохраняются только `tiny-encoder.int8.onnx` (12 937 772 байта)
-и `tiny-decoder.int8.onnx` (89 855 401 байт), всего 102,8 МБ. Float-веса не
-распаковываются. SHA-256 архива вычислен по полной HTTPS-загрузке и закреплён
-в манифесте: `c46116994e539aa165266d96b325252728429c12535eb9d8b6a2b10f129e66b1`.
-Лицензия весов [MIT](https://github.com/openai/whisper/blob/main/LICENSE).
-Все загрузки проверяют размер и SHA-256 перед атомарной установкой.
+GigaAM, Parakeet и Whisper tiny загружаются отдельными файлами из
+закреплённых ревизий Hugging Face. Silero VAD загружается из GitHub Releases
+sherpa-onnx. Для Whisper tiny нужны только encoder и decoder int8, всего
+102,8 МБ. Лицензия весов [MIT](https://github.com/openai/whisper/blob/main/LICENSE).
+[Манифест](../crates/asr-worker/src/models.rs) задаёт источники, размеры и
+SHA-256 файлов. Установка завершается после проверки всех файлов.
 
 Веса обеих ASR-моделей и tiny одновременно находятся в памяти воркера.
 Перед диаризацией они освобождаются. Авто требует больше RAM, чем одна модель;
@@ -188,7 +186,8 @@ Workflow `GPU addon` дважды собирает ZIP из закреплённ
 ## Проверки с реальными моделями
 
 ```sh
-export SHERPA_ONNX_LIB_DIR="$PWD/target/sherpa-libs/sherpa-onnx-v2.0.0-linux-x64-static-lib/lib"
+bash scripts/fetch-sherpa-libs.sh
+export SHERPA_ONNX_LIB_DIR="$HOME/sherpa-onnx-libs/sherpa-onnx-v2.0.0-linux-x64-static-lib/lib"
 export NOTETAKER_MODELS_DIR=/path/to/models
 cargo build --release -p notetaker-asr-worker -p notetaker-cli -j 2
 cargo test --release -p notetaker-asr-worker -p notetaker-pipeline -p notetaker-cli \
@@ -201,10 +200,6 @@ Auto-тест объединяет GigaAM `example.wav` (11,29 с, русски�
 словаря, запись `lang` и сохранение после редактирования. У тестов нет порогов
 скорости, зависящих от нагрузки CI.
 
-Локально выполнено: `cargo fmt --all --check`, Clippy всех targets с
-`-D warnings`, `cargo test --workspace` (260 passed, 8 ignored), затем все
-восемь ignored-проверок (6 ASR, 2 pipeline, 0 failed). ASR/протокол также прошли
-`cargo check --target x86_64-pc-windows-msvc` на Linux. Этот check не выполняет
-Windows linking или запуск. Нативные MT imports, PowerShell packaging и
-реальные Windows-модели должны проверяться Windows CI и вручную; в этой
-сессии push/запуск CI не выполнялся.
+Пример выше рассчитан на Linux x64. Для другой платформы скопируйте
+значение `SHERPA_ONNX_LIB_DIR`, которое напечатает скрипт. Переменная
+`SHERPA_LIBS_ROOT` меняет базовый каталог загрузки библиотек.

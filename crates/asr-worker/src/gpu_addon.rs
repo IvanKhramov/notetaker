@@ -83,7 +83,7 @@ fn install(archive: &Path, target: &Path, id: &str, size: u64, sha256: &str) -> 
         output.sync_all()?;
     }
     ensure!(is_installed(&staging), "В CUDA ZIP неполный рантайм");
-    fs::rename(staging, target)?;
+    model_download::install(&staging, target)?;
     Ok(())
 }
 

@@ -54,7 +54,12 @@ fn person_selection_email_speaker_voice_and_persisted_edits() {
     let people = library.people(false, "", "").unwrap();
     let anna = people.iter().find(|p| p.matches("a@x")).unwrap().clone();
     let page = library.person_page(anna.clone(), false).unwrap();
-    assert_eq!(page.meetings.len(), 3);
+    assert_eq!(page.meetings.len(), 2);
+    assert!(
+        page.meetings
+            .iter()
+            .all(|meeting| meeting.meta.title != "C")
+    );
     assert_eq!(page.owned_tasks.len(), 1);
     let ivan = people.iter().find(|p| p.matches("Иван")).unwrap().clone();
     assert_eq!(
@@ -337,4 +342,102 @@ fn digest_highlights_use_merged_people_instead_of_spelling_variants() {
             .unwrap()
             .contains("Александр")
     );
+}
+
+#[test]
+fn person_statistics_ignore_literal_person_id_and_legacy_suggestions() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = Library::open(dir.path()).unwrap();
+    let meeting = add(&library, "Stats", 0, None, "Анна", "", Some("v"));
+    let mut transcript = meeting.read_transcript().unwrap();
+    transcript
+        .speaker_voice_ids
+        .insert("person".into(), "v".into());
+    for (speaker, start_ms) in [("s1", 0), ("person", 1000)] {
+        transcript.segments.push(Segment {
+            id: uuid::Uuid::now_v7(),
+            speaker: SpeakerId(speaker.into()),
+            channel: Channel::System,
+            start_ms,
+            end_ms: start_ms + 1000,
+            text: "Test".into(),
+            source: Source::Final,
+            edited: false,
+            lang: None,
+        });
+    }
+    meeting.write_transcript(&transcript).unwrap();
+    let mut anna = person_from_name("Анна").unwrap();
+    anna.voice_ids.insert("v".into());
+    let page = library.person_page(anna, false).unwrap();
+    assert_eq!((page.talk_ms, page.segment_count, page.turns), (1000, 1, 1));
+    transcript.speaker_names.clear();
+    assert!(crate::people::meeting_people(&meeting.read_meta().unwrap(), &transcript).is_empty());
+}
+
+#[test]
+fn digest_uses_zone_hides_people_and_isolates_folders_and_local_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = Library::open(dir.path()).unwrap();
+    let meeting = add(&library, "Пример", 0, None, "Анна", "", None);
+    meeting
+        .update_meta(|m| m.folder = Some("work/team".into()))
+        .unwrap();
+    let mut edits = library.read_people_edits().unwrap();
+    edits.set_hidden(&person_from_name("Анна").unwrap(), true);
+    library.write_people_edits(&edits).unwrap();
+    library.set_shared(true).unwrap();
+    let zone = chrono::FixedOffset::east_opt(13 * 3600).unwrap();
+    let period = DigestPeriod::week(now(), false);
+    let make = |folder: &str| {
+        library
+            .digest(
+                period,
+                &DigestFilter {
+                    folder: Some(folder.into()),
+                    ..Default::default()
+                },
+                &zone,
+                false,
+            )
+            .unwrap()
+    };
+    let digest = make("work");
+    assert!(digest.highlights.is_empty());
+    assert!(digest.markdown.contains("28.10 01:00 Пример"));
+    let path = library.save_digest(&digest).unwrap();
+    assert!(path.starts_with(library.private_state_dir().join("digests")));
+    assert_eq!(path, library.save_digest(&make("work")).unwrap());
+    assert_ne!(path, library.save_digest(&make("work/team")).unwrap());
+    assert!(!library.root().join(".digests").exists());
+    meeting.update_meta(|m| m.mode = Mode::Hybrid).unwrap();
+    let shared = library.save_digest(&make("work")).unwrap();
+    assert!(shared.starts_with(library.root().join(".digests")));
+}
+
+#[test]
+fn local_overdue_tasks_from_older_meetings_stay_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = Library::open(dir.path()).unwrap();
+    library.set_shared(true).unwrap();
+    let old = add(&library, "Old", -14, None, "", "", None);
+    old.write_enhanced("- [ ] Secret - Иван - 2000-01-01")
+        .unwrap();
+    let digest = library
+        .digest(
+            DigestPeriod::week(now(), false),
+            &DigestFilter::default(),
+            &Utc,
+            false,
+        )
+        .unwrap();
+    assert!(digest.meetings.is_empty());
+    assert_eq!(digest.overdue_tasks.len(), 1);
+    assert!(
+        library
+            .save_digest(&digest)
+            .unwrap()
+            .starts_with(library.private_state_dir())
+    );
+    assert!(!library.root().join(".digests").exists());
 }

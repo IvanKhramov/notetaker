@@ -1,5 +1,6 @@
 use std::{
     collections::VecDeque,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -182,12 +183,12 @@ pub struct NotetakerApp {
     meeting_tasks: Option<(u64, std::path::PathBuf, Vec<usize>)>,
     image_viewer: Option<String>,
     /// Asks before a regenerated summary replaces one the user edited by hand.
-    confirm_regenerate: bool,
+    confirm_regenerate: Option<PathBuf>,
     /// New title being typed in the rename dialog.
-    rename: Option<String>,
+    rename: Option<(PathBuf, String)>,
     /// The rename field takes focus once, when its dialog opens.
     rename_focus: bool,
-    confirm_delete: bool,
+    confirm_delete: Option<PathBuf>,
     import_picker: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     enhanced_preview: bool,
     show_record: bool,
@@ -208,7 +209,6 @@ pub struct NotetakerApp {
     home: bool,
     applied_zoom: Option<f32>,
     chat_page: bool,
-    ask_text: String,
     recipes: crate::chat::Recipes,
     focus_chat: bool,
     focus_search: bool,
@@ -256,10 +256,10 @@ impl NotetakerApp {
             meeting_layout: Default::default(),
             meeting_tasks: None,
             image_viewer: None,
-            confirm_regenerate: false,
+            confirm_regenerate: None,
             rename: None,
             rename_focus: false,
-            confirm_delete: false,
+            confirm_delete: None,
             import_picker: None,
             enhanced_preview: true,
             indicator: IndicatorPosition::load(),
@@ -279,7 +279,6 @@ impl NotetakerApp {
             home: true,
             applied_zoom: None,
             chat_page: false,
-            ask_text: String::new(),
             recipes: Default::default(),
             focus_chat: false,
             focus_search: false,
@@ -490,17 +489,6 @@ impl NotetakerApp {
                 ui.close();
             }
         });
-        if let Some(picked) = self
-            .import_picker
-            .as_ref()
-            .and_then(|picker| picker.try_recv().ok())
-        {
-            self.import_picker = None;
-            if let Some(file) = picked {
-                self.home = false;
-                self.state.import_recording(file);
-            }
-        }
         theme::nav_label(ui, more, "Ещё", false);
         if theme::nav_row(ui, "Настройки", self.show_settings).clicked() {
             self.show_settings = true;
@@ -690,9 +678,16 @@ impl NotetakerApp {
             self.state.select_anchor(meeting, anchor);
         }
     }
+    fn meeting_active(&self) -> bool {
+        !self.home
+            && !self.chat_page
+            && !self.people.active()
+            && !self.state.tasks_open
+            && !self.show_settings
+    }
     fn bottom_bar(&mut self, ui: &mut egui::Ui) {
         let p = Palette::of(ui);
-        let note = !self.home && !self.chat_page && !self.people.active() && !self.state.tasks_open;
+        let note = self.meeting_active();
         // The place decides what the next question is about. The dialog itself
         // changes only when a question is sent, so a look at a cited meeting
         // keeps the answer on the chat page.
@@ -716,7 +711,7 @@ impl NotetakerApp {
         } else {
             target.as_ref().map(|(m, _)| m.path().to_path_buf())
         };
-        let fresh = self.state.chat.folder != self.state.folder_filter
+        let fresh = (scope_path.is_none() && self.state.chat.folder != self.state.folder_filter)
             || (!self.chat_page
                 && self.state.chat.scope.as_ref().map(|m| m.path()) != scope_path.as_deref());
         let live = self.state.recording.phase == Phase::Recording
@@ -734,9 +729,11 @@ impl NotetakerApp {
         let mut ask = false;
         if available {
             ui.add_enabled_ui(can_ask, |ui| {
-                ask |= self
-                    .recipes
-                    .show(ui, &mut self.ask_text, &self.state.settings.library);
+                ask |= self.recipes.show(
+                    ui,
+                    &mut self.state.chat.question,
+                    &self.state.settings.library,
+                );
                 if (fresh || self.state.chat.messages.is_empty())
                     && !(note && self.meeting_layout.compact && self.meeting_layout.hide_prompts)
                     && !self.state.chat.busy
@@ -745,7 +742,7 @@ impl NotetakerApp {
                         crate::chat::suggestions(scope_path.is_some(), live),
                     )
                 {
-                    self.ask_text = prompt;
+                    self.state.chat.question = prompt;
                     ask = true;
                 }
             });
@@ -759,10 +756,13 @@ impl NotetakerApp {
             {
                 theme::recording_status(ui, &status.text, status.warning, status.progress);
                 if self.state.permissions.recording_help(&self.state.recording) {
-                    crate::permissions::open_settings(
-                        ui,
-                        self.state.permissions.blocked().is_none(),
-                    );
+                    let access = &self.state.permissions;
+                    if access.microphone_warning().is_some() {
+                        crate::permissions::open_settings(ui, false);
+                    }
+                    if access.system_warning().is_some() || access.microphone_warning().is_none() {
+                        crate::permissions::open_settings(ui, true);
+                    }
                 }
                 if let Some(next) = self.state.next_meeting(chrono::Utc::now())
                     && crate::calendar_ui::next_meeting(ui, &next)
@@ -838,7 +838,9 @@ impl NotetakerApp {
                     {
                         self.state.toggle_recording();
                     }
-                    if !self.ask_text.trim().is_empty() && !self.ask_text.starts_with('/') {
+                    if !self.state.chat.question.trim().is_empty()
+                        && !self.recipes.captures_input(&self.state.chat.question)
+                    {
                         ask |= ui
                             .add_enabled(
                                 can_ask,
@@ -856,7 +858,7 @@ impl NotetakerApp {
                     }
                     let response = ui.add_sized(
                         [ui.available_width().max(24.0), 32.0],
-                        crate::theme::text_field(&mut self.ask_text)
+                        crate::theme::text_field(&mut self.state.chat.question)
                             .id(egui::Id::unique("chat-input"))
                             .frame(egui::Frame::NONE)
                             .align(egui::Align2::LEFT_CENTER)
@@ -874,7 +876,7 @@ impl NotetakerApp {
                         response.request_focus();
                         self.focus_chat = false;
                     }
-                    ask |= !self.ask_text.starts_with('/')
+                    ask |= !self.recipes.captures_input(&self.state.chat.question)
                         && response.lost_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 });
@@ -887,9 +889,8 @@ impl NotetakerApp {
         if stop {
             self.state.toggle_recording();
         }
-        if ask && !self.ask_text.trim().is_empty() && can_ask {
-            // A dialog belongs to one folder, also when asked from the chat page.
-            if self.state.chat.folder != self.state.folder_filter {
+        if ask && !self.state.chat.question.trim().is_empty() && can_ask {
+            if scope_path.is_none() && self.state.chat.folder != self.state.folder_filter {
                 self.state.chat.messages.clear();
                 self.state.chat.folder = self.state.folder_filter.clone();
             }
@@ -897,7 +898,6 @@ impl NotetakerApp {
                 let (scope, title) = target.unzip();
                 self.state.chat.open(scope, title.unwrap_or_default());
             }
-            self.state.chat.question = std::mem::take(&mut self.ask_text);
             self.state.ask();
             self.chat_page = true;
             self.people.close();
@@ -1313,7 +1313,27 @@ impl NotetakerApp {
             && self.trackers.can_prepare(&self.state);
         let mut send_tasks = false;
         let Some(document) = self.state.documents.get_mut(&path) else {
-            crate::theme::spinner(ui);
+            if let Some((meeting, error)) = self
+                .state
+                .load_error
+                .as_ref()
+                .filter(|(meeting, _)| meeting.path() == path)
+            {
+                let meeting = meeting.clone();
+                theme::callout(ui, theme::icons::TRIANGLE_ALERT, |ui| {
+                    ui.label(format!("Не удалось открыть встречу. {error}"));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if theme::button(ui, "Назад", ButtonStyle::Ghost).clicked() {
+                        self.home = true;
+                    }
+                    if theme::button(ui, "Повторить", ButtonStyle::Primary).clicked() {
+                        self.state.select(meeting);
+                    }
+                });
+            } else {
+                crate::theme::spinner(ui);
+            }
             return;
         };
         let start = document.data.meta.started_at.with_timezone(&chrono::Local);
@@ -1367,7 +1387,9 @@ impl NotetakerApp {
         let pinned = self.state.settings_draft.pinned_actions.clone();
         let (can_edit_summary, can_send) =
             (document.generation.is_none() && !locked, can_send_tasks);
+        let has_summary = !document.data.enhanced.trim().is_empty();
         let enabled = move |action: DocumentAction| match action {
+            DocumentAction::ExportSummary => has_summary,
             DocumentAction::EditSummary => can_edit_summary,
             DocumentAction::Regenerate => can_enhance,
             DocumentAction::SendTasks => can_send,
@@ -1479,19 +1501,29 @@ impl NotetakerApp {
                                     8.0
                                 }));
                                 row(ui, DocumentAction::Regenerate);
-                                theme::submenu(ui, theme::icons::FILE_TEXT, "Шаблон", |ui| {
-                                    for name in &self.state.templates {
-                                        if theme::select_value(
-                                            ui,
-                                            &mut document.template,
-                                            name.clone(),
-                                            template_name(&self.state.settings.library, name),
-                                        )
-                                        .clicked()
-                                        {
-                                            ui.close();
-                                        }
-                                    }
+                                ui.add_enabled_ui(can_enhance, |ui| {
+                                    theme::submenu(
+                                        ui,
+                                        theme::icons::FILE_TEXT,
+                                        "Шаблон",
+                                        |ui| {
+                                            for name in &self.state.templates {
+                                                if theme::select_value(
+                                                    ui,
+                                                    &mut document.template,
+                                                    name.clone(),
+                                                    template_name(
+                                                        &self.state.settings.library,
+                                                        name,
+                                                    ),
+                                                )
+                                                .clicked()
+                                                {
+                                                    ui.close();
+                                                }
+                                            }
+                                        },
+                                    );
                                 });
                                 ui.add(egui::Separator::default().spacing(if compact {
                                     4.0
@@ -1696,10 +1728,10 @@ impl NotetakerApp {
                 })
             }
             Some(DocumentAction::Rename) => {
-                self.rename = Some(document.data.meta.title.clone());
+                self.rename = Some((path.clone(), document.data.meta.title.clone()));
                 self.rename_focus = true;
             }
-            Some(DocumentAction::Delete) => self.confirm_delete = true,
+            Some(DocumentAction::Delete) => self.confirm_delete = Some(path.clone()),
             None => {}
         }
         let compact = compact_header;
@@ -2043,8 +2075,13 @@ impl NotetakerApp {
             self.meeting_layout.scroll_y = self.transcript_cache.scroll_y;
         } else if self.state.tab == Tab::Notes
             || locked
-            || (document.data.enhanced.is_empty() && document.generation.is_none())
+            || ((self.enhanced_preview || self.state.task_target.is_some())
+                && document.data.enhanced.is_empty()
+                && document.generation.is_none())
         {
+            if self.state.task_target.take().is_some() {
+                self.enhanced_preview = true;
+            }
             if !locked
                 && !document.data.enhanced.is_empty()
                 && crate::theme::button(ui, "Готово", crate::theme::ButtonStyle::Ghost).clicked()
@@ -2069,14 +2106,18 @@ impl NotetakerApp {
                     .clicked();
                 ui.add_space(12.0);
             }
-            let (attached, toggle) = notes_editor(
-                ui,
-                document,
-                &mut self.notes_cache,
-                &path,
-                &mut self.image_viewer,
-                can_toggle_tasks,
-            );
+            let (attached, toggle) = ui
+                .add_enabled_ui(!document.series_busy, |ui| {
+                    notes_editor(
+                        ui,
+                        document,
+                        &mut self.notes_cache,
+                        &path,
+                        &mut self.image_viewer,
+                        can_toggle_tasks,
+                    )
+                })
+                .inner;
             images = attached;
             document_toggle = toggle;
             self.meeting_layout.scroll_y = self.notes_cache.scroll_y;
@@ -2183,7 +2224,7 @@ impl NotetakerApp {
                 .get(&path)
                 .is_some_and(|document| !crate::worker::summary_can_overwrite(&document.data));
             if edited {
-                self.confirm_regenerate = true;
+                self.confirm_regenerate = Some(path.clone());
             } else {
                 self.enhanced_preview = true;
                 self.state.enhance();
@@ -2192,7 +2233,9 @@ impl NotetakerApp {
         if retranscribe {
             self.state.retranscribe(&path);
         }
-        if let Some(title) = &mut self.rename {
+        if let Some((target, title)) = &mut self.rename
+            && *target == path
+        {
             let mut save = false;
             let mut cancel = false;
             let closed = theme::modal(ui.ctx(), "Переименовать встречу")
@@ -2232,7 +2275,7 @@ impl NotetakerApp {
                 self.rename = None;
             }
         }
-        if self.confirm_delete {
+        if self.confirm_delete.as_ref() == Some(&path) {
             let mut delete = false;
             let mut keep = false;
             let closed = theme::modal(ui.ctx(), "Удалить встречу?")
@@ -2252,10 +2295,10 @@ impl NotetakerApp {
                 self.state.trash_meeting(&path);
             }
             if delete || keep || closed {
-                self.confirm_delete = false;
+                self.confirm_delete = None;
             }
         }
-        if self.confirm_regenerate {
+        if self.confirm_regenerate.as_ref() == Some(&path) {
             let mut regenerate = false;
             let mut keep = false;
             let closed = theme::modal(ui.ctx(), "Пересоздать конспект?")
@@ -2276,7 +2319,7 @@ impl NotetakerApp {
                 self.state.enhance();
             }
             if regenerate || keep || closed {
-                self.confirm_regenerate = false;
+                self.confirm_regenerate = None;
             }
         }
         if let Some(command) = export {
@@ -2303,14 +2346,7 @@ impl NotetakerApp {
         }
         self.toasts.retain(|toast| !toast.expired(now));
         for toast in &self.toasts {
-            let delay = match toast.level {
-                ToastLevel::Warning if focused => Some(Duration::from_millis(500)),
-                ToastLevel::Info | ToastLevel::Success => {
-                    Some((toast.at + Duration::from_secs(6)).saturating_duration_since(now))
-                }
-                _ => None,
-            };
-            if let Some(delay) = delay {
+            if let Some(delay) = toast.repaint_delay(now, focused) {
                 ctx.request_repaint_after(delay);
             }
         }
@@ -2549,6 +2585,53 @@ impl NotetakerApp {
                 }
             });
     }
+    fn drop_files(&mut self, files: Vec<PathBuf>) {
+        if files.iter().any(|file| is_recording(file)) {
+            if let [file] = files.as_slice() {
+                self.import_file(file.clone());
+            } else {
+                self.state.error = Some("Перетащите одну запись для импорта".into());
+            }
+        } else if self.meeting_active() {
+            self.state
+                .attach(files.into_iter().map(ImageInput::File).collect());
+        }
+    }
+    fn import_file(&mut self, file: PathBuf) {
+        if !self.state.can_prepare_import()
+            || self.state.downloading
+            || !self
+                .state
+                .quickstart
+                .models
+                .speech_ready(&self.state.record_model)
+        {
+            self.state.error = Some("Импорт пока недоступен. Дождитесь подготовки модели и завершения текущей операции.".into());
+            return;
+        }
+        self.state.import_recording(file);
+        self.home = false;
+        self.chat_page = false;
+        self.people.close();
+        self.state.tasks_open = false;
+    }
+    fn poll_import_picker(&mut self, ctx: &egui::Context) {
+        let Some(picker) = &self.import_picker else {
+            return;
+        };
+        match picker.try_recv() {
+            Ok(Some(file)) => self.import_file(file),
+            Ok(None) => (),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_secs(1));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.state.error = Some("Не удалось выбрать запись".into())
+            }
+        }
+        self.import_picker = None;
+    }
     fn recording_dialog(&mut self, ctx: &egui::Context) {
         let mut open = self.show_record;
         let mut cancel = false;
@@ -2592,7 +2675,7 @@ impl NotetakerApp {
             for warning in &self.state.inventory.warnings {theme::callout(ui,theme::icons::INFO,|ui|{ui.small(warning);});}
             #[cfg(not(any(windows,target_os="macos")))]
             theme::callout(ui,theme::icons::INFO,|ui|{ui.small("Захват звука доступен на Windows и macOS. На этой ОС работают библиотека, поиск, правки и конспекты.");});
-            if self.state.quickstart.models.missing(&self.state.settings.model).is_some(){crate::quickstart::model_status(ui,&mut self.state);}else{
+            if self.state.quickstart.models.speech_ready(&self.state.record_model){
                 ui.horizontal(|ui|{let (rect,_)=ui.allocate_exact_size(egui::vec2(16.0,20.0),egui::Sense::hover());theme::paint_icon(ui,rect.center(),theme::icons::CHECK,16.0,Palette::of(ui).muted);ui.label(RichText::new("Все модели на месте").size(12.0).color(Palette::of(ui).muted));});
             }
         },|ui| {
@@ -2674,13 +2757,26 @@ impl NotetakerApp {
                 } else {
                     ui.horizontal(|ui| { theme::spinner(ui); ui.weak("Сохраняю изменения и завершаю операции…"); });
                 }
-                if let Some(error) = self.state.error.as_ref().or(self.state.settings_autosave.error.as_ref()) {
+                if let Some(error) = self.state.settings_autosave.error.as_ref().or(self.state.error.as_ref()) {
                     theme::callout(ui, theme::icons::TRIANGLE_ALERT, |ui| { ui.label(error); });
                 }
-                if self.state.shutdown.can_force(now) {
+                if self.state.settings_autosave.error.is_some() {
+                    if theme::button(ui, "Вернуться в настройки", ButtonStyle::Secondary).clicked() {
+                        self.state.exit_requested = false;
+                        self.state.shutdown = Default::default();
+                        self.show_settings = true;
+                        #[cfg(target_os = "macos")]
+                        crate::macos::reply_to_termination(false);
+                    }
+                    if self.state.can_discard_settings() && theme::button(ui, "Выйти без сохранения настроек", ButtonStyle::DangerFilled).clicked() {
+                        self.state.settings_autosave = Default::default();
+                        ctx.request_repaint();
+                    }
+                }
+                if self.state.shutdown.can_force(now) && !self.state.can_discard_settings() {
                     ui.weak("Несохранённые правки будут потеряны. Сохранённое аудио можно дораспознать после запуска кнопкой «Распознать из аудио».");
                     theme::footer(ui, |ui| {
-                        if theme::button(ui, "Выйти сейчас", ButtonStyle::Primary).clicked()
+                        if theme::button(ui, "Выйти сейчас", ButtonStyle::DangerFilled).clicked()
                             && self.state.shutdown.force(now)
                         {
                             #[cfg(not(test))]
@@ -2718,8 +2814,8 @@ impl NotetakerApp {
             || self.show_record
             || self.quickstart.open
             || self.rename.is_some()
-            || self.confirm_delete
-            || self.confirm_regenerate
+            || self.confirm_delete.is_some()
+            || self.confirm_regenerate.is_some()
             || self.image_viewer.is_some()
             || ctx.memory(|m| m.top_modal_layer().is_some())
     }
@@ -3030,6 +3126,7 @@ impl eframe::App for NotetakerApp {
         self.advance_toasts(ctx);
         let previous = self.state.recording.path.clone();
         self.state.poll();
+        self.poll_import_picker(ctx);
         if self.state.recording.path != previous && self.state.recording.busy() {
             self.home = false;
             self.chat_page = false;
@@ -3093,7 +3190,7 @@ impl eframe::App for NotetakerApp {
             #[cfg(not(test))]
             notetaker_runtime::process::terminate_all();
             #[cfg(target_os = "macos")]
-            if crate::macos::finish_termination() {
+            if crate::macos::reply_to_termination(true) {
                 return;
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -3130,6 +3227,20 @@ impl eframe::App for NotetakerApp {
 impl NotetakerApp {
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let selected = self
+            .state
+            .selected
+            .as_ref()
+            .filter(|_| self.meeting_active());
+        if self.rename.as_ref().map(|(path, _)| path) != selected {
+            self.rename = None;
+        }
+        if self.confirm_delete.as_ref() != selected {
+            self.confirm_delete = None;
+        }
+        if self.confirm_regenerate.as_ref() != selected {
+            self.confirm_regenerate = None;
+        }
         if self.state.exit_requested {
             egui::Frame::central_panel(ui.style())
                 .show(ui, |ui| ui.set_min_size(ui.available_size()));
@@ -3177,12 +3288,14 @@ impl NotetakerApp {
                 || self.state.unsaved(),
         );
         let dropped = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
-        self.state.attach(
-            dropped
-                .into_iter()
-                .map(|file| ImageInput::File(file.path().to_owned()))
-                .collect(),
-        );
+        if !dropped.is_empty() && !self.interaction_blocked(&ctx) {
+            self.drop_files(
+                dropped
+                    .into_iter()
+                    .map(|file| file.path().to_owned())
+                    .collect(),
+            );
+        }
         let p = Palette::of(ui);
         self.people.poll(&ctx, &mut self.state);
         if self.state.search_target.is_some() || self.state.task_target.is_some() {
@@ -3199,7 +3312,9 @@ impl NotetakerApp {
             self.focus_chat = true;
             self.state.chat.open = true;
         }
-        if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+        if !self.interaction_blocked(&ctx)
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
+        {
             self.people.close();
             self.state.tasks_open = false;
             self.focus_search = true;
@@ -3312,7 +3427,7 @@ impl NotetakerApp {
             .show(ui, |ui| {
                 ui.add_enabled_ui(!self.state.settings_pending, |ui| {
                     if !self.home
-                        && self.state.permissions.blocked().is_some()
+                        && self.state.permissions.needs_help()
                         && crate::permissions::panel(
                             ui,
                             &self.state.permissions,
@@ -3402,6 +3517,19 @@ impl NotetakerApp {
 }
 /// eframe is built without its link opener, so every hyperlink and `open_url` call
 /// of the frame is collected here and handed to the system.
+fn is_recording(path: &std::path::Path) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "wav", "mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wma", "aif", "aiff", "mp4",
+        "m4v", "mov", "mkv", "webm", "avi", "wmv", "mpeg", "mpg", "3gp",
+    ];
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            EXTENSIONS
+                .iter()
+                .any(|supported| ext.eq_ignore_ascii_case(supported))
+        })
+}
 fn take_urls(ctx: &egui::Context) -> Vec<String> {
     let mut urls = Vec::new();
     ctx.output_mut(|output| {
@@ -3413,21 +3541,31 @@ fn take_urls(ctx: &egui::Context) -> Vec<String> {
             _ => true,
         });
     });
-    // Links come from summaries and trackers too: only web addresses leave the app.
+    // Untrusted summaries and trackers must not open arbitrary system settings.
     urls.retain(|url| {
-        ["https://", "http://", "mailto:"]
-            .iter()
-            .any(|scheme| url.starts_with(scheme))
+        crate::permissions::SETTINGS_URLS.contains(&url.as_str())
+            || ["https://", "http://", "mailto:"]
+                .iter()
+                .any(|scheme| url.starts_with(scheme))
     });
     urls
 }
 fn open_url(url: String) {
     // The system opener may block for a moment; keep the frame responsive.
+    let is_os_settings = crate::permissions::SETTINGS_URLS.contains(&url.as_str());
     std::thread::spawn(move || {
         #[cfg(windows)]
-        let _ = notetaker_runtime::windows::open_url(&url);
+        let _ = if is_os_settings {
+            notetaker_runtime::windows::open_os_settings(&url)
+        } else {
+            notetaker_runtime::windows::open_url(&url)
+        };
         #[cfg(unix)]
-        let _ = notetaker_runtime::unix::open_url(&url);
+        let _ = if is_os_settings {
+            notetaker_runtime::unix::open_os_settings(&url)
+        } else {
+            notetaker_runtime::unix::open_url(&url)
+        };
     });
 }
 fn next_state_wake(state: &AppState, now: Instant) -> Option<Duration> {
@@ -3725,6 +3863,7 @@ fn document_tasks(
 struct DocumentPreview {
     scroll_y: f32,
     key: Option<(
+        PathBuf,
         Instant,
         notetaker_core::Revision,
         notetaker_core::Revision,
@@ -3747,13 +3886,18 @@ enum DocumentBlockKind {
 }
 impl DocumentPreview {
     fn prepare(&mut self, document: &Document, path: &std::path::Path) {
+        if self.key.as_ref().is_some_and(|key| key.0 != path) {
+            self.layout = Default::default();
+            self.scroll_y = 0.0;
+        }
         let key = (
+            path.to_owned(),
             document.changed_at,
             document.data.revisions.notes,
             document.data.revisions.enhanced,
             document.generation.as_ref().map(String::len),
         );
-        if self.key == Some(key) {
+        if self.key.as_ref() == Some(&key) {
             return;
         }
         let runs = document_runs(
@@ -4437,7 +4581,7 @@ fn notes_editor(
         .content_margin(TEXT_SCROLL_MARGIN)
         .show(ui, |ui| {
             let id = egui::Id::unique(("notes_edit", path));
-            if ui.memory(|memory| memory.has_focus(id)) {
+            if ui.is_enabled() && ui.memory(|memory| memory.has_focus(id)) {
                 ui.input_mut(|input| {
                     input.events.retain(|event| {
                         if let egui::Event::PasteImage(image) = event {
@@ -4463,6 +4607,7 @@ fn notes_editor(
                 cache.layout(ui, buffer.as_str(), width)
             };
             let output = egui::TextEdit::multiline(&mut document.data.notes)
+                .interactive(!document.series_busy)
                 .id(id)
                 .hint_text("Пишите важное здесь…")
                 .layouter(&mut layouter)
@@ -4576,6 +4721,12 @@ impl TranscriptCache {
             document.speaker_ui.cache_revision,
             self.compact,
         );
+        if self.path != path {
+            *self = Self {
+                compact: self.compact,
+                ..Default::default()
+            };
+        }
         let changed = self.key != Some(key) || self.path != path;
         let geometry = (width.to_bits(), zoom.to_bits());
         let resized = self.geometry.is_some_and(|old| old != geometry);
@@ -5344,6 +5495,7 @@ mod tests {
         let document = Document {
             data,
             speaker_ui: Default::default(),
+            series_busy: false,
             attachments_pending: 0,
             notes_cursor: None,
             inserted_cursor: None,
@@ -5515,7 +5667,7 @@ mod tests {
     }
 
     #[test]
-    fn link_clicks_are_handed_to_the_system_opener_and_only_web_addresses_pass() {
+    fn link_clicks_allow_web_mail_and_only_exact_settings_urls() {
         let ctx = egui::Context::default();
         let mut urls = Vec::new();
         ctx.run_ui(Default::default(), |ui| {
@@ -5523,7 +5675,13 @@ mod tests {
                 "https://code.claude.com/docs",
                 "file:///etc/passwd",
                 "mailto:a@b.c",
-            ] {
+                "ms-settings:privacy-microphone?extra",
+                "ms-settings:windowsupdate",
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Contacts",
+            ]
+            .into_iter()
+            .chain(crate::permissions::SETTINGS_URLS)
+            {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             }
             urls = take_urls(ui.ctx());
@@ -5531,7 +5689,8 @@ mod tests {
             assert!(take_urls(ui.ctx()).is_empty());
         })
         .drop_without_applying_deltas();
-        assert_eq!(urls, ["https://code.claude.com/docs", "mailto:a@b.c"]);
+        assert_eq!(urls[..2], ["https://code.claude.com/docs", "mailto:a@b.c"]);
+        assert_eq!(urls[2..], crate::permissions::SETTINGS_URLS);
     }
     #[test]
     fn file_uris_strip_windows_verbatim_prefix_and_encode_utf8() {
@@ -5582,6 +5741,7 @@ mod tests {
         let mut document = Document {
             speaker_ui: Default::default(),
             data: crate::worker::DocumentData::read(meeting).unwrap(),
+            series_busy: false,
             attachments_pending: 0,
             notes_cursor: None,
             inserted_cursor: None,
@@ -5833,6 +5993,16 @@ impl Toast {
         self.was_focused = focused;
         self.last_tick = now;
     }
+    fn repaint_delay(&self, now: Instant, focused: bool) -> Option<Duration> {
+        if self.undo_title.is_some()
+            || self.undo_ktalk.is_some()
+            || self.level == ToastLevel::Warning
+        {
+            return focused.then_some(Duration::from_millis(500));
+        }
+        (self.level != ToastLevel::Error)
+            .then(|| (self.at + Duration::from_secs(6)).saturating_duration_since(now))
+    }
     fn expired(&self, now: Instant) -> bool {
         if self.undo_title.is_some() || self.undo_ktalk.is_some() {
             return self.focused_for >= Duration::from_secs(12);
@@ -5921,6 +6091,12 @@ mod toast_lifetime_tests {
                 before: before.clone(),
                 after,
             });
+            let later = message.at + Duration::from_secs(20);
+            assert_eq!(message.repaint_delay(later, false), None);
+            assert_eq!(
+                message.repaint_delay(later, true),
+                Some(Duration::from_millis(500))
+            );
             push_toast(&mut queue, message);
         }
         assert_eq!(queue.len(), 2);
@@ -6258,6 +6434,105 @@ mod direct_action_tests {
         app.home = false;
         app.enhanced_preview = true;
         (app, commands, events, root)
+    }
+    #[test]
+    fn drops_only_attach_to_visible_meetings_and_media_starts_an_import() {
+        let (mut app, commands, _events, _root) = fixture();
+        app.home = true;
+        app.drop_files(vec!["capture.png".into()]);
+        app.home = false;
+        app.chat_page = true;
+        app.drop_files(vec!["capture.png".into()]);
+        assert!(commands.try_recv().is_err());
+        app.chat_page = false;
+        app.drop_files(vec!["capture.png".into()]);
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::Attach { .. }
+        ));
+
+        let (mut app, commands, _events, _root) = fixture();
+        app.state
+            .quickstart
+            .models
+            .set(&app.state.record_model, crate::quickstart::Status::Ready);
+        app.home = true;
+        app.drop_files(vec!["meeting.MP4".into()]);
+        assert!(
+            matches!(commands.try_recv().unwrap(), Command::Import { file, .. } if file == std::path::Path::new("meeting.MP4"))
+        );
+        assert!(app.state.recording.importing);
+    }
+    #[test]
+    fn disconnected_import_picker_unlocks() {
+        let (mut app, _commands, _events, _root) = fixture();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.import_picker = Some(rx);
+        drop(tx);
+        app.poll_import_picker(&egui::Context::default());
+        assert!(app.import_picker.is_none());
+        assert!(app.state.error.is_some());
+    }
+    #[test]
+    fn empty_summary_stays_in_edit_mode_but_a_stale_task_falls_back_to_notes() {
+        let (mut app, _commands, _events, _root) = fixture();
+        let path = app.state.selected.clone().unwrap();
+        app.state
+            .documents
+            .get_mut(&path)
+            .unwrap()
+            .data
+            .enhanced
+            .clear();
+        app.enhanced_preview = false;
+        app.state.tab = Tab::Enhanced;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let output = crate::test_ui::frame(&ctx, vec![], &mut |ui| app.meeting(ui));
+        crate::test_ui::text_rect(&output.shapes, "Готово");
+        output.drop_without_applying_deltas();
+        app.state.task_target = Some((path, 1));
+        crate::test_ui::frame(&ctx, vec![], &mut |ui| app.meeting(ui))
+            .drop_without_applying_deltas();
+        assert!(app.state.task_target.is_none());
+        assert!(app.enhanced_preview);
+    }
+    #[test]
+    fn switching_document_resets_preview_heights_even_for_identical_revisions() {
+        let (app, _commands, _events, root) = fixture();
+        let path = app.state.selected.as_ref().unwrap();
+        let doc = &app.state.documents[path];
+        let mut preview = DocumentPreview::default();
+        preview.prepare(doc, path);
+        preview.layout.sync(preview.revision, 2, 500., 1., 40.);
+        preview.layout.set_height(0, 240.);
+        preview.prepare(doc, &root.path().join("other"));
+        preview.layout.sync(preview.revision, 2, 500., 1., 40.);
+        assert_eq!(preview.layout.height(0), 40.);
+    }
+    #[test]
+    fn failed_task_navigation_offers_retry_and_clears_the_target() {
+        let (mut app, commands, _events, _root) = fixture();
+        let path = app.state.selected.clone().unwrap();
+        let doc = app.state.documents.remove(&path).unwrap();
+        app.state.select(doc.data.meeting);
+        app.state.task_target = Some((path.clone(), 1));
+        app.state.apply(Event::Loaded {
+            path,
+            result: Err("failed".into()),
+        });
+        assert!(app.state.task_target.is_none());
+        assert!(app.state.load_error.is_some());
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let _ = commands.try_iter().count();
+        crate::test_ui::click(&ctx, &mut |ui| app.meeting(ui), "Повторить");
+        assert!(app.state.load_error.is_none());
+        assert!(
+            commands
+                .try_iter()
+                .any(|command| matches!(command, Command::Load(_)))
+        );
     }
     fn marker_click(ctx: &egui::Context, app: &mut NotetakerApp, text: &str) {
         for _ in 0..3 {
@@ -7108,7 +7383,7 @@ mod direct_action_tests {
             &mut |ui| app.frame(ui),
             "Пересоздать по шаблону «Стендап»",
         );
-        assert!(app.confirm_regenerate);
+        assert!(app.confirm_regenerate.is_some());
         crate::test_ui::click(&ctx, &mut |ui| app.frame(ui), "Пересоздать");
         assert!(
             commands
@@ -7162,7 +7437,7 @@ mod direct_action_tests {
             &mut |ui| app.frame(ui),
             "Пересоздать по шаблону «Стендап»",
         );
-        assert!(!app.confirm_regenerate);
+        assert!(app.confirm_regenerate.is_none());
         assert!(
             commands
                 .try_iter()
@@ -7509,6 +7784,30 @@ mod shutdown_tests {
                 shapes.iter().map(text).collect::<Vec<_>>().join("\n")
             }
             _ => String::new(),
+        }
+    }
+    #[test]
+    fn failed_settings_can_be_corrected_or_discarded_from_the_exit_dialog() {
+        for discard in [false, true] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let (state, _commands, _events) = crate::test_ui::state();
+            let mut app = NotetakerApp::with_state(state);
+            app.state.settings_autosave.pending = true;
+            app.state.settings_autosave.error = Some("invalid".into());
+            let now = Instant::now();
+            app.state.exit_at(now);
+            let action = if discard {
+                "Выйти без сохранения настроек"
+            } else {
+                "Вернуться в настройки"
+            };
+            crate::test_ui::click(&ctx, &mut |_| app.exit_dialog(&ctx, now), action);
+            assert_eq!(app.state.can_exit(), discard);
+            assert_eq!(app.show_settings, !discard);
+            assert_eq!(app.state.settings_autosave.pending, !discard);
+            assert_eq!(app.state.exit_requested, discard);
         }
     }
     #[test]

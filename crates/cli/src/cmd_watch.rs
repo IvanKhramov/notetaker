@@ -20,7 +20,7 @@ pub struct Args {
 #[cfg(any(windows, target_os = "macos"))]
 pub fn run(args: Args) -> Result<()> {
     use anyhow::Context;
-    use notetaker_detect::{AppRule, CallDetector, DetectConfig, DetectEvent};
+    use notetaker_detect::{AppRule, CallDetector, CallEndReason, DetectConfig, DetectEvent};
     use std::{
         sync::{
             Arc,
@@ -60,9 +60,20 @@ pub fn run(args: Args) -> Result<()> {
     );
     while !stop.load(Ordering::Acquire) {
         for event in detector.poll(origin.elapsed()) {
-            println!("[{:.1}s] {event:?}", origin.elapsed().as_secs_f64());
-            if let DetectEvent::CallStarted { app, .. } = event {
-                println!("Похоже, идёт звонок в {app}. Записать?");
+            let seconds = origin.elapsed().as_secs_f64();
+            match event {
+                DetectEvent::CallStarted { app, pid, .. } => {
+                    println!("[{seconds:.1}s] Call started in {app} (PID {pid})")
+                }
+                DetectEvent::CallEnded {
+                    app, pid, reason, ..
+                } => {
+                    let reason = match reason {
+                        CallEndReason::MicrophoneReleased => "microphone released",
+                        CallEndReason::ProcessExited => "process exited",
+                    };
+                    println!("[{seconds:.1}s] Call ended in {app} (PID {pid}): {reason}");
+                }
             }
         }
         for warning in detector.take_warnings() {

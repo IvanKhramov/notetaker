@@ -1,6 +1,7 @@
 use crate::{Library, MeetingSummary, Mode, Person, Result, Task, decisions};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -48,6 +49,11 @@ pub struct DigestFilter {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Digest {
     pub period: DigestPeriod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Overdue tasks can come from Local meetings outside the displayed period.
+    #[serde(default)]
+    pub local_overdue: bool,
     pub meetings: Vec<MeetingSummary>,
     pub new_tasks: Vec<Task>,
     pub overdue_tasks: Vec<Task>,
@@ -77,7 +83,12 @@ impl Library {
                     .as_ref()
                     .is_none_or(|id| m.series_id.as_ref() == Some(id))
         };
-        let eligible: BTreeSet<_> = all.iter().filter(relevant).map(|m| m.meta.id).collect();
+        let eligible: BTreeMap<_, _> = all
+            .iter()
+            .filter(relevant)
+            .filter(|m| m.meta.started_at.with_timezone(zone).date_naive() < period.end)
+            .map(|m| (m.meta.id, m.meta.mode))
+            .collect();
         let meetings: Vec<_> = all
             .iter()
             .filter(relevant)
@@ -94,20 +105,20 @@ impl Library {
         let cutoff = period
             .end
             .min(chrono::Utc::now().with_timezone(zone).date_naive());
-        let overdue_tasks = tasks
+        let overdue_tasks: Vec<_> = tasks
             .into_iter()
             .filter(|t| {
                 !t.completed
-                    && eligible.contains(&t.meeting_id)
+                    && eligible.contains_key(&t.meeting_id)
                     && t.due.is_some_and(|due| due < cutoff)
-                    && all.iter().any(|m| {
-                        m.meta.id == t.meeting_id
-                            && m.meta.started_at.with_timezone(zone).date_naive() < period.end
-                    })
             })
             .collect();
         let mut digest = Digest {
             period,
+            folder: filter.folder.clone(),
+            local_overdue: overdue_tasks
+                .iter()
+                .any(|task| eligible.get(&task.meeting_id) == Some(&Mode::Local)),
             meetings,
             new_tasks,
             overdue_tasks,
@@ -120,6 +131,9 @@ impl Library {
             crate::identity::configured_identity()?
         };
         for person in self.people(exclude_local, &name, &aliases)? {
+            if person.hidden {
+                continue;
+            }
             let mut items: BTreeSet<_> = digest
                 .meetings
                 .iter()
@@ -147,19 +161,34 @@ impl Library {
                 digest.highlights.insert(label, items);
             }
         }
-        digest.markdown = digest.plain_markdown();
+        digest.markdown = digest.plain_markdown(zone);
         Ok(digest)
     }
     pub fn save_digest(&self, digest: &Digest) -> Result<PathBuf> {
-        let directory = self.root().join(".digests");
+        let contains_local =
+            digest.local_overdue || digest.meetings.iter().any(|m| m.meta.mode == Mode::Local);
+        let directory = if self.is_shared() && contains_local {
+            self.local_state_dir().join("digests")
+        } else {
+            self.root().join(".digests")
+        };
         fs::create_dir_all(&directory)?;
-        let path = directory.join(digest.period.filename());
+        let mut filename = digest.period.filename();
+        if let Some(folder) = &digest.folder {
+            let hash = format!("{:x}", Sha256::digest(folder.as_bytes()));
+            filename = format!(
+                "{}-folder-{}.md",
+                filename.trim_end_matches(".md"),
+                &hash[..16]
+            );
+        }
+        let path = directory.join(filename);
         crate::storage::atomic_write(&path, digest.markdown.as_bytes())?;
         Ok(path)
     }
 }
 impl Digest {
-    pub fn plain_markdown(&self) -> String {
+    pub fn plain_markdown<T: TimeZone>(&self, zone: &T) -> String {
         let mut text = format!(
             "# Дайджест: {} - {} (не включая)\n\n## Встречи\n",
             self.period.start, self.period.end
@@ -170,7 +199,8 @@ impl Digest {
                 meeting
                     .meta
                     .started_at
-                    .with_timezone(&chrono::Local)
+                    .with_timezone(zone)
+                    .naive_local()
                     .format("%d.%m %H:%M"),
                 meeting.meta.title,
                 if meeting.meta.mode == Mode::Local {

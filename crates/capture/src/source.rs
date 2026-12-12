@@ -12,6 +12,10 @@ use anyhow::{Result, anyhow};
 /// The caller owns the bounded channel and drains it until `Stopped` or EOF.
 /// `stop` cancels blocked sends, joins the worker and surfaces capture errors.
 pub trait AudioSource {
+    /// Monotonic origin used for live frame timestamps, if supplied by the source.
+    fn origin(&self) -> Option<std::time::Instant> {
+        None
+    }
     fn start(&mut self, sender: SyncSender<CaptureMessage>) -> Result<()>;
     fn stop(&mut self) -> Result<()>;
 }
@@ -125,8 +129,19 @@ impl Recovery {
     }
 }
 
-/// Reopen the microphone on the default endpoint with cancellable backoff.
-/// System capture retains its bounded recovery policy.
+#[cfg(any(windows, target_os = "macos", test))]
+#[derive(Debug)]
+pub(crate) struct PermissionDenied;
+
+#[cfg(any(windows, target_os = "macos", test))]
+impl std::fmt::Display for PermissionDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Нет доступа к записи звука")
+    }
+}
+
+/// Reopen a disconnected stream with cancellable backoff. Permission failures
+/// need user intervention and must not be retried on another device.
 #[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn recover_default(
     stop: &AtomicBool,
@@ -148,6 +163,7 @@ pub(crate) fn recover_default(
             }
         });
         match result {
+            Err(error) if error.is::<PermissionDenied>() => return Err(error),
             Err(_) if retry || !use_default || healthy => {
                 let (notify, delay) = recovery.failed();
                 if notify {
@@ -218,6 +234,18 @@ mod recovery_tests {
         )
         .unwrap();
     }
+    #[test]
+    fn permission_denial_is_terminal_even_for_reconnecting_streams() {
+        let error = recover_default(
+            &AtomicBool::new(false),
+            true,
+            |_, _| Err(anyhow!("denied").context(PermissionDenied)),
+            |_| panic!("must not retry"),
+        )
+        .unwrap_err();
+        assert!(error.is::<PermissionDenied>());
+    }
+
     #[test]
     fn successful_stream_does_not_retry() {
         recover_default(

@@ -129,6 +129,12 @@ impl Track {
 }
 
 pub fn run(args: Args) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    ensure!(
+        args.app.is_none() && args.pid.is_none(),
+        "--pid and --app are Windows-only. macOS captures all system audio."
+    );
+    let cancel = crate::cancellation()?;
     let devices = inventory()?;
     for device in &devices.devices {
         println!(
@@ -204,7 +210,7 @@ pub fn run(args: Args) -> Result<()> {
             |pid| format!("PID {pid} + descendants")
         )
     );
-    while origin.elapsed() < duration {
+    while !cancel.is_cancelled() && origin.elapsed() < duration {
         match receiver.recv_timeout(
             duration
                 .saturating_sub(origin.elapsed())
@@ -222,6 +228,7 @@ pub fn run(args: Args) -> Result<()> {
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+    let duration = duration.min(origin.elapsed());
     // stop cancels backpressure before joining; drain already queued frames below.
     for source in &mut sources {
         if let Err(error) = source.stop() {

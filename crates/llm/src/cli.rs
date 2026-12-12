@@ -279,22 +279,11 @@ fn run(
     };
     drop(lease);
     if !status.success() {
-        // The CLI's own words name the cause: no sign-in, a missing
-        // prerequisite, an unknown model. The answer goes to stdout when the
-        // CLI reports in JSON, so look there when stderr is empty.
-        let said = [&error_path, &output_path]
+        let hint = [&error_path, &output_path]
             .into_iter()
-            .map(|path| failure_tail(&file_tail(path)))
-            .find(|text| !text.is_empty())
-            .unwrap_or_default();
-        anyhow::bail!(
-            "CLI завершился с ошибкой. Проверьте вход, модель и лимиты подписки.{}",
-            if said.is_empty() {
-                String::new()
-            } else {
-                format!(" Ответ CLI: {said}")
-            }
-        );
+            .find_map(|path| failure_hint(&file_tail(path)))
+            .unwrap_or("Проверьте вход, модель и лимиты подписки.");
+        anyhow::bail!("CLI завершился с ошибкой. {hint}");
     }
     ensure!(
         fs::metadata(&output_path)?.len() <= 16 * 1024 * 1024,
@@ -315,27 +304,24 @@ fn file_tail(path: &Path) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// The last lines of what a failed CLI printed, short enough for a settings card.
-/// A JSON report (Claude `result`, Codex `message`) is reduced to its text.
-fn failure_tail(output: &str) -> String {
-    let lines: Vec<&str> = output
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let reported = lines.iter().rev().find_map(|line| {
-        let value: serde_json::Value = serde_json::from_str(line).ok()?;
-        ["result", "error", "message"].iter().find_map(|key| {
-            let text = match &value[*key] {
-                serde_json::Value::String(text) => text.as_str(),
-                serde_json::Value::Object(error) => error.get("message")?.as_str()?,
-                _ => return None,
-            };
-            (!text.trim().is_empty()).then(|| text.trim().to_owned())
-        })
-    });
-    let tail = reported.unwrap_or_else(|| lines[lines.len().saturating_sub(3)..].join(" "));
-    tail.chars().take(300).collect()
+/// Output may echo private prompts. Only return fixed, allowlisted diagnostics.
+fn failure_hint(output: &str) -> Option<&'static str> {
+    let text = output.to_ascii_lowercase();
+    if text.contains("not logged in")
+        || text.contains("unauthorized")
+        || text.contains("authentication_error")
+    {
+        Some("Войдите в аккаунт CLI.")
+    } else if text.contains("usage limit") || text.contains("rate_limit") || text.contains("quota")
+    {
+        Some("Исчерпан лимит запросов. Проверьте квоту.")
+    } else if text.contains("unknown model") || text.contains("model_not_found") {
+        Some("Проверьте имя модели.")
+    } else if text.contains("browser is missing") {
+        Some("Не найден браузер для входа.")
+    } else {
+        None
+    }
 }
 
 fn terminate(child: &mut Child) {
@@ -450,9 +436,15 @@ impl Provider for CliProvider {
         if !self.config.model.is_empty() {
             command.arg("--model").arg(&self.config.model);
         }
+        let system = if self.config.kind == ProviderKind::ClaudeCli {
+            command.arg("--system-prompt").arg(&request.system);
+            ""
+        } else {
+            &request.system
+        };
         let prompt = format!(
             "{}\nDo not use tools. Limit the answer to approximately {} tokens.\n\n{}",
-            request.system, request.max_output_tokens, request.user
+            system, request.max_output_tokens, request.user
         );
         let response = run(command, &prompt, dir.path(), self.timeout, &self.cancel)?;
         let text = if self.config.kind == ProviderKind::ClaudeCli {
@@ -620,15 +612,8 @@ fn wait_login(mut command: Command, timeout: Duration, cancel: &Cancellation) ->
     };
     drop(lease);
     if !status.success() {
-        let said = failure_tail(&file_tail(&output_path));
-        anyhow::bail!(
-            "Вход не выполнен.{}",
-            if said.is_empty() {
-                String::new()
-            } else {
-                format!(" Ответ CLI: {said}")
-            }
-        );
+        let hint = failure_hint(&file_tail(&output_path)).unwrap_or("Проверьте настройки CLI.");
+        anyhow::bail!("Вход не выполнен. {hint}");
     }
     Ok(())
 }
@@ -691,8 +676,9 @@ mod tests {
 shift 9
 [ "$1" = '--no-session-persistence' ] || exit 1
 [ "$2" = '--model' ] && [ "$3" = 'sonnet' ] || exit 1
+[ "$4" = '--system-prompt' ] && [ "$5" = 'system marker' ] || exit 1
 input=$(cat)
-case "$input" in *'system marker'*'transcript marker'*) ;; *) exit 1 ;; esac
+case "$input" in *'system marker'*) exit 1 ;; *'transcript marker'*) ;; *) exit 1 ;; esac
 printf '%s' '{"result":"summary","is_error":false}'
 "#,
         );
@@ -749,7 +735,7 @@ printf '%s' 'tool log must never be treated as final text'
     fn cli_failures_empty_results_and_login_status() {
         let _serial = serial();
         for script in [
-            "exit 1",
+            "echo secret detail; echo secret detail >&2; exit 1",
             "printf '%s' '{\"result\":\"\"}'",
             "printf '%s' '{\"result\":\"secret detail\",\"is_error\":true}'",
             "printf invalid",
@@ -882,24 +868,16 @@ mod login_tests {
     }
 
     #[test]
-    fn failure_tail_keeps_the_last_lines_and_is_bounded() {
-        assert_eq!(failure_tail(""), "");
+    fn failure_hint_never_echoes_private_output() {
+        assert_eq!(failure_hint("secret"), None);
         assert_eq!(
-            failure_tail("one\n\n two \nthree\nfour\n"),
-            "two three four"
+            failure_hint(r#"{"result":"Not logged in: secret"}"#),
+            Some("Войдите в аккаунт CLI.")
         );
-        assert_eq!(failure_tail(&"я".repeat(1000)).chars().count(), 300);
-        assert_eq!(
-            failure_tail(
-                r#"{"type":"result","is_error":true,"duration_api_ms":0,"usage":{"input_tokens":0},"result":"Not logged in · Please run /login"}"#
-            ),
-            "Not logged in · Please run /login"
-        );
-        assert_eq!(
-            failure_tail(
-                "{\"type\":\"turn.started\"}\n{\"type\":\"error\",\"message\":\"usage limit\"}"
-            ),
-            "usage limit"
+        assert!(
+            !failure_hint("usage limit secret")
+                .unwrap()
+                .contains("secret")
         );
     }
     #[test]
@@ -924,7 +902,10 @@ mod login_tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(error.contains("browser is missing"), "{error}");
+        assert!(
+            error.contains("браузер") && !error.contains("first"),
+            "{error}"
+        );
         let cancel = Cancellation::default();
         cancel.cancel();
         let error = wait_login(shell("sleep 30"), long, &cancel).unwrap_err();

@@ -185,8 +185,9 @@ impl Recognizer {
                     let result = identifier
                         .compute(&stream)
                         .context("language identifier returned no result")?;
-                    ensure!(!result.lang.is_empty(), "language identification failed");
-                    Some(result.lang)
+                    // A noisy short turn may yield no language. Route it to the
+                    // primary recognizer without inventing a language tag.
+                    (!result.lang.trim().is_empty()).then_some(result.lang)
                 } else {
                     self.language.map(str::to_owned)
                 };

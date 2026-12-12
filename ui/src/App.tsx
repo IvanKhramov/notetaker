@@ -1,0 +1,527 @@
+import { useState, useEffect, useRef, useMemo } from "react";
+import { PanelLeft, X } from "lucide-react";
+import { bridge, type Bridge } from "./api/bridge";
+import {
+  tasksOf,
+  type Library,
+  type Meeting,
+  type Appointment,
+  type Preflight,
+  type Recording,
+  type Page,
+  type ChatMessage,
+  type Preferences,
+} from "./model";
+import { Context } from "./context";
+import { Sidebar } from "./components/Sidebar";
+import { Brief, LibraryView } from "./components/Library";
+import { Merge } from "./components/Compare";
+import { MeetingView } from "./components/MeetingView";
+import { Tasks, People, Series, Digest } from "./components/Overview";
+import { Settings, Onboarding } from "./components/Settings";
+import { Chat, Composer, Recorder } from "./components/Dock";
+
+export function App({ backend }: { backend?: Bridge }) {
+  const [api] = useState(() => backend ?? bridge());
+  const [initial, set] = useState<Library>();
+  const [failure, fail] = useState("");
+  useEffect(() => {
+    api
+      .load()
+      .then(set)
+      .catch((e) => fail(String(e)));
+  }, [api]);
+  if (failure)
+    return <p role="alert">Не удалось открыть библиотеку. {failure}</p>;
+  return initial ? (
+    <Shell initial={initial} api={api} />
+  ) : (
+    <p role="status">Открываю библиотеку…</p>
+  );
+}
+
+function Shell({ initial, api }: { initial: Library; api: Bridge }) {
+  const [library, set] = useState(initial);
+  const [page, navigate] = useState<Page>("Встречи");
+  const [folder, setFolder] = useState("");
+  const [name, selectPerson] = useState("");
+  const [id, select] = useState("");
+  const [segment, anchor] = useState<string>();
+  const [brief, prepare] = useState<Appointment>();
+  const [conflict, merge] = useState<Meeting>();
+  const [onboarding, welcome] = useState(!initial.preferences.onboarded);
+  const [hidden, hide] = useState(false);
+  const [toast, message] = useState<{ text: string; undo?: () => void }>();
+  const [saved, status] = useState("Сохранено");
+  const [busy, lock] = useState(false);
+  const [recording, record] = useState<Recording>();
+  const [options, configure] = useState<Preflight>({
+    mic: library.microphones[0],
+    app: api.demo ? "Толк" : "Система",
+    folder: library.folders[0] ?? "",
+    template: "Обычный",
+  });
+  const [history, chat] = useState<Record<string, ChatMessage[]>>({});
+  const input = useRef<HTMLInputElement>(null);
+  const queue = useRef(Promise.resolve());
+  const tasks = useMemo(
+    () => library.meetings.flatMap(tasksOf),
+    [library.meetings],
+  );
+  const current = library.meetings.find((m) => m.id === id);
+  const scope = current?.title || folder || "Вся библиотека";
+  const scopeKey = id ? "meeting:" + id : "folder:" + folder;
+
+  function notify(text: string) {
+    message({ text });
+  }
+  function error(e: unknown) {
+    notify(String(e));
+  }
+  function go(p: Page, f = "") {
+    navigate(p);
+    setFolder(f);
+    select("");
+    anchor(undefined);
+    selectPerson("");
+  }
+  function open(id: string, s?: string) {
+    select(id);
+    anchor(s);
+    navigate("Встреча");
+  }
+  function showExample() {
+    if (!api.example) {
+      open("demo");
+      return;
+    }
+    api
+      .example()
+      .then((m) => {
+        set((old) => ({
+          ...old,
+          meetings: [m, ...old.meetings.filter((item) => item.id !== m.id)],
+        }));
+        open(m.id);
+      })
+      .catch(error);
+  }
+  function person(name: string) {
+    go("Люди");
+    selectPerson(name);
+  }
+  function enqueue(work: () => Promise<void>) {
+    status("Сохранение…");
+    const next = queue.current.then(work);
+    const queued = next.then(
+      () => {
+        if (queue.current === queued) status("Сохранено");
+      },
+      (e) => {
+        status("Ошибка сохранения");
+        error(e);
+      },
+    );
+    queue.current = queued;
+    return next;
+  }
+  useEffect(() => {
+    if (!library.preferences.calendar || !api.calendar) return;
+    let cancelled = false;
+    api
+      .calendar()
+      .then((calendar) => {
+        if (!cancelled) set((old) => ({ ...old, calendar }));
+      })
+      .catch(error);
+    return () => {
+      cancelled = true;
+    };
+  }, [api, library.preferences.calendar]);
+  function settings(changes: Partial<Preferences>) {
+    const preferences = { ...library.preferences, ...changes };
+    set((old) => ({ ...old, preferences }));
+    enqueue(() => api.preferences(preferences));
+  }
+  function replace(m: Meeting) {
+    set((old) => ({
+      ...old,
+      meetings: old.meetings.map((item) => (item.id === m.id ? m : item)),
+    }));
+  }
+  function save(m: Meeting, changes: Partial<Meeting>) {
+    const next = { ...m, ...changes };
+    replace(next);
+    enqueue(() => api.save(next, m)).catch(() => replace(m));
+  }
+  function addFolder(name: string) {
+    set((old) => ({ ...old, folders: [...old.folders, name] }));
+    enqueue(() => api.folder(name));
+  }
+  function trash(m: Meeting) {
+    enqueue(() => api.trash(m.id))
+      .then(() => {
+        set((old) => ({
+          ...old,
+          meetings: old.meetings.filter((item) => item.id !== m.id),
+        }));
+        go("Встречи");
+        message({
+          text: "Встреча в корзине",
+          undo: () => {
+            enqueue(() => api.restore(m.id))
+              .then(() => {
+                set((old) => ({ ...old, meetings: [m, ...old.meetings] }));
+                open(m.id);
+              })
+              .catch(error);
+          },
+        });
+      })
+      .catch(error);
+  }
+  async function run(work: () => Promise<void>) {
+    if (busy) return;
+    lock(true);
+    try {
+      await queue.current;
+      await work();
+    } catch (e) {
+      error(e);
+    } finally {
+      lock(false);
+    }
+  }
+  function create(event?: Appointment, notes = "", start = true) {
+    void run(async () => {
+      const m = await api.create(
+        { ...options, folder: event?.folder ?? (folder || options.folder) },
+        event?.title ?? "Новая встреча",
+        event?.series,
+        notes,
+        start,
+        event?.url,
+      );
+      set((old) => ({ ...old, meetings: [m, ...old.meetings] }));
+      open(m.id);
+      if (start) record(await api.status());
+    });
+  }
+  function send(question: string) {
+    navigate("Чат");
+    const selected = current
+      ? [current]
+      : library.meetings.filter((m) => !folder || m.folder === folder);
+    const item = { question, answer: "" };
+    chat((old) => ({ ...old, [scopeKey]: [...(old[scopeKey] ?? []), item] }));
+    api
+      .ask(question, selected, {
+        id: id || undefined,
+        folder: folder || undefined,
+      })
+      .catch((e) => "Не удалось получить ответ. " + String(e))
+      .then((answer) => {
+        chat((old) => ({
+          ...old,
+          [scopeKey]: old[scopeKey].map((m) =>
+            m === item ? { question, answer } : m,
+          ),
+        }));
+      });
+  }
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => message(undefined), toast.undo ? 10000 : 4500);
+    return () => clearTimeout(t);
+  }, [toast]);
+  useEffect(() => {
+    if (!recording) return;
+    let disposed = false;
+    let pending = false;
+    let nextTranscript = 0;
+    const t = setInterval(() => {
+      if (pending) return;
+      pending = true;
+      api
+        .status()
+        .then(async (r) => {
+          if (disposed) return;
+          if (r?.finalizing || (!r && !api.demo)) {
+            record(undefined);
+            set((old) => ({
+              ...old,
+              meetings: old.meetings.map((m) =>
+                m.id === recording.id ? { ...m, stage: 0 } : m,
+              ),
+            }));
+            return;
+          }
+          record(r);
+          if (r && api.live && !r.paused && r.elapsed >= nextTranscript) {
+            nextTranscript = r.elapsed + 3;
+            const segments = await api.live(r.id);
+            if (!disposed)
+              set((old) => ({
+                ...old,
+                meetings: old.meetings.map((m) =>
+                  m.id === r.id ? { ...m, segments, duration: r.elapsed } : m,
+                ),
+              }));
+          }
+          if (!r || r.paused || !api.demo) return;
+          const index = Math.floor(r.elapsed / 5);
+          set((old) => {
+            const m = old.meetings.find((item) => item.id === r.id);
+            if (!m || m.segments.length >= index) return old;
+            const text = [
+              "Обсудим задачи на неделю.",
+              "Договорились проверить макеты.",
+              "Я пришлю результаты команде.",
+            ][(index - 1) % 3];
+            const turn = {
+              id: String(index),
+              text,
+              speaker: index % 2 ? "Спикер 1" : old.preferences.name,
+              seconds: index * 5,
+            };
+            const next = { ...m, segments: [...m.segments, turn] };
+            return {
+              ...old,
+              meetings: old.meetings.map((item) => (item === m ? next : item)),
+            };
+          });
+        })
+        .catch(error)
+        .finally(() => {
+          pending = false;
+        });
+    }, 350);
+    return () => {
+      disposed = true;
+      clearInterval(t);
+    };
+  }, [api, recording?.id]);
+  useEffect(() => {
+    if (!api.demo) return;
+    const timer = setInterval(
+      () =>
+        set((old) => {
+          if (!old.meetings.some((m) => m.stage !== undefined && m.stage < 4))
+            return old;
+          return {
+            ...old,
+            meetings: old.meetings.map((m) => {
+              if (m.stage === undefined || m.stage >= 4) return m;
+              const stage = m.stage + 1;
+              return {
+                ...m,
+                stage,
+                summary:
+                  stage === 4 && !m.summary
+                    ? "## Итоги\n\n" +
+                      (m.segments.map((s) => s.text).join(" ") ||
+                        m.notes ||
+                        "Нет реплик для конспекта.")
+                    : m.summary,
+              };
+            }),
+          };
+        }),
+      5000,
+    );
+    return () => clearInterval(timer);
+  }, [api]);
+  useEffect(() => {
+    function shortcut(e: KeyboardEvent) {
+      if (document.querySelector("dialog[open]")) return;
+      if (e.key === "Escape") {
+        if (toast) message(undefined);
+        else if (page === "Поиск") go("Встречи", folder);
+        else if (page === "Чат" && current) open(current.id);
+        return;
+      }
+      if (!e.metaKey && !e.ctrlKey) return;
+      const key = e.code.startsWith("Key")
+        ? e.code.slice(3).toLowerCase()
+        : e.key.toLowerCase();
+      switch (key) {
+        case "k":
+          go("Поиск", folder);
+          break;
+        case "j":
+          navigate("Чат");
+          input.current?.focus();
+          break;
+        case ",":
+          go("Настройки");
+          break;
+        case "\\":
+          hide((v) => !v);
+          break;
+        default:
+          return;
+      }
+      e.preventDefault();
+    }
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, [page, folder, current, toast]);
+  function closeWelcome() {
+    welcome(false);
+    settings({ onboarded: true });
+  }
+  const processingId = library.meetings.find(
+    (m) => m.stage !== undefined && m.stage < 4,
+  )?.id;
+  useEffect(() => {
+    if (!api.processing || !processingId) return;
+    let pending = false;
+    const t = setInterval(async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        const patch = await api.processing!();
+        set((old) => ({
+          ...old,
+          meetings: old.meetings.map((m) =>
+            m.id === processingId ? { ...m, ...patch } : m,
+          ),
+        }));
+      } catch (e) {
+        clearInterval(t);
+        error(e);
+      } finally {
+        pending = false;
+      }
+    }, 1000);
+    return () => clearInterval(t);
+  }, [api, processingId]);
+  const stop = () =>
+    run(async () => {
+      const result = await api.stop();
+      const live = library.meetings.find((m) => m.id === result.id);
+      replace(
+        api.demo && live ? { ...result, segments: live.segments } : result,
+      );
+      record(undefined);
+    });
+  const pause = () =>
+    run(async () => {
+      await api.pause(!recording!.paused);
+      record(await api.status());
+    });
+  const copy = (s: string) => {
+    if (!s) {
+      notify("Нет текста для копирования");
+      return;
+    }
+    if (!navigator.clipboard) {
+      notify("Буфер обмена недоступен");
+      return;
+    }
+    navigator.clipboard
+      .writeText(s)
+      .then(() => notify("Скопировано"))
+      .catch(error);
+  };
+  return (
+    <Context.Provider
+      value={{
+        api,
+        library,
+        tasks,
+        page,
+        folder,
+        current,
+        recording,
+        go,
+        open,
+        showExample,
+        person,
+        create,
+        prepare,
+        save,
+        settings,
+        addFolder,
+        trash,
+        merge,
+        copy,
+        notify,
+        error,
+      }}
+    >
+      <div
+        className="app"
+        data-theme={library.preferences.dark ? "dark" : "light"}
+      >
+        {hidden ? (
+          <button
+            className="reveal"
+            aria-label="Показать меню"
+            onClick={() => hide(false)}
+          >
+            <PanelLeft />
+          </button>
+        ) : (
+          <Sidebar collapse={() => hide(true)} />
+        )}
+        <main>
+          <div className="view" key={page + folder + id}>
+            {(page === "Встречи" || page === "Поиск") && <LibraryView />}
+            {page === "Встреча" && current && (
+              <MeetingView m={current} segment={segment} />
+            )}
+            {page === "Задачи" && <Tasks />}
+            {page === "Люди" && <People name={name} />}
+            {page === "Серии" && <Series />}
+            {page === "Дайджест" && <Digest />}
+            {page === "Настройки" && (
+              <Settings start={() => welcome(true)} saved={saved} />
+            )}
+            {page === "Чат" && (
+              <Chat
+                history={history[scopeKey] ?? []}
+                scope={scope}
+                send={send}
+              />
+            )}
+          </div>
+          <footer>
+            <Composer send={send} input={input} scope={scope} />
+            <Recorder
+              options={options}
+              change={configure}
+              busy={busy}
+              pause={pause}
+              stop={stop}
+            />
+          </footer>
+        </main>
+        {onboarding && <Onboarding close={closeWelcome} />}
+        {brief && <Brief event={brief} close={() => prepare(undefined)} />}
+        {conflict && <Merge m={conflict} close={() => merge(undefined)} />}
+        {toast && (
+          <div className="line toast panel" role="status">
+            {toast.text}
+            {toast.undo && (
+              <button
+                onClick={() => {
+                  toast.undo?.();
+                  message(undefined);
+                }}
+              >
+                Отменить
+              </button>
+            )}
+            <button
+              aria-label="Закрыть уведомление"
+              onClick={() => message(undefined)}
+            >
+              <X />
+            </button>
+          </div>
+        )}
+      </div>
+    </Context.Provider>
+  );
+}

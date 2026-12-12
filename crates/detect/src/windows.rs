@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, ffi::c_void, io};
 
 use anyhow::{Context, Result};
 use notetaker_capture::Channel;
-use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM},
@@ -32,15 +32,23 @@ const MICROPHONE: &str =
 
 /// Read-only snapshot for the current interactive user. No microphone is opened.
 #[derive(Default)]
-pub struct WindowsSnapshot;
+pub struct WindowsSnapshot {
+    system: Option<System>,
+}
+
+// Preserve the unit-style constructor used by the desktop and CLI.
+#[allow(non_upper_case_globals)]
+pub const WindowsSnapshot: WindowsSnapshot = WindowsSnapshot { system: None };
 
 impl SnapshotProvider for WindowsSnapshot {
     fn snapshot(&mut self) -> Result<Snapshot> {
         let usage = read_usage().context("read microphone ConsentStore")?;
         let inventory = notetaker_capture::inventory().context("audio session inventory")?;
-        let system = System::new_with_specifics(
-            RefreshKind::nothing()
-                .with_processes(ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet)),
+        let system = self.system.get_or_insert_with(System::new);
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
         );
         anyhow::ensure!(
             system
@@ -89,8 +97,10 @@ impl SnapshotProvider for WindowsSnapshot {
         snapshot.warnings = inventory.warnings;
         let windows_dir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
         let windows_prefix = format!("{}\\", windows_dir.trim_end_matches('\\').to_lowercase());
+        let by_pid: std::collections::HashMap<_, _> =
+            processes.iter().map(|p| (p.pid, p)).collect();
         for observed in &mut snapshot.processes {
-            let Some(process) = processes.iter().find(|p| p.pid == observed.pid) else {
+            let Some(process) = by_pid.get(&observed.pid) else {
                 continue;
             };
             observed.system = process.pid == std::process::id()
@@ -127,44 +137,42 @@ fn read_usage() -> io::Result<Vec<RegistryUsage>> {
         Err(error) => return Err(error),
     };
     let mut entries = vec![];
-    for name in key.enum_keys() {
-        let name = name?;
-        let child = key.open_subkey(&name)?;
+    for name in key.enum_keys().flatten() {
+        let Ok(child) = key.open_subkey(&name) else {
+            continue;
+        };
         if name.eq_ignore_ascii_case("NonPackaged") {
-            for path in child.enum_keys() {
-                let path = path?;
-                collect_usage(
-                    &child.open_subkey(&path)?,
-                    RegistryApp::NonPackaged(path),
-                    0,
-                    &mut entries,
-                )?;
+            for path in child.enum_keys().flatten() {
+                let Ok(key) = child.open_subkey(&path) else {
+                    continue;
+                };
+                collect_usage(&key, RegistryApp::NonPackaged(path), 0, &mut entries);
             }
         } else {
-            collect_usage(&child, RegistryApp::Packaged(name), 0, &mut entries)?;
+            collect_usage(&child, RegistryApp::Packaged(name), 0, &mut entries);
         }
     }
     Ok(entries)
 }
 
-fn collect_usage(
-    key: &RegKey,
-    app: RegistryApp,
-    depth: usize,
-    entries: &mut Vec<RegistryUsage>,
-) -> io::Result<()> {
-    entries.push(RegistryUsage {
-        app: app.clone(),
-        last_used_start: timestamp(key, "LastUsedTimeStart")?,
-        last_used_stop: timestamp(key, "LastUsedTimeStop")?,
-    });
-    // Packaged apps may keep per-instance usage beneath the package family key.
+fn collect_usage(key: &RegKey, app: RegistryApp, depth: usize, entries: &mut Vec<RegistryUsage>) {
+    if let (Ok(last_used_start), Ok(last_used_stop)) = (
+        timestamp(key, "LastUsedTimeStart"),
+        timestamp(key, "LastUsedTimeStop"),
+    ) {
+        entries.push(RegistryUsage {
+            app: app.clone(),
+            last_used_start,
+            last_used_stop,
+        });
+    }
     if depth < 8 {
-        for name in key.enum_keys() {
-            collect_usage(&key.open_subkey(name?)?, app.clone(), depth + 1, entries)?;
+        for name in key.enum_keys().flatten() {
+            if let Ok(child) = key.open_subkey(name) {
+                collect_usage(&child, app.clone(), depth + 1, entries);
+            }
         }
     }
-    Ok(())
 }
 
 fn timestamp(key: &RegKey, name: &str) -> io::Result<Option<u64>> {

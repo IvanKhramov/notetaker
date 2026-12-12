@@ -90,7 +90,10 @@ impl Transcript {
                 identity.voice_id.map(str::to_owned),
             )
         });
-        self.speaker_names.remove(from);
+        if let Some(source) = self.ktalk_sources.remove(from) {
+            self.ktalk_sources.entry(into.into()).or_insert(source);
+        }
+        let confirmed_from = self.speaker_names.remove(from).is_some();
         self.voice_recognitions.remove(from);
         self.voice_recognitions.remove(into);
         if let Some((name, voice)) = selected {
@@ -106,7 +109,9 @@ impl Transcript {
         if self.speaker_names.contains_key(into) {
             self.speaker_suggestions.remove(into);
         }
-        if let Some(id) = self.speaker_voice_ids.remove(from) {
+        if let Some(id) = self.speaker_voice_ids.remove(from)
+            && confirmed_from
+        {
             self.speaker_voice_ids.entry(into.into()).or_insert(id);
         }
         if self.self_speaker.as_deref() == Some(from) || from == "me" {
@@ -125,6 +130,7 @@ impl Transcript {
             || self.speaker_names != undo.after.speaker_names
             || self.speaker_suggestions != undo.after.speaker_suggestions
             || self.speaker_voice_ids != undo.after.speaker_voice_ids
+            || self.ktalk_sources != undo.after.ktalk_sources
             || self.self_speaker != undo.after.self_speaker
             || self.segments.len() != undo.after.segments.len()
             || self
@@ -146,6 +152,7 @@ impl Transcript {
             .clone_from(&undo.before.speaker_suggestions);
         self.speaker_voice_ids
             .clone_from(&undo.before.speaker_voice_ids);
+        self.ktalk_sources.clone_from(&undo.before.ktalk_sources);
         self.self_speaker.clone_from(&undo.before.self_speaker);
         self.voice_recognitions
             .clone_from(&undo.before.voice_recognitions);

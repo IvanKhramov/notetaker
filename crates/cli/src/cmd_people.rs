@@ -5,6 +5,8 @@ use std::path::PathBuf;
 #[derive(clap::Args)]
 pub struct PeopleArgs {
     #[arg(long)]
+    json: bool,
+    #[arg(long)]
     library: Option<PathBuf>,
     #[arg(long)]
     folder: Option<String>,
@@ -19,10 +21,24 @@ pub struct PersonArgs {
 }
 #[derive(clap::Args)]
 pub struct DigestArgs {
-    #[arg(long, required = true)]
+    #[arg(long, required_unless_present = "start", conflicts_with_all = ["start", "end"])]
     week: bool,
-    #[arg(long)]
+    #[arg(long, requires = "week")]
     prev: bool,
+    /// First local calendar date (YYYY-MM-DD), inclusive.
+    #[arg(long, requires = "end")]
+    start: Option<chrono::NaiveDate>,
+    /// First excluded local calendar date (YYYY-MM-DD).
+    #[arg(long, requires = "start")]
+    end: Option<chrono::NaiveDate>,
+    #[arg(long)]
+    person: Option<String>,
+    #[arg(long)]
+    series: Option<String>,
+    #[arg(long)]
+    no_llm: bool,
+    #[arg(long)]
+    json: bool,
     #[arg(long)]
     library: Option<PathBuf>,
     #[arg(long)]
@@ -36,7 +52,7 @@ fn library(path: Option<PathBuf>) -> Result<(Library, Preferences)> {
 }
 pub fn people(args: PeopleArgs) -> Result<()> {
     let (library, prefs) = library(args.library)?;
-    for person in library
+    let people: Vec<_> = library
         .people_in_folder(
             false,
             &prefs.user_name,
@@ -45,7 +61,12 @@ pub fn people(args: PeopleArgs) -> Result<()> {
         )?
         .into_iter()
         .filter(|p| !p.hidden)
-    {
+        .collect();
+    if args.json {
+        println!("{}", serde_json::to_string(&people)?);
+        return Ok(());
+    }
+    for person in people {
         println!(
             "{} <{}>",
             person.name,
@@ -56,49 +77,75 @@ pub fn people(args: PeopleArgs) -> Result<()> {
 }
 pub fn person(args: PersonArgs) -> Result<()> {
     let (library, prefs) = library(args.library)?;
-    let matches: Vec<_> = library
-        .people_in_folder(
-            false,
-            &prefs.user_name,
-            &prefs.user_aliases,
-            args.folder.as_deref(),
-        )?
-        .into_iter()
-        .filter(|p| p.id == args.person || p.matches(&args.person))
-        .collect();
-    anyhow::ensure!(
-        matches.len() == 1,
-        "Человек не найден или имя неоднозначно; укажите email"
-    );
     let page = library.person_page_in_folder(
-        matches.into_iter().next().unwrap(),
+        resolve_person(&library, &prefs, args.folder.as_deref(), &args.person)?,
         false,
         args.folder.as_deref(),
     )?;
     println!("{}", serde_json::to_string_pretty(&page)?);
     Ok(())
 }
+fn resolve_person(
+    library: &Library,
+    prefs: &Preferences,
+    folder: Option<&str>,
+    name: &str,
+) -> Result<notetaker_core::Person> {
+    let matches: Vec<_> = library
+        .people_in_folder(false, &prefs.user_name, &prefs.user_aliases, folder)?
+        .into_iter()
+        .filter(|p| p.id == name || p.matches(name))
+        .collect();
+    anyhow::ensure!(
+        matches.len() == 1,
+        "Человек не найден или имя неоднозначно; укажите email"
+    );
+    Ok(matches.into_iter().next().unwrap())
+}
 pub fn digest(args: DigestArgs) -> Result<()> {
-    let (library, _) = library(args.library)?;
+    let cancel = crate::cancellation()?;
+    let (library, prefs) = library(args.library)?;
+    let period = match (args.start, args.end) {
+        (Some(start), Some(end)) => DigestPeriod { start, end },
+        _ => DigestPeriod::week(chrono::Local::now(), args.prev),
+    };
+    let person = args
+        .person
+        .as_deref()
+        .map(|name| resolve_person(&library, &prefs, args.folder.as_deref(), name))
+        .transpose()?;
     let digest = library.digest(
-        DigestPeriod::week(chrono::Local::now(), args.prev),
+        period,
         &DigestFilter {
             folder: args.folder,
-            ..Default::default()
+            person,
+            series_id: args.series.clone(),
         },
         &chrono::Local,
         false,
     )?;
-    let digest = notetaker_llm::summarize_digest(
-        digest,
-        notetaker_llm::Config::load().ok().as_ref(),
-        notetaker_llm::Cancellation::default(),
-    );
-    let path = library.save_digest(&digest)?;
-    println!(
-        "{}\n\n{}",
-        digest.markdown,
-        notetaker_core::display_path(path)
-    );
+    let digest = if args.no_llm {
+        digest
+    } else {
+        notetaker_llm::summarize_digest(digest, crate::optional_config().as_ref(), cancel.clone())
+    };
+    anyhow::ensure!(!cancel.is_cancelled(), "digest cancelled");
+    // The on-disk name only distinguishes dates and folder. Never replace a
+    // complete digest with a person/series subset.
+    if args.person.is_none() && args.series.is_none() {
+        let path = library.save_digest(&digest)?;
+        if !args.json {
+            println!(
+                "{}\n\n{}",
+                digest.markdown,
+                notetaker_core::display_path(path)
+            );
+        }
+    } else if !args.json {
+        println!("{}", digest.markdown);
+    }
+    if args.json {
+        println!("{}", serde_json::to_string(&digest)?);
+    }
     Ok(())
 }

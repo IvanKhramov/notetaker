@@ -253,7 +253,9 @@ fn next_download(state: &AppState) -> Option<String> {
     {
         return Some("local-llm".into());
     }
-    (models.gpu_addon == Some(Status::Missing)).then(|| GPU_ADDON.into())
+    (models.gpu_addon == Some(Status::Missing)
+        && !state.quickstart.optional_errors.contains_key(GPU_ADDON))
+    .then(|| GPU_ADDON.into())
 }
 pub fn auto_download(state: &mut AppState) {
     if !state.ready
@@ -289,9 +291,6 @@ pub fn auto_download(state: &mut AppState) {
             return;
         }
         state.quickstart.retry_at = None;
-        if model == GPU_ADDON {
-            state.quickstart.optional_errors.remove(GPU_ADDON);
-        }
         state.download(model);
     } else if state
         .quickstart
@@ -641,7 +640,7 @@ impl Panel {
                     for (index, title) in ["Микрофон", "Системный звук"].into_iter().enumerate() {
                         let denied = Status::Denied;
                         let status = if state.permissions.channels[index] == notetaker_capture::Permission::Denied { Some(&denied) } else { self.probe_status.as_ref().map(|statuses| &statuses[index]) };
-                        probe_line(ui, title, status, index == 1 && cfg!(target_os = "macos"), state.quickstart.probe_busy);
+                        probe_line(ui, title, status, index == 1, state.quickstart.probe_busy);
                     }
                     #[cfg(windows)]
                     ui.small("Если нет доступа: Параметры → Конфиденциальность → Микрофон. Разрешите доступ приложениям.");
@@ -768,7 +767,7 @@ pub fn probe_line(
     ui: &mut egui::Ui,
     title: &str,
     status: Option<&Status>,
-    mac_system: bool,
+    system: bool,
     busy: bool,
 ) {
     match status {
@@ -778,20 +777,20 @@ pub fn probe_line(
         Some(Status::Denied) => {
             ui.colored_label(
                 Palette::of(ui).red,
-                if mac_system {
+                if system {
                     "Нет доступа к системному звуку"
                 } else {
                     crate::permissions::MICROPHONE_DENIED
                 },
             );
-            crate::permissions::open_settings(ui, mac_system);
+            crate::permissions::open_settings(ui, system);
         }
         Some(Status::Warning(reason)) => {
             ui.colored_label(Palette::of(ui).warning, format!("{title}: {reason}"));
         }
         Some(Status::Error(reason)) => {
             ui.colored_label(
-                if mac_system {
+                if system {
                     Palette::of(ui).warning
                 } else {
                     Palette::of(ui).red
@@ -810,8 +809,11 @@ pub fn probe_line(
             ));
         }
     }
-    if mac_system && matches!(status, Some(Status::Warning(_) | Status::Error(_))) {
-        ui.small("Системные настройки → Конфиденциальность и безопасность → Запись экрана и системного звука. Разрешите доступ для notetaker.");
+    if system
+        && cfg!(any(windows, target_os = "macos"))
+        && matches!(status, Some(Status::Warning(_) | Status::Error(_)))
+    {
+        ui.small(crate::permissions::system_guidance());
         crate::permissions::open_settings(ui, true);
     }
 }
@@ -1076,6 +1078,21 @@ mod required_models_tests {
         auto_download(&mut state);
         assert!(commands.try_recv().is_err());
         state.quickstart.models.gpu_addon = Some(Status::Missing);
+        state
+            .quickstart
+            .optional_errors
+            .insert(GPU_ADDON.into(), "failed".into());
+        state.quickstart.retry_at = Some(Instant::now() - Duration::from_secs(1));
+        auto_download(&mut state);
+        assert!(commands.try_recv().is_err());
+        assert_eq!(
+            state
+                .quickstart
+                .optional_errors
+                .remove(GPU_ADDON)
+                .as_deref(),
+            Some("failed")
+        );
         auto_download(&mut state);
         let Command::Download(id, cancel) = commands.try_recv().unwrap() else {
             panic!("CUDA addon download was not started");

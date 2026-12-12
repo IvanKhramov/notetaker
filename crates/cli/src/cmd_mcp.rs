@@ -15,14 +15,20 @@ use serde_json::{Value, json};
 pub struct Options {
     #[arg(long)]
     library: Option<PathBuf>,
+    /// Всегда скрывать встречи Local, независимо от настроек приложения.
+    #[arg(long)]
+    exclude_local: bool,
 }
 type Preferences = notetaker_core::app_config::AppSettings;
 pub fn run(options: Options) -> Result<()> {
-    let prefs = Preferences::load()?;
-    let root = options.library.unwrap_or(prefs.library);
+    let root = match options.library {
+        Some(path) => path,
+        None => Preferences::load()?.library,
+    };
     let server = Server {
         library: Library::open(root)?,
-        exclude_local: prefs.mcp_exclude_local,
+        exclude_local: options.exclude_local,
+        preferences: Box::new(Preferences::load),
     };
     serve(&server, std::io::stdin().lock(), std::io::stdout().lock())
 }
@@ -30,22 +36,89 @@ pub fn run(options: Options) -> Result<()> {
 struct Server {
     library: Library,
     exclude_local: bool,
+    preferences: Box<dyn Fn() -> std::io::Result<Preferences>>,
 }
+
+#[derive(Debug)]
+struct Validation(&'static str);
+impl std::fmt::Display for Validation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Validation {}
+
+// Tasks already carry meeting_id. MeetingSummary stores it in meta.id.
+// Keep this protocol projection separate from on-disk serialization.
+fn project_paths(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(project_paths),
+        Value::Object(fields) => {
+            if fields.remove("path").is_some()
+                && let Some(id) = fields.get("meta").and_then(|meta| meta.get("id")).cloned()
+            {
+                fields.insert("meeting_id".into(), id);
+            }
+            fields.values_mut().for_each(project_paths);
+        }
+        _ => {}
+    }
+}
+
 impl Server {
-    fn allowed(&self, meeting: &Meeting) -> Result<bool> {
+    fn allowed(&self, meeting: &Meeting, exclude_local: bool) -> Result<bool> {
         // No arbitrary paths or symlinks outside the configured library.
         let path = meeting.path().canonicalize()?;
         Ok(path.parent() == Some(self.library.root())
             && meeting.validate_source_paths().is_ok()
-            && (!self.exclude_local || meeting.read_meta()?.mode != Mode::Local))
+            && (!exclude_local || meeting.read_meta()?.mode != Mode::Local))
     }
-    fn call(&self, name: &str, mut args: Value) -> Result<Value> {
+    fn call(&self, name: &str, args: Value) -> Result<Value> {
+        let exclude_local = self.exclude_local
+            || (self.preferences)().map_or(true, |prefs| prefs.mcp_exclude_local);
+        let mut data = self.execute(name, args, exclude_local)?;
+        if matches!(
+            name,
+            "list_tasks" | "get_person" | "get_series" | "get_digest"
+        ) {
+            project_paths(&mut data);
+        }
+        Ok(data)
+    }
+    fn execute(&self, name: &str, mut args: Value, exclude_local: bool) -> Result<Value> {
+        if args.is_null() {
+            args = json!({});
+        }
+        ensure!(
+            args.is_object(),
+            Validation("Аргументы должны быть объектом")
+        );
         let folder = args
             .as_object_mut()
             .and_then(|a| a.remove("folder"))
+            .filter(|v| !v.is_null())
             .map(serde_json::from_value::<String>)
             .transpose()?;
         match name {
+            "list_folders" => {
+                ensure!(
+                    args == json!({}),
+                    Validation("Неизвестные аргументы list_folders")
+                );
+                let mut names = std::collections::BTreeSet::new();
+                for meeting in self.library.list_meetings()? {
+                    if !self.allowed(&meeting, exclude_local)? {
+                        continue;
+                    }
+                    let meta = meeting.read_meta()?;
+                    if notetaker_core::folders::matches_folder(&meta, folder.as_deref())
+                        && let Some(name) = meta.folder
+                    {
+                        names.insert(name);
+                    }
+                }
+                Ok(json!(names))
+            }
             "list_people" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -53,7 +126,7 @@ impl Server {
                 let _: Input = serde_json::from_value(args)?;
                 Ok(serde_json::to_value(
                     self.library
-                        .people_in_folder(self.exclude_local, "", "", folder.as_deref())?
+                        .people_in_folder(exclude_local, "", "", folder.as_deref())?
                         .into_iter()
                         .filter(|p| !p.hidden)
                         .collect::<Vec<_>>(),
@@ -68,14 +141,17 @@ impl Server {
                 let input: Input = serde_json::from_value(args)?;
                 let people: Vec<_> = self
                     .library
-                    .people_in_folder(self.exclude_local, "", "", folder.as_deref())?
+                    .people_in_folder(exclude_local, "", "", folder.as_deref())?
                     .into_iter()
                     .filter(|p| !p.hidden && (p.id == input.person || p.matches(&input.person)))
                     .collect();
-                ensure!(people.len() == 1, "Человек не найден или имя неоднозначно");
+                ensure!(
+                    people.len() == 1,
+                    Validation("Человек не найден или имя неоднозначно")
+                );
                 Ok(serde_json::to_value(self.library.person_page_in_folder(
                     people.into_iter().next().unwrap(),
-                    self.exclude_local,
+                    exclude_local,
                     folder.as_deref(),
                 )?)?)
             }
@@ -95,7 +171,7 @@ impl Server {
                 let requested = requested.canonicalize().ok();
                 let series = self
                     .library
-                    .series_in_folder(self.exclude_local, folder.as_deref())?
+                    .series_in_folder(exclude_local, folder.as_deref())?
                     .into_iter()
                     .find(|s| {
                         s.meetings.iter().any(|m| {
@@ -103,7 +179,7 @@ impl Server {
                                 || requested.as_deref() == Some(m.path.as_path())
                         })
                     })
-                    .context("Серия не найдена или недоступна")?;
+                    .context(Validation("Серия не найдена или недоступна"))?;
                 Ok(serde_json::to_value(series)?)
             }
             "get_digest" => {
@@ -123,18 +199,25 @@ impl Server {
                     (None, None) => {
                         notetaker_core::DigestPeriod::week(chrono::Local::now(), input.prev)
                     }
-                    _ => anyhow::bail!("Укажите start и end вместе"),
+                    _ => anyhow::bail!(Validation("Укажите start и end вместе")),
                 };
+                ensure!(
+                    period.start < period.end,
+                    Validation("Начало периода должно быть раньше конца")
+                );
                 let person = input
                     .person
                     .map(|name| -> Result<_> {
                         let matches: Vec<_> = self
                             .library
-                            .people_in_folder(self.exclude_local, "", "", folder.as_deref())?
+                            .people_in_folder(exclude_local, "", "", folder.as_deref())?
                             .into_iter()
                             .filter(|p| !p.hidden && (p.id == name || p.matches(&name)))
                             .collect();
-                        ensure!(matches.len() == 1, "Человек не найден или имя неоднозначно");
+                        ensure!(
+                            matches.len() == 1,
+                            Validation("Человек не найден или имя неоднозначно")
+                        );
                         Ok(matches.into_iter().next().unwrap())
                     })
                     .transpose()?;
@@ -146,7 +229,7 @@ impl Server {
                         folder: folder.clone(),
                     },
                     &chrono::Local,
-                    self.exclude_local,
+                    exclude_local,
                 )?)?)
             }
             "list_tasks" => {
@@ -161,13 +244,13 @@ impl Server {
                     None | Some("all") => None,
                     Some("open") => Some(false),
                     Some("completed") | Some("done") => Some(true),
-                    _ => anyhow::bail!("status: open, completed или all"),
+                    _ => anyhow::bail!(Validation("status: open, completed или all")),
                 };
                 self.library.reindex_incremental()?;
                 Ok(serde_json::to_value(self.library.list_tasks_in_folder(
                     completed,
                     input.owner.as_deref(),
-                    self.exclude_local,
+                    exclude_local,
                     folder.as_deref(),
                 )?)?)
             }
@@ -183,7 +266,10 @@ impl Server {
                     limit: usize,
                 }
                 let input: Input = serde_json::from_value(args)?;
-                ensure!(input.query.len() <= 16_384, "Слишком длинный запрос");
+                ensure!(
+                    input.query.len() <= 16_384,
+                    Validation("Слишком длинный запрос")
+                );
                 self.library.reindex_incremental()?;
                 let config = notetaker_llm::Config::load().ok();
                 let hits = notetaker_llm::search::search(
@@ -193,7 +279,7 @@ impl Server {
                     input.mode,
                     &notetaker_core::SearchFilter {
                         folder,
-                        exclude_local: self.exclude_local,
+                        exclude_local,
                         ..Default::default()
                     },
                     config.as_ref(),
@@ -204,7 +290,7 @@ impl Server {
                 let mut result = Vec::new();
                 for hit in hits {
                     if let Some(meeting) = available.iter().find(|m| m.path() == hit.path)
-                        && self.allowed(meeting)?
+                        && self.allowed(meeting, exclude_local)?
                     {
                         result.push(
                             json!({"id":hit.meeting_id,"title":hit.title,"snippet":hit.snippet,"anchor":hit.anchor,"chunks":hit.chunks}),
@@ -223,7 +309,7 @@ impl Server {
                 let input: Input = serde_json::from_value(args)?;
                 let mut result = Vec::new();
                 for meeting in self.library.list_meetings()? {
-                    if !self.allowed(&meeting)? {
+                    if !self.allowed(&meeting, exclude_local)? {
                         continue;
                     }
                     let meta = meeting.read_meta()?;
@@ -258,18 +344,22 @@ impl Server {
                 struct Input {
                     id: Option<String>,
                     path: Option<PathBuf>,
+                    include_transcript: Option<bool>,
+                    max_chars: Option<usize>,
                 }
                 let input: Input = if let Some(meeting) = &timeline_meeting {
                     Input {
                         id: Some(meeting.clone()),
                         path: None,
+                        include_transcript: None,
+                        max_chars: None,
                     }
                 } else {
                     serde_json::from_value(args)?
                 };
                 ensure!(
                     input.id.is_some() != input.path.is_some(),
-                    "Укажите id или path"
+                    Validation("Укажите id или path")
                 );
                 let requested_path = input
                     .path
@@ -286,7 +376,7 @@ impl Server {
                     .ok()
                     .flatten();
                 for meeting in self.library.list_meetings()? {
-                    if !self.allowed(&meeting)? {
+                    if !self.allowed(&meeting, exclude_local)? {
                         continue;
                     }
                     let meta = meeting.read_meta()?;
@@ -297,20 +387,37 @@ impl Server {
                         || requested_path.as_deref() == Some(meeting.path())
                     {
                         // Check privacy again immediately before reading content.
-                        ensure!(self.allowed(&meeting)?, "Встреча недоступна");
-                        let mut transcript = meeting.read_transcript()?;
-                        transcript.default_self_name(&notetaker_core::configured_user_name()?);
-                        if name == "get_speaker_timeline" {
-                            return Ok(serde_json::to_value(transcript.speaker_timeline())?);
-                        }
-                        return Ok(
-                            json!({"meta":meta,"notes":meeting.read_notes()?,"summary":meeting.read_enhanced()?,"transcript":transcript.named_text()}),
+                        ensure!(
+                            self.allowed(&meeting, exclude_local)?,
+                            Validation("Встреча недоступна")
                         );
+                        let limit = |mut text: String| {
+                            if let Some(n) = input.max_chars
+                                && let Some((end, _)) = text.char_indices().nth(n)
+                            {
+                                text.truncate(end);
+                            }
+                            text
+                        };
+                        let mut data = json!({"meta":meta});
+                        if input.include_transcript.unwrap_or(true) {
+                            let mut transcript = meeting.read_transcript()?;
+                            transcript.default_self_name(&notetaker_core::configured_user_name()?);
+                            if name == "get_speaker_timeline" {
+                                return Ok(serde_json::to_value(transcript.speaker_timeline())?);
+                            }
+                            data["transcript"] = json!(limit(transcript.named_text()));
+                        }
+                        data["notes"] = json!(limit(meeting.read_notes()?));
+                        data["summary"] = json!(limit(meeting.read_enhanced()?));
+                        return Ok(data);
                     }
                 }
-                anyhow::bail!("Встреча не найдена или недоступна по политике MCP")
+                anyhow::bail!(Validation(
+                    "Встреча не найдена или недоступна по политике MCP"
+                ))
             }
-            _ => anyhow::bail!("Неизвестный инструмент"),
+            _ => anyhow::bail!(Validation("Неизвестный инструмент")),
         }
     }
 }
@@ -319,19 +426,19 @@ fn ten() -> usize {
 }
 fn tools() -> Value {
     let mut result = json!({"tools":[
+        {"name":"list_folders","description":"Папки доступных встреч без локальных путей и настроек.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
         {"name":"list_people","description":"Люди из доступных встреч и задач. Соблюдает фильтр Local.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
         {"name":"get_person","description":"Встречи, задачи и время речи человека по имени, email или id.","inputSchema":{"type":"object","properties":{"person":{"type":"string"}},"required":["person"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
         {"name":"get_series","description":"Серия по UUID или пути доступной встречи.","inputSchema":{"type":"object","properties":{"meeting":{"type":"string"}},"required":["meeting"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
         {"name":"get_digest","description":"Дайджест без LLM и записи на диск. Локальные даты start включительно, end исключительно; по умолчанию текущая ISO-неделя.","inputSchema":{"type":"object","properties":{"start":{"type":"string"},"end":{"type":"string"},"prev":{"type":"boolean"},"person":{"type":"string"},"series":{"type":"string"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
         {"name":"list_tasks","description":"Задачи из конспектов. Соблюдает фильтр Local.","inputSchema":{"type":"object","properties":{"status":{"type":"string","enum":["all","open","completed","done"]},"owner":{"type":"string"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
         {"name":"search_meetings","description":"Поиск встреч: keyword, semantic или hybrid (по умолчанию). Local-встречи скрыты по настройке; удалённые embeddings только для Hybrid.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"mode":{"type":"string","enum":["keyword","semantic","hybrid"],"default":"hybrid"},"limit":{"type":"integer","minimum":0,"maximum":100}},"required":["query"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":true}},
-        {"name":"get_meeting","description":"Заметки, конспект и транскрипт с именами. Укажите id или path внутри библиотеки.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+        {"name":"get_meeting","description":"Заметки, конспект и транскрипт с именами. Укажите id или path внутри библиотеки.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"},"include_transcript":{"type":"boolean","default":true},"max_chars":{"type":"integer","minimum":0,"description":"Лимит символов отдельно для заметок, конспекта и транскрипта"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
         {"name":"get_speaker_timeline","description":"Таймлайн спикеров, суммарное время, доли, реплики и монологи. meeting: UUID или путь внутри библиотеки. Политика Local применяется.","inputSchema":{"type":"object","properties":{"meeting":{"type":"string"}},"required":["meeting"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
         {"name":"list_recent","description":"Последние доступные встречи.","inputSchema":{"type":"object","properties":{"n":{"type":"integer","minimum":0,"maximum":100}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}
     ]});
     for tool in result["tools"].as_array_mut().expect("tool list") {
-        tool["inputSchema"]["properties"]["folder"] =
-            json!({"type":"string","description":"Папка с подпапками; пустая строка - без папки"});
+        tool["inputSchema"]["properties"]["folder"] = json!({"type":["string","null"],"description":"Папка с подпапками; пустая строка - без папки, null - все папки"});
     }
     result
 }
@@ -343,7 +450,7 @@ fn handle(server: &Server, request: Value, initialized: &mut bool) -> Option<Val
         || !request["method"].is_string()
         || request
             .get("id")
-            .is_some_and(|id| !id.is_string() && !id.is_number() && !id.is_null())
+            .is_some_and(|id| !id.is_string() && !id.is_number())
     {
         return Some(error(Value::Null, -32600, "Invalid Request"));
     }
@@ -370,6 +477,7 @@ fn handle(server: &Server, request: Value, initialized: &mut bool) -> Option<Val
                 return Some(error(id, -32602, "Missing tool name"));
             };
             if ![
+                "list_folders",
                 "list_people",
                 "get_person",
                 "get_series",
@@ -392,8 +500,21 @@ fn handle(server: &Server, request: Value, initialized: &mut bool) -> Option<Val
                 Ok(data) => {
                     json!({"content":[{"type":"text","text":data.to_string()}],"isError":false})
                 }
-                Err(error_value) if error_value.downcast_ref::<serde_json::Error>().is_some() => {
-                    return Some(error(id, -32602, "Invalid tool arguments"));
+                Err(error_value) if error_value.is::<serde_json::Error>() => {
+                    // Describe the schema without including values from a serde error.
+                    let schema = tools();
+                    let input = schema["tools"]
+                        .as_array()?
+                        .iter()
+                        .find(|tool| tool["name"] == name)?;
+                    let mut reply = error(id, -32602, "Invalid tool arguments");
+                    reply["error"]["data"] =
+                        json!({"tool":name,"inputSchema":input["inputSchema"]});
+                    return Some(reply);
+                }
+                Err(error_value) if error_value.is::<Validation>() => {
+                    let message = error_value.downcast_ref::<Validation>().unwrap().0;
+                    json!({"content":[{"type":"text","text":message}],"isError":true})
                 }
                 // Do not expose filesystem errors or file content in protocol errors.
                 Err(_) => {
@@ -414,10 +535,16 @@ fn serve(server: &Server, mut input: impl BufRead, mut output: impl Write) -> Re
         if count == 0 {
             break;
         }
-        ensure!(count <= 1024 * 1024, "MCP request exceeds 1 MiB");
-        let response = match serde_json::from_slice(&line) {
-            Ok(request) => handle(server, request, &mut initialized),
-            Err(_) => Some(error(Value::Null, -32700, "Parse error")),
+        let response = if count > 1024 * 1024 {
+            if !line.ends_with(b"\n") {
+                input.skip_until(b'\n')?;
+            }
+            Some(error(Value::Null, -32600, "MCP request exceeds 1 MiB"))
+        } else {
+            match serde_json::from_slice(&line) {
+                Ok(request) => handle(server, request, &mut initialized),
+                Err(_) => Some(error(Value::Null, -32700, "Parse error")),
+            }
         };
         if let Some(response) = response {
             serde_json::to_writer(&mut output, &response)?;
@@ -434,6 +561,78 @@ mod tests {
     use notetaker_core::{Channel, MeetingMeta, Segment, Source, SpeakerId, Transcript};
     use std::io::Cursor;
     #[test]
+    fn policy_reloads_per_call_and_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let mut meta = MeetingMeta::new("Private", chrono::Utc::now());
+        meta.folder = Some("secret".into());
+        let id = meta.id;
+        library
+            .create_meeting(meta)
+            .unwrap()
+            .write_notes("Привет")
+            .unwrap();
+        let path = root.path().join("prefs.toml");
+        let prefs = path.clone();
+        let server = Server {
+            library,
+            exclude_local: false,
+            preferences: Box::new(move || {
+                toml::from_str(&fs::read_to_string(&prefs)?).map_err(std::io::Error::other)
+            }),
+        };
+        for (value, visible) in [
+            ("false", true),
+            ("true", false),
+            ("false", true),
+            ("!", false),
+        ] {
+            fs::write(&path, format!("mcp_exclude_local={value}")).unwrap();
+            let folders = server.call("list_folders", json!({"folder":null})).unwrap();
+            assert_eq!(
+                folders,
+                if visible {
+                    json!(["secret"])
+                } else {
+                    json!([])
+                }
+            );
+            let data = server.call(
+                "get_meeting",
+                json!({"id":id,"include_transcript":false,"max_chars":3}),
+            );
+            assert_eq!(data.is_ok(), visible);
+            if let Ok(data) = data {
+                assert_eq!(data["notes"], "При");
+                assert!(data.get("transcript").is_none());
+            }
+        }
+        let mut input = "X".repeat(1024 * 1024 + 100);
+        input.push('\n');
+        for request in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_folders","arguments":null}}),
+            json!({"jsonrpc":"2.0","id":null,"method":"ping"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_meeting","arguments":{}}}),
+        ] {
+            input += &format!("{request}\n");
+        }
+        let mut output = Vec::new();
+        serve(&server, Cursor::new(input), &mut output).unwrap();
+        let replies: Vec<Value> = std::str::from_utf8(&output)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(replies[0]["error"]["code"], -32600);
+        assert_eq!(replies[2]["result"]["isError"], false);
+        assert_eq!(replies[3]["error"]["code"], -32600);
+        assert_eq!(
+            replies[4]["result"]["content"][0]["text"],
+            "Укажите id или path"
+        );
+    }
+    #[test]
     fn search_modes_default_hybrid_and_reject_unknown_modes() {
         let root = tempfile::tempdir().unwrap();
         let library = Library::open(root.path()).unwrap();
@@ -447,6 +646,7 @@ mod tests {
         let server = Server {
             library,
             exclude_local: true,
+            preferences: Box::new(Preferences::load),
         };
         for mode in [None, Some("keyword"), Some("semantic"), Some("hybrid")] {
             let mut args = json!({"query":"Расходы"});
@@ -496,6 +696,7 @@ mod tests {
         let server = Server {
             library,
             exclude_local: true,
+            preferences: Box::new(Preferences::load),
         };
         for tool in ["list_people", "get_digest"] {
             assert!(
@@ -542,6 +743,19 @@ mod tests {
                 .to_string()
                 .contains("SECRET")
         );
+        for (name, args) in [
+            ("get_person", json!({"person":"secret@example.org"})),
+            ("get_series", json!({"meeting":meta.id})),
+            ("list_tasks", json!({})),
+            ("get_digest", json!({})),
+        ] {
+            let data = server.call(name, args).unwrap().to_string();
+            assert!(
+                !data.contains("\"path\":") && !data.contains(root.path().to_str().unwrap()),
+                "{name}"
+            );
+            assert!(data.contains("meeting_id"), "{name}");
+        }
         meta.mode = Mode::Local;
         meeting.write_meta(&meta).unwrap();
         assert!(server.library.people(true, "", "").unwrap().is_empty());
@@ -578,6 +792,7 @@ mod tests {
         let server = Server {
             library,
             exclude_local: true,
+            preferences: Box::new(Preferences::load),
         };
         assert!(
             !server
@@ -623,6 +838,7 @@ mod tests {
         let server = Server {
             library,
             exclude_local: true,
+            preferences: Box::new(Preferences::load),
         };
         assert_eq!(server.call("list_tasks", json!({})).unwrap(), json!([]));
         let mut meta = meeting.read_meta().unwrap();
@@ -672,6 +888,7 @@ mod tests {
         let server = Server {
             library,
             exclude_local: true,
+            preferences: Box::new(Preferences::load),
         };
         // Start with cached content, then replace each source independently.
         for name in ["notes.md", "enhanced.md", "transcript.json", "meta.yaml"] {
@@ -761,6 +978,7 @@ mod tests {
         let privacy_server = Server {
             library: library.clone(),
             exclude_local: true,
+            preferences: Box::new(Preferences::load),
         };
         let timeline = privacy_server
             .call("get_speaker_timeline", json!({"meeting":id}))
@@ -804,6 +1022,7 @@ mod tests {
         let server = Server {
             library,
             exclude_local: true,
+            preferences: Box::new(Preferences::load),
         };
         serve(&server, Cursor::new(input), &mut output).unwrap();
         let text = String::from_utf8(output).unwrap();
@@ -813,7 +1032,10 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(responses.len(), 10);
-        assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(
+            responses[1]["result"]["tools"].as_array().unwrap().len(),
+            10
+        );
         for response in &responses[2..5] {
             assert_eq!(response["result"]["isError"], false);
         }
@@ -830,6 +1052,12 @@ mod tests {
         assert_eq!(responses[9]["error"]["code"], -32700);
         let server = Server {
             exclude_local: false,
+            preferences: Box::new(|| {
+                Ok(Preferences {
+                    mcp_exclude_local: false,
+                    ..Default::default()
+                })
+            }),
             ..server
         };
         assert!(server.call("get_meeting", json!({"id":hidden})).is_ok());
@@ -865,6 +1093,7 @@ mod tests {
         let server = Server {
             library,
             exclude_local: true,
+            preferences: Box::new(Preferences::load),
         };
         assert_eq!(
             server
@@ -931,6 +1160,7 @@ mod tests {
         let server = Server {
             library,
             exclude_local: true,
+            preferences: Box::new(Preferences::load),
         };
         for mode in ["keyword", "semantic", "hybrid"] {
             let hits = server
@@ -963,7 +1193,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             search["inputSchema"]["properties"]["folder"]["type"],
-            "string"
+            json!(["string", "null"])
         );
     }
 }

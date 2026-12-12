@@ -1,8 +1,11 @@
+mod pause;
+pub use pause::PauseHandle;
+
 use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
@@ -12,7 +15,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{TimeDelta, Utc};
-use notetaker_asr_proto::AudioInput;
+use notetaker_asr_proto::{AudioInput, CancellationHandle};
 use notetaker_capture::{
     AudioFrame, AudioSource, CaptureEvent, CaptureMessage, Channel, SAMPLE_RATE, sample_position,
 };
@@ -82,21 +85,23 @@ pub enum PipelineEvent {
 }
 
 #[derive(Clone, Default)]
-pub struct StopHandle(
-    Arc<AtomicBool>,
-    notetaker_asr_proto::CancellationHandle,
-    crate::live_speakers::Edits,
-);
+pub struct StopHandle {
+    stopped: Arc<AtomicBool>,
+    cancel: CancellationHandle,
+    // Preloaded clients (e.g. the desktop app) can have their own token.
+    active: Arc<Mutex<Option<CancellationHandle>>>,
+    edits: crate::live_speakers::Edits,
+}
 impl StopHandle {
     /// Non-blocking; wait for Finished (or call RecordingSession::wait) to join.
     pub(crate) fn is_stopped(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.stopped.load(Ordering::Acquire)
     }
     pub fn name_live(&self, edit: notetaker_core::SpeakerEdit) -> bool {
         let Some(_) = crate::live_speakers::edit_id(&edit) else {
             return false;
         };
-        let mut edits = self.2.lock().unwrap_or_else(|e| e.into_inner());
+        let mut edits = self.edits.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_stopped() {
             return false;
         }
@@ -104,12 +109,32 @@ impl StopHandle {
         true
     }
     pub fn stop(&self) {
-        self.0.store(true, Ordering::Release);
-        self.1.cancel();
+        self.stopped.store(true, Ordering::Release);
+        self.cancel_workers();
+    }
+
+    fn cancel_workers(&self) {
+        self.cancel.cancel();
+        if let Some(active) = &*self.active.lock().unwrap_or_else(|e| e.into_inner()) {
+            active.cancel();
+        }
+    }
+
+    pub(crate) fn start_asr(&self, asr: &mut impl Asr) -> Result<()> {
+        anyhow::ensure!(!self.cancel.is_cancelled(), "Распознавание отменено");
+        asr.set_cancellation_handle(self.cancel.clone());
+        asr.start()?;
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = asr.cancellation_handle();
+        if self.cancel.is_cancelled() {
+            self.cancel_workers();
+            anyhow::bail!("Распознавание отменено");
+        }
+        Ok(())
     }
 }
 
 pub struct RecordingSession {
+    pause: PauseHandle,
     meeting: Meeting,
     stop: StopHandle,
     events: Receiver<PipelineEvent>,
@@ -154,11 +179,7 @@ impl RecordingSession {
         }
         let meeting = library.create_meeting(meta)?;
         let (events_tx, events) = mpsc::channel();
-        let stop = StopHandle(
-            Arc::new(AtomicBool::new(false)),
-            Default::default(),
-            Default::default(),
-        );
+        let stop = StopHandle::default();
         let worker_stop = stop.clone();
         let worker_meeting = meeting.clone();
         let handle = thread::Builder::new()
@@ -175,6 +196,7 @@ impl RecordingSession {
                 finish(&worker_meeting, &events_tx, result)
             })?;
         Ok(Self {
+            pause: PauseHandle::new(Instant::now()),
             meeting,
             stop,
             events,
@@ -189,11 +211,7 @@ impl RecordingSession {
         config: RecordingConfig,
     ) -> Result<Self> {
         let (events_tx, events) = mpsc::channel();
-        let stop = StopHandle(
-            Arc::new(AtomicBool::new(false)),
-            Default::default(),
-            Default::default(),
-        );
+        let stop = StopHandle::default();
         let worker_stop = stop.clone();
         let worker_meeting = meeting.clone();
         let handle = thread::Builder::new()
@@ -204,6 +222,7 @@ impl RecordingSession {
                 finish(&worker_meeting, &events_tx, result)
             })?;
         Ok(Self {
+            pause: PauseHandle::new(Instant::now()),
             meeting,
             stop,
             events,
@@ -241,22 +260,30 @@ impl RecordingSession {
         meta.audio_expires_at = None; // Retention starts only once recording stops.
         let meeting = library.create_meeting(meta)?;
         let (events_tx, events) = mpsc::channel();
+        if let Err(error) = crate::work::sweep(&library) {
+            let _ = events_tx.send(PipelineEvent::Warning(format!(
+                "temporary audio cleanup: {error:#}"
+            )));
+        }
         if let Err(error) = library.sweep_audio(Utc::now()) {
             let _ = events_tx.send(PipelineEvent::Error(format!("audio retention: {error:#}")));
         }
-        let stop = StopHandle(
-            Arc::new(AtomicBool::new(false)),
-            Default::default(),
-            Default::default(),
-        );
+        let stop = StopHandle::default();
         let worker_stop = stop.clone();
         let worker_meeting = meeting.clone();
+        let origin = sources
+            .iter()
+            .find_map(|source| source.origin())
+            .unwrap_or_else(Instant::now);
+        let pause = PauseHandle::new(origin);
+        let worker_pause = pause.clone();
         let handle = thread::Builder::new()
             .name("recording".into())
             .spawn(move || {
                 let result = record(
                     &worker_meeting,
                     sources,
+                    worker_pause,
                     asr,
                     config,
                     worker_stop,
@@ -265,6 +292,7 @@ impl RecordingSession {
                 finish(&worker_meeting, &events_tx, result)
             })?;
         Ok(Self {
+            pause,
             meeting,
             stop,
             events,
@@ -277,6 +305,18 @@ impl RecordingSession {
     }
     pub fn events(&self) -> &Receiver<PipelineEvent> {
         &self.events
+    }
+    pub fn pause_handle(&self) -> PauseHandle {
+        self.pause.clone()
+    }
+    pub fn pause(&self) {
+        self.pause.pause();
+    }
+    pub fn resume(&self) {
+        self.pause.resume();
+    }
+    pub fn is_paused(&self) -> bool {
+        self.pause.is_paused()
     }
     pub fn stop_handle(&self) -> StopHandle {
         self.stop.clone()
@@ -359,14 +399,14 @@ enum Job {
 fn record(
     meeting: &Meeting,
     sources: [Box<dyn AudioSource + Send>; 2],
+    pause: PauseHandle,
     asr: impl Asr,
     config: RecordingConfig,
     stop: StopHandle,
     events: &Sender<PipelineEvent>,
 ) -> Result<()> {
-    let work = meeting.path().join("audio/.work");
-    fs::create_dir(&work)?;
-    let wavs = [work.join("mic.wav"), work.join("system.wav")];
+    let work = crate::work::AudioWork::create(meeting)?;
+    let wavs = [work.path().join("mic.wav"), work.path().join("system.wav")];
     let mut tracks = [
         Track::create(
             &meeting.mic_audio_path(),
@@ -391,8 +431,7 @@ fn record(
     let asr_queue = Arc::clone(&queue);
     let asr_meeting = meeting.clone();
     let diarization = config.diarization.clone();
-    let live_cancel = stop.1.clone();
-    let live_edits = stop.2.clone();
+    let live_stop = stop.clone();
     let asr_handle = thread::Builder::new()
         .name("session-asr".into())
         .spawn(move || {
@@ -402,8 +441,7 @@ fn record(
                 jobs_rx,
                 &asr_queue,
                 &diarization,
-                live_cancel,
-                live_edits,
+                live_stop,
             )
         })?;
     // Always join ASR, including disk/capture errors. Dropping jobs_tx cancels the
@@ -421,7 +459,6 @@ fn record(
         };
         let mut sources = Sources(sources);
         let (tx, rx) = mpsc::sync_channel(256);
-        let origin = Instant::now();
         let mut stopped = [false; 2];
         let mut silence =
             SilenceTimer::new(config.auto_stop_after_silence, config.chunks.silence_level);
@@ -451,10 +488,11 @@ fn record(
         let mut space_check_at = Instant::now();
         let mut space_warned = false;
         loop {
-            if stop.0.load(Ordering::Acquire) {
-                explicit_end = Some(sample_position(origin.elapsed()));
+            if stop.is_stopped() {
+                queue.enabled.store(false, Ordering::Release);
+                explicit_end = Some(sample_position(pause.elapsed()));
                 sources.stop(events);
-                for message in rx.try_iter() {
+                for message in rx.try_iter().filter_map(|message| pause.adjust(message)) {
                     if let Err(error) = capture(
                         message,
                         meeting,
@@ -483,8 +521,11 @@ fn record(
             }
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(message) => {
+                    let Some(message) = pause.adjust(message) else {
+                        continue;
+                    };
                     if let CaptureMessage::Frame(frame) = &message {
-                        silence.observe(origin.elapsed(), frame);
+                        silence.observe(pause.elapsed(), frame);
                         let level = &mut levels[channel_index(frame.channel)];
                         *level = frame
                             .samples
@@ -506,21 +547,24 @@ fn record(
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            if origin.elapsed().saturating_sub(levels_at) >= Duration::from_millis(250) {
-                levels_at = origin.elapsed();
+            let elapsed = pause.elapsed();
+            if elapsed.saturating_sub(levels_at) >= Duration::from_millis(250) {
+                levels_at = elapsed;
                 let [mic, system] = std::mem::take(&mut levels);
                 let _ = events.send(PipelineEvent::Levels { mic, system });
             }
-            if silence.expired(origin.elapsed())
+            if !pause.is_paused()
+                && silence.expired(elapsed)
                 && stop
-                    .0
+                    .stopped
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
             {
                 let _ = events.send(PipelineEvent::AutoStopped);
             }
         }
-        stop.1.cancel();
+        queue.enabled.store(false, Ordering::Release);
+        stop.cancel_workers();
         sources.stop(events);
         let ended = Utc::now();
         let end = tracks
@@ -530,14 +574,9 @@ fn record(
             .unwrap_or(0)
             .max(explicit_end.unwrap_or(0));
         for track in &mut tracks {
-            if let Err(error) = track.pad_to(end, queue.enabled.load(Ordering::Acquire), |c| {
-                queue.enqueue(c, &jobs_tx)
-            }) {
+            if let Err(error) = track.pad_to(end, false, |_| unreachable!()) {
                 failure.get_or_insert(error);
             }
-            track
-                .chunker
-                .flush(track.channel, |c| queue.enqueue(c, &jobs_tx));
         }
         for track in tracks {
             if let Err(error) = track.finish() {
@@ -555,36 +594,47 @@ fn record(
         if queue_final(
             meeting,
             ended,
-            expires,
             &jobs_tx,
-            wavs.clone(),
+            wavs,
             events,
             Duration::from_secs(30),
-        )? {
+        )? || expires.is_some()
+        {
             pending_metadata = Some((ended, expires));
         }
         failure.map_or(Ok(()), Err)
     })();
-    stop.1.cancel();
+    stop.cancel_workers();
     drop(jobs_tx);
     let recognized = asr_handle
         .join()
         .map_err(|_| anyhow!("ASR thread panicked"))?;
     // The final job must run even when metadata was temporarily locked.
+    drop(work);
+    let success = captured.is_ok() && recognized.is_ok();
     if let Some((ended, expires)) = pending_metadata {
+        let expires = if !success && config.retention == Some(Duration::ZERO) {
+            None
+        } else {
+            expires
+        };
         save_end_metadata(meeting, ended, expires, events, Duration::from_secs(30));
     }
     captured?;
     recognized?;
-    for wav in wavs {
-        fs::remove_file(wav)?;
-    }
-    fs::remove_dir(work)?;
     if config.retention == Some(Duration::ZERO) {
-        fs::remove_file(meeting.mic_audio_path())?;
-        fs::remove_file(meeting.system_audio_path())?;
+        remove_expired(&meeting.mic_audio_path())?;
+        remove_expired(&meeting.system_audio_path())?;
     }
     Ok(())
+}
+
+pub(crate) fn remove_expired(path: &Path) -> Result<()> {
+    // Another meeting's retention sweep may have run since expiry was published.
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => Ok(result?),
+    }
 }
 
 fn finish(meeting: &Meeting, events: &Sender<PipelineEvent>, result: Result<()>) -> Result<()> {
@@ -720,13 +770,13 @@ fn save_end_metadata(
 fn queue_final(
     meeting: &Meeting,
     ended: chrono::DateTime<Utc>,
-    expires: Option<chrono::DateTime<Utc>>,
     jobs: &Sender<Job>,
     wavs: [PathBuf; 2],
     events: &Sender<PipelineEvent>,
     timeout: Duration,
 ) -> Result<bool> {
-    let saved = save_end_metadata(meeting, ended, expires, events, timeout);
+    // Retention sweeps can run concurrently with the final job.
+    let saved = save_end_metadata(meeting, ended, None, events, timeout);
     jobs.send(Job::Final(wavs)).context("ASR thread stopped")?;
     Ok(!saved)
 }
@@ -768,11 +818,22 @@ fn channel_index(channel: Channel) -> usize {
 
 struct Recognizer<A> {
     asr: A,
+    stop: StopHandle,
     ready: bool,
     restarted: bool,
     failed: Option<String>,
 }
 impl<A: Asr> Recognizer<A> {
+    fn new(asr: A, stop: StopHandle) -> Self {
+        Self {
+            asr,
+            stop,
+            ready: false,
+            restarted: false,
+            failed: None,
+        }
+    }
+
     fn transcribe(
         &mut self,
         input: AudioInput,
@@ -786,7 +847,7 @@ impl<A: Asr> Recognizer<A> {
         loop {
             let result = (|| {
                 if !self.ready {
-                    self.asr.start()?;
+                    self.stop.start_asr(&mut self.asr)?;
                     if let Some(notice) = self.asr.take_notice() {
                         let _ = queue.events.send(PipelineEvent::Warning(notice));
                     }
@@ -810,6 +871,7 @@ impl<A: Asr> Recognizer<A> {
                     self.restarted = false;
                     return Ok(segments);
                 }
+                Err(error) if self.stop.cancel.is_cancelled() => return Err(error),
                 Err(error) => {
                     let message = format!("ASR: {error:#}");
                     let _ = queue.events.send(PipelineEvent::Error(message.clone()));
@@ -831,9 +893,9 @@ fn run_asr(
     jobs: Receiver<Job>,
     queue: &Queue,
     diarization: &crate::DiarizationConfig,
-    live_cancel: notetaker_asr_proto::CancellationHandle,
-    live_edits: crate::live_speakers::Edits,
+    live_stop: StopHandle,
 ) -> Result<()> {
+    let live_edits = live_stop.edits.clone();
     let mut speakers = if diarization.enabled {
         asr.live_embedding_config().and_then(|config| {
             crate::live_speakers::Worker::start(
@@ -841,7 +903,7 @@ fn run_asr(
                 meeting.clone(),
                 diarization.clone(),
                 queue.events.clone(),
-                live_cancel,
+                live_stop.cancel.clone(),
                 live_edits.clone(),
             )
             .ok()
@@ -849,12 +911,7 @@ fn run_asr(
     } else {
         None
     };
-    let mut asr = Recognizer {
-        asr,
-        ready: false,
-        restarted: false,
-        failed: None,
-    };
+    let mut asr = Recognizer::new(asr, live_stop);
     for job in jobs {
         match job {
             Job::Live(chunk) => {
@@ -916,6 +973,8 @@ fn run_asr(
                 });
             }
             Job::Final(wavs) => {
+                // Live failures and cancellation must not poison the authoritative pass.
+                let mut asr = Recognizer::new(asr.asr, StopHandle::default());
                 let live_clusters = speakers
                     .as_mut()
                     .map(crate::live_speakers::Worker::finish)
@@ -965,6 +1024,7 @@ fn run_asr(
                     diarization.as_ref().map_or(&[], |d| d.turns.as_slice()),
                     &queue.events,
                 );
+                return Ok(());
             }
         }
     }
@@ -998,7 +1058,7 @@ pub(crate) fn convert(
     segments
 }
 
-fn sort(segments: &mut [Segment]) {
+pub(crate) fn sort(segments: &mut [Segment]) {
     segments.sort_by_key(|s| {
         (
             s.start_ms,
@@ -1238,7 +1298,6 @@ mod metadata_contention_tests {
         let pending = queue_final(
             &meeting,
             ended,
-            None,
             &jobs,
             wavs.clone(),
             &events,

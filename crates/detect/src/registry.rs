@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::{Observation, Snapshot};
 
@@ -49,39 +49,55 @@ pub fn registry_snapshot(
     capture_pids: &BTreeSet<u32>,
     output_pids: &BTreeSet<u32>,
 ) -> Snapshot {
-    let root = |process: &Process| {
+    let by_pid: HashMap<_, _> = processes.iter().map(|p| (p.pid, p)).collect();
+    // Resolve each ancestor once even for deep browser helper trees.
+    let mut roots = HashMap::with_capacity(processes.len());
+    for process in processes {
         let mut current = process;
-        let mut seen = BTreeSet::new();
-        while seen.insert(current.pid) {
-            let Some(parent) = processes.iter().find(|p| {
-                Some(p.pid) == current.parent_pid
-                    && (p.exe.eq_ignore_ascii_case(&current.exe)
-                        || p.package_family.as_ref().is_some_and(|family| {
-                            current
-                                .package_family
-                                .as_ref()
-                                .is_some_and(|f| family.eq_ignore_ascii_case(f))
-                        }))
-            }) else {
-                break;
+        let mut chain = Vec::new();
+        let root = loop {
+            if let Some(root) = roots.get(&current.pid) {
+                break *root;
+            }
+            // A provisional self-root bounds cycles in inconsistent snapshots.
+            roots.insert(current.pid, current.pid);
+            chain.push(current.pid);
+            let Some(parent) = current
+                .parent_pid
+                .and_then(|pid| by_pid.get(&pid))
+                .filter(|p| {
+                    p.started_at <= current.started_at
+                        && (p.exe.eq_ignore_ascii_case(&current.exe)
+                            || p.package_family.as_ref().is_some_and(|family| {
+                                current
+                                    .package_family
+                                    .as_ref()
+                                    .is_some_and(|f| family.eq_ignore_ascii_case(f))
+                            }))
+                })
+            else {
+                break current.pid;
             };
             current = parent;
+        };
+        for pid in chain {
+            roots.insert(pid, root);
         }
-        current.pid
-    };
+    }
+    let root = |process: &Process| roots[&process.pid];
     let mut microphone = BTreeSet::new();
     for entry in usage.iter().filter(|entry| entry.is_active()) {
+        let (identity, packaged) = match &entry.app {
+            RegistryApp::NonPackaged(encoded) => (encoded.replace('#', "\\"), false),
+            RegistryApp::Packaged(family) => (family.clone(), true),
+        };
         let candidates: Vec<_> = processes
             .iter()
-            .filter(|p| match &entry.app {
-                RegistryApp::NonPackaged(encoded) => p
-                    .path
+            .filter(|p| {
+                let value = if packaged { &p.package_family } else { &p.path };
+                value
                     .as_ref()
-                    .is_some_and(|path| path.eq_ignore_ascii_case(&encoded.replace('#', "\\"))),
-                RegistryApp::Packaged(family) => p
-                    .package_family
-                    .as_ref()
-                    .is_some_and(|f| f.eq_ignore_ascii_case(family)),
+                    .is_some_and(|v| v.eq_ignore_ascii_case(&identity))
             })
             .collect();
         let owners: Vec<_> = candidates
@@ -124,20 +140,23 @@ pub fn registry_snapshot(
 /// Include descendants with different executable names (for example WebView2).
 /// Creation times prevent a reused parent PID from swallowing an unrelated process.
 pub fn process_tree_pids(pid: u32, processes: &[Process]) -> BTreeSet<u32> {
-    let mut tree = BTreeSet::from([pid]);
-    loop {
-        let before = tree.len();
-        for process in processes {
-            if processes.iter().any(|parent| {
-                Some(parent.pid) == process.parent_pid
-                    && tree.contains(&parent.pid)
-                    && parent.started_at <= process.started_at
-            }) {
-                tree.insert(process.pid);
-            }
-        }
-        if tree.len() == before {
-            return tree;
+    let by_pid: HashMap<_, _> = processes.iter().map(|p| (p.pid, p)).collect();
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for process in processes {
+        if let Some(parent) = process.parent_pid.and_then(|id| by_pid.get(&id))
+            && parent.started_at <= process.started_at
+        {
+            children.entry(parent.pid).or_default().push(process.pid);
         }
     }
+    let mut tree = BTreeSet::new();
+    let mut pending = vec![pid];
+    while let Some(next) = pending.pop() {
+        if tree.insert(next)
+            && let Some(ids) = children.get(&next)
+        {
+            pending.extend(ids);
+        }
+    }
+    tree
 }

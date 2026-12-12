@@ -255,16 +255,14 @@ impl Transcript {
 
     pub fn rename_speaker(&mut self, id: &str, name: &str) -> bool {
         let name = name.trim();
-        if !name.is_empty() {
-            if let Some(mark) = self.voice_recognitions.remove(id) {
-                self.speaker_voice_ids.insert(id.into(), mark.voice_id);
-            }
-            // A deliberate user action can confirm a previously rejected identity.
-            self.voice_rejected.remove(id);
-        }
         if name.is_empty() || self.speaker_names.get(id).is_some_and(|n| n == name) {
             return false;
         }
+        if let Some(mark) = self.voice_recognitions.remove(id) {
+            self.speaker_voice_ids.insert(id.into(), mark.voice_id);
+        }
+        // A deliberate user action can confirm a previously rejected identity.
+        self.voice_rejected.remove(id);
         self.speaker_names.insert(id.into(), name.into());
         self.speaker_suggestions.remove(id);
         true
@@ -316,6 +314,21 @@ pub struct SummaryStamp {
 impl SummaryStamp {
     pub fn new(notes: &str, transcript: &Transcript, template: &str, enhanced: &str) -> Self {
         use sha2::{Digest, Sha256};
+        // Keep the serialization of existing summary inputs unchanged when
+        // there are no navigation or suggested identity fields to omit.
+        let mut filtered;
+        let transcript = if transcript.bookmarks.is_empty()
+            && transcript.speaker_suggestions.is_empty()
+            && transcript.speaker_voice_ids.is_empty()
+        {
+            transcript
+        } else {
+            filtered = transcript.clone();
+            filtered.bookmarks.clear();
+            filtered.speaker_suggestions.clear();
+            filtered.speaker_voice_ids.clear();
+            &filtered
+        };
         let input =
             serde_json::to_vec(&(notes, transcript, template)).expect("serializable summary input");
         Self {
@@ -371,6 +384,35 @@ impl SummaryStamp {
 #[cfg(test)]
 mod summary_tests {
     use super::*;
+    #[test]
+    fn annotations_do_not_change_summary_and_noop_rename_is_pure() {
+        let mut text = Transcript::default();
+        text.rename_speaker("s", "Иван");
+        let stamp = SummaryStamp::new("", &text, "", "");
+        text.bookmarks.push(Bookmark {
+            id: Uuid::now_v7(),
+            at_ms: 10,
+            label: None,
+        });
+        text.speaker_suggestions
+            .insert("other".into(), "Анна".into());
+        text.speaker_voice_ids.insert("s".into(), "voice".into());
+        assert_eq!(stamp, SummaryStamp::new("", &text, "", ""));
+        text.voice_rejected.insert("s".into());
+        text.voice_recognitions.insert(
+            "s".into(),
+            VoiceRecognition {
+                name: "Иван".into(),
+                voice_id: "another".into(),
+                similarity_milli: 900,
+            },
+        );
+        let before = text.clone();
+        assert!(!text.rename_speaker("s", " Иван "));
+        assert!(!text.rename_speaker("s", ""));
+        assert_eq!(text, before);
+    }
+
     #[test]
     fn component_hashes_explain_changes_but_do_not_decide_staleness() {
         let transcript = Transcript::default();

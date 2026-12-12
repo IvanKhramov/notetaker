@@ -93,8 +93,9 @@ pub fn brief(
     evidence.push_str(
         "\n## Что обсудить\nПроверить статус открытых задач и нерешённые вопросы прошлых встреч.\n",
     );
-    let instruction = format!(
-        "Подготовь краткий бриф на русском для встречи «{}». Участники: {}. Три раздела: «Прошлые встречи», «Открытые задачи», «Что обсудить». Сохрани конкретные решения, ответственных и сроки. Не выдумывай факты.",
+    let instruction = "Подготовь краткий бриф на русском для встречи. Три раздела: «Прошлые встречи», «Открытые задачи», «Что обсудить». Сохрани конкретные решения, ответственных и сроки. Не выдумывай факты.";
+    let context = format!(
+        "Встреча: {}\nУчастники: {}",
         event.link.title,
         event
             .link
@@ -111,7 +112,7 @@ pub fn brief(
                 .context("Модель не настроена")?
                 .select_scenario(mode, Scenario::Chat, None)?;
         let provider = create_provider(selected, mode, cancel.clone())?;
-        compose(&instruction, &evidence, provider.as_ref(), &cancel)
+        compose_with_context(instruction, &context, &evidence, provider.as_ref(), &cancel)
     })();
     let (text, warning) = match generated {
         Ok(text) => (text, None),
@@ -144,14 +145,44 @@ pub fn strip_internal(text: &str) -> String {
     let mut hidden = false;
     let mut section: Option<usize> = None;
     let mut lines = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
     for line in text.lines() {
         let lower = line.to_lowercase();
-        let heading = lower.trim_start().chars().take_while(|c| *c == '#').count();
-        if heading > 0 && section.is_some_and(|level| heading <= level) {
+        let body = line.trim_start_matches(' ');
+        let shallow = line.len() - body.len() <= 3;
+        let heading = if let Some((marker, length)) = fence {
+            let rest = body.trim_start_matches(marker);
+            if shallow
+                && body.len() - rest.len() >= length
+                && rest.trim_matches([' ', '\t']).is_empty()
+            {
+                fence = None;
+            }
+            0
+        } else if shallow && let Some(marker @ ('`' | '~')) = body.chars().next() {
+            let rest = body.trim_start_matches(marker);
+            let length = body.len() - rest.len();
+            if length >= 3 && (marker != '`' || !rest.contains('`')) {
+                fence = Some((marker, length));
+            }
+            0
+        } else {
+            let rest = body.trim_start_matches('#');
+            let count = body.len() - rest.len();
+            if shallow
+                && (1..=6).contains(&count)
+                && (rest.is_empty() || rest.starts_with([' ', '\t']))
+            {
+                count
+            } else {
+                0
+            }
+        };
+        if !hidden && heading > 0 && section.is_some_and(|level| heading <= level) {
             section = None;
         }
         if heading > 0 && (lower.contains("internal") || lower.contains("внутренн")) {
-            section = Some(heading);
+            section = Some(section.map_or(heading, |level| level.min(heading)));
         }
         if lower.contains("<!-- internal") || lower.contains("<!-- внутрен") {
             hidden = true;
@@ -234,6 +265,16 @@ pub(crate) fn compose(
     provider: &dyn Provider,
     cancel: &Cancellation,
 ) -> Result<String> {
+    compose_with_context(instruction, "", evidence, provider, cancel)
+}
+
+pub(crate) fn compose_with_context(
+    instruction: &str,
+    context_data: &str,
+    evidence: &str,
+    provider: &dyn Provider,
+    cancel: &Cancellation,
+) -> Result<String> {
     let context = provider.config().context_tokens;
     let output = (context / 4).clamp(1, 2048);
     let request = |text: &str, map: bool| CompletionRequest {
@@ -245,7 +286,7 @@ pub(crate) fn compose(
                 instruction
             }
         ),
-        user: format!("ЗАДАНИЕ: {instruction}\n\nДАННЫЕ:\n{text}"),
+        user: format!("ЗАДАНИЕ: {instruction}\n\nДАННЫЕ:\n{context_data}\n{text}"),
         max_output_tokens: if map { (output / 2).max(1) } else { output },
     };
     let fixed = input_tokens(&request("", true)).max(input_tokens(&request("", false)));
@@ -260,14 +301,17 @@ pub(crate) fn compose(
             return complete(provider, &request(&evidence, false), &mut |_| {});
         }
         let previous = evidence.chars().count();
-        evidence = split_text(&evidence, capacity * 3)
-            .into_iter()
-            .map(|chunk| {
-                ensure!(!cancel.is_cancelled(), "Запрос отменён");
-                complete(provider, &request(&chunk, true), &mut |_| {})
-            })
-            .collect::<Result<Vec<_>>>()?
-            .join("\n");
+        evidence = split_text(
+            &evidence,
+            capacity.saturating_mul(crate::enhance::UNITS_PER_TOKEN),
+        )
+        .into_iter()
+        .map(|chunk| {
+            ensure!(!cancel.is_cancelled(), "Запрос отменён");
+            complete(provider, &request(&chunk, true), &mut |_| {})
+        })
+        .collect::<Result<Vec<_>>>()?
+        .join("\n");
         ensure!(
             evidence.chars().count() < previous,
             "Модель не сжимает контекст"
@@ -317,6 +361,19 @@ mod tests {
         assert!(result.warning.is_some());
         assert!(result.text.contains("Решили тестировать"));
         assert!(result.text.contains("Открытые задачи"));
+    }
+    #[test]
+    fn fenced_code_and_hashtags_do_not_end_private_sections() {
+        for fence in ["```", "~~~~"] {
+            let input = format!(
+                "start\n## Внутренние\n#tag\nsecret\n####### bad\n{fence}rust\n# comment\n## public\n{fence}\nsecret\n##\tPublic\nend"
+            );
+            assert_eq!(strip_internal(&input), "start\n##\tPublic\nend");
+        }
+        assert_eq!(
+            strip_internal("## Internal\n### Internal\n## public\nend"),
+            "## public\nend"
+        );
     }
     #[test]
     fn followup_templates_override_and_strip_internal() {

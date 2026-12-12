@@ -1,15 +1,25 @@
 //! HAL microphone owners plus process ancestry. No window titles or browser tabs.
 use anyhow::Result;
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System, UpdateKind};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::{Observation, Snapshot, SnapshotProvider};
 
-pub struct MacosSnapshot;
+#[derive(Default)]
+pub struct MacosSnapshot {
+    system: Option<System>,
+}
+
+// Preserve the unit-style constructor used by the desktop and CLI.
+#[allow(non_upper_case_globals)]
+pub const MacosSnapshot: MacosSnapshot = MacosSnapshot { system: None };
 impl SnapshotProvider for MacosSnapshot {
     fn snapshot(&mut self) -> Result<Snapshot> {
         let owners = notetaker_capture::microphone_processes()?;
-        let mut system = System::new_with_specifics(
-            RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing()),
+        let system = self.system.get_or_insert_with(System::new);
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing(),
         );
         anyhow::ensure!(
             system

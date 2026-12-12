@@ -12,7 +12,8 @@ output = root / "target/settings-previews"
 output.mkdir(parents=True, exist_ok=True)
 manifest = (root / "crates/app/Cargo.toml").read_text()
 manifest = manifest.replace('name = "notetaker-app"', 'name = "settings-preview"')
-for key, value in [("version", '"0.16.0"'), ("edition", '"2024"'), ("license", '"MIT OR Apache-2.0"')]:
+version = re.search(r'\[workspace.package\]\nversion = "([^"]+)"', (root / "Cargo.toml").read_text())[1]
+for key, value in [("version", f'"{version}"'), ("edition", '"2024"'), ("license", '"MIT OR Apache-2.0"')]:
     manifest = manifest.replace(f"{key}.workspace = true", f"{key} = {value}")
 manifest = manifest.replace("[lints]\nworkspace = true", "[workspace]")
 manifest = re.sub(r'path = "\.\./([^"]+)"', lambda match: f'path = "{root / "crates" / match[1]}"', manifest)
@@ -22,7 +23,7 @@ manifest = re.sub(r'path = "\.\./([^"]+)"', lambda match: f'path = "{root / "cra
 source = root / "crates/app/src"
 modules = []
 for path in sorted(source.glob("*.rs")):
-    if path.stem in {"main", "desktop", "macos", "updates", "updates_macos"}:
+    if path.stem in {"main", "desktop", "macos", "updates", "updates_macos", "icons", "test_ui"}:
         continue
     if path.stem == "state":
         state = path.read_text().replace("    fn with_channels(", "    pub(crate) fn with_channels(")
@@ -45,7 +46,7 @@ impl eframe::App for Preview {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         egui::CentralPanel::default().show(ui, |ui| { ui.label("notetaker"); });
-        self.panel.show(&ctx, &mut true, &mut self.state, &mut self.maintenance, &mut self.organization);
+        self.panel.show(ui, &mut true, &mut self.state, &mut self.maintenance, &mut self.organization);
         self.frames += 1;
         if self.frames == 6 {
             let output = self.output.clone();
@@ -94,7 +95,7 @@ for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOM
 env["LIBGL_ALWAYS_SOFTWARE"] = "1"
 env["LD_LIBRARY_PATH"] = str(harness / "libs/usr/lib/x86_64-linux-gnu") + ":" + env.get("LD_LIBRARY_PATH", "")
 subprocess.run(["cargo", "build", "--manifest-path", str(harness / "Cargo.toml")], cwd=root, env=env, check=True)
-for index, section in enumerate(("general", "recording", "calendars", "ai", "search", "storage")):
+for index, section in enumerate(("general", "recording", "calendars", "ai", "search", "storage", "ktalk")):
     for theme in ("light", "dark"):
         target = output / f"{section}-{theme}.png"
         subprocess.run(["xvfb-run", "-a", str(root / "target/debug/settings-preview"), str(index), theme, str(target)], cwd=root, env=env, check=True, timeout=30)

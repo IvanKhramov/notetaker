@@ -3,7 +3,7 @@ use crate::CredentialStore;
 use anyhow::{Context, Result, ensure};
 use hmac::{Hmac, KeyInit, Mac};
 use notetaker_core::{
-    Library, Mode, Task,
+    Library, Meeting, Mode, Task,
     folders::{TrackerConfig, TrackerKind},
 };
 use reqwest::blocking::Client;
@@ -38,6 +38,14 @@ pub struct ContextData {
     pub owner_email: Option<String>,
 }
 impl ContextData {
+    fn owner_id(&self, config: &TrackerConfig) -> Option<u64> {
+        let email = self.owner_email.as_ref()?;
+        config
+            .owners
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(email))
+            .map(|(_, id)| *id)
+    }
     fn description(&self, task: &Task) -> String {
         format!(
             "{}\nОтветственный: {}\nСрок: {}\n\n{} ({})\n{}\n\n{}",
@@ -53,13 +61,31 @@ impl ContextData {
 }
 fn base(config: &TrackerConfig) -> Result<String> {
     let url = reqwest::Url::parse(&config.base_url).context("Некорректный URL трекера")?;
+    let host = url
+        .host_str()
+        .context("Укажите адрес трекера")?
+        .trim_matches(['[', ']']);
+    let ip = host
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| ip.to_canonical());
+    let local = host == "localhost" || ip.is_some_and(|ip| ip.is_loopback());
+    if config.kind == TrackerKind::Webhook {
+        ensure!(
+            !ip.is_some_and(|ip| match ip {
+                std::net::IpAddr::V4(ip) => ip.is_link_local(),
+                std::net::IpAddr::V6(ip) => ip.is_unicast_link_local(),
+            }),
+            "Webhook не может использовать link-local адрес"
+        );
+    }
     ensure!(
-        matches!(url.scheme(), "http" | "https")
+        (url.scheme() == "https" || (url.scheme() == "http" && local))
             && url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none(),
-        "URL трекера: нужен http(s) без пароля, query и fragment"
+        "URL трекера: нужен HTTPS без пароля, query и fragment. HTTP разрешён только для локальных адресов"
     );
     Ok(config.base_url.trim_end_matches('/').to_owned())
 }
@@ -93,9 +119,9 @@ fn secret_for(config: &TrackerConfig, store: &dyn CredentialStore) -> Result<Str
             saved == origin,
             "Адрес трекера изменился после сохранения ключа: был {saved}, стал {origin}. Если это ваше изменение, введите ключ заново в настройках папки."
         ),
-        Err(error) if error.is::<crate::credentials::KeychainAccessDenied>() => return Err(error),
         // Keys saved before the binding existed are bound on their first use.
-        Err(_) => store.write(&binding, &origin)?,
+        Err(error) if error.is::<crate::CredentialNotFound>() => store.write(&binding, &origin)?,
+        Err(error) => return Err(error),
     }
     Ok(secret)
 }
@@ -124,10 +150,19 @@ impl Tracker for Webhook {
         ))
     }
     fn issue_url(&self, _: &TrackerConfig, value: &Value) -> Result<String> {
-        Ok(value["url"]
+        let url = value["url"]
             .as_str()
-            .context("Webhook должен вернуть JSON с полем url")?
-            .into())
+            .context("Webhook должен вернуть JSON с полем url")?;
+        ensure!(
+            (url.starts_with("https://") || url.starts_with("http://"))
+                && !url.contains(['(', ')'])
+                && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+                && reqwest::Url::parse(url).is_ok_and(|u| u.host_str().is_some()
+                    && u.username().is_empty()
+                    && u.password().is_none()),
+            "Некорректная ссылка задачи в ответе Webhook"
+        );
+        Ok(url.to_owned())
     }
 }
 fn numeric(value: &str, field: &str) -> Result<u64> {
@@ -139,12 +174,7 @@ impl Tracker for Kaiten {
     fn request(&self, c: &TrackerConfig, t: &Task, data: &ContextData) -> Result<(String, Value)> {
         numeric(&c.space_id, "space_id")?;
         let mut body = json!({"title":t.text,"description":data.description(t),"board_id":numeric(&c.board_id,"board_id")?,"column_id":numeric(&c.column_id,"column_id")?,"lane_id":numeric(&c.lane_id,"lane_id")?});
-        if let Some(owner) = data.owner_email.as_ref().and_then(|email| {
-            c.owners
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(email))
-                .map(|(_, id)| id)
-        }) {
+        if let Some(owner) = data.owner_id(c) {
             body["responsible_id"] = json!(owner);
         }
         if let Some(due) = t.due {
@@ -171,11 +201,28 @@ impl Tracker for Jira {
         );
         let description = data.description(t);
         let description = if c.jira_v3 {
-            json!({"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":description}]}]})
+            let paragraphs: Vec<_> = description
+                .lines()
+                .map(|line| {
+                    if line.is_empty() {
+                        json!({"type":"paragraph","content":[]})
+                    } else {
+                        json!({"type":"paragraph","content":[{"type":"text","text":line}]})
+                    }
+                })
+                .collect();
+            json!({"type":"doc","version":1,"content":paragraphs})
         } else {
             json!(description)
         };
         let mut body = json!({"fields":{"project":{"key":c.project},"issuetype":{"name":c.issue_type},"summary":t.text,"description":description}});
+        if let Some(owner) = data.owner_id(c) {
+            body["fields"]["assignee"] = if c.jira_v3 {
+                json!({"accountId":owner.to_string()})
+            } else {
+                json!({"name":owner.to_string()})
+            };
+        }
         if let Some(due) = t.due {
             body["fields"]["duedate"] = json!(due);
         }
@@ -205,10 +252,25 @@ impl Tracker for YouTrack {
             !c.project.trim().is_empty(),
             "Укажите внутренний id проекта YouTrack (например 0-1)"
         );
-        Ok((
-            format!("{}/api/issues?fields=idReadable", base(c)?),
-            json!({"project":{"id":c.project},"summary":t.text,"description":data.description(t)}),
-        ))
+        let mut body =
+            json!({"project":{"id":c.project},"summary":t.text,"description":data.description(t)});
+        let mut fields = Vec::new();
+        if let Some(owner) = data.owner_id(c) {
+            fields.push(json!({"name":"Assignee","$type":"SingleUserIssueCustomField","value":{"id":owner.to_string()}}));
+        }
+        if let Some(due) = t.due {
+            let timestamp = due
+                .and_hms_opt(12, 0, 0)
+                .expect("noon")
+                .and_utc()
+                .timestamp_millis();
+            fields
+                .push(json!({"name":"Due Date","$type":"DateIssueCustomField","value":timestamp}));
+        }
+        if !fields.is_empty() {
+            body["customFields"] = json!(fields);
+        }
+        Ok((format!("{}/api/issues?fields=idReadable", base(c)?), body))
     }
     fn issue_url(&self, c: &TrackerConfig, value: &Value) -> Result<String> {
         let key = value["idReadable"]
@@ -254,7 +316,7 @@ pub fn preview(library: &Library, task: Task, config: TrackerConfig) -> Result<P
         addresses.insert(task.owner.to_lowercase());
     }
     if addresses.is_empty() {
-        for person in library.people_in_folder(false, "", "", meta.folder.as_deref())? {
+        for person in library.people_in_folder(true, "", "", meta.folder.as_deref())? {
             if person.matches(&task.owner) {
                 addresses.extend(person.emails);
             }
@@ -290,7 +352,7 @@ pub fn signature(secret: &[u8], body: &[u8]) -> String {
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
-fn task_key(t: &Task) -> String {
+pub fn task_key(t: &Task) -> String {
     hex(Sha256::digest(format!(
         "{}\n{}\n{}\n{}\n{}",
         t.meeting_id, t.line, t.text, t.owner, t.due_text
@@ -301,6 +363,27 @@ fn task_key(t: &Task) -> String {
 struct Receipt {
     url: Option<String>,
 }
+fn receipt_lock(meeting: &Meeting) -> Result<fs::File> {
+    Ok(notetaker_runtime::file_lock::exclusive(
+        &meeting.path().join(".tracker.lock"),
+        Duration::from_secs(2),
+    )?)
+}
+
+/// Use only after checking the tracker for an earlier, ambiguous submission.
+pub fn clear_pending_receipt(meeting: &Meeting, key: &str) -> Result<()> {
+    ensure!(
+        key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()),
+        "Некорректный ключ квитанции"
+    );
+    let _lock = receipt_lock(meeting)?;
+    let path = meeting.path().join(format!(".tracker-{key}.json"));
+    let receipt: Receipt = serde_json::from_slice(&fs::read(&path)?)?;
+    ensure!(receipt.url.is_none(), "Задача уже создана");
+    fs::remove_file(path)?;
+    Ok(())
+}
+
 /// A pending receipt blocks automatic retry after timeout/crash. The user must
 /// check the tracker before removing it. Remote APIs have no common transaction.
 pub fn send(
@@ -320,6 +403,7 @@ pub fn send(
         latest.revision == preview.task.revision,
         "Конспект изменился; создайте новый просмотр"
     );
+    let _lock = receipt_lock(&meeting)?;
     let key = task_key(&preview.task);
     let receipt_path = meeting.path().join(format!(".tracker-{key}.json"));
     if let Ok(bytes) = fs::read(&receipt_path) {
@@ -334,6 +418,13 @@ pub fn send(
     }
     ensure!(preview.task.issue_url.is_none(), "Задача уже отправлена");
     let config = &preview.config;
+    let endpoint = provider(config.kind)
+        .request(config, &preview.task, &preview.context)?
+        .0;
+    ensure!(
+        preview.endpoint == endpoint,
+        "Адрес трекера изменился; повторите просмотр"
+    );
     let secret = if config.credential_id.is_empty() {
         None
     } else {
@@ -380,6 +471,16 @@ pub fn send(
     let response = client.execute(request).map_err(|_| {
         anyhow::anyhow!("Ошибка отправки. Проверьте трекер; автоматический повтор отключён")
     })?;
+    if matches!(
+        response.status().as_u16(),
+        400 | 401 | 403 | 404 | 405 | 422 | 429
+    ) {
+        fs::remove_file(&receipt_path)?;
+        anyhow::bail!(
+            "Трекер отклонил запрос (HTTP {}). Проверьте параметры и повторите отправку.",
+            response.status().as_u16()
+        );
+    }
     ensure!(
         response.status().is_success(),
         "Трекер вернул HTTP {}; проверьте его перед повтором",
@@ -442,30 +543,41 @@ pub fn kaiten_destinations(
         );
         Ok(response.json()?)
     };
-    let mut result = KaitenDestinations::default();
-    // Spaces are paginated on current Kaiten versions. Bound a broken server.
-    for page in 0..100 {
-        let spaces: Vec<KaitenChoice> =
-            serde_json::from_value(get(&format!("spaces?limit=100&offset={}", page * 100))?)?;
-        let complete = spaces.len() < 100;
-        result.spaces.extend(spaces);
-        if complete {
-            break;
-        }
-        ensure!(
-            page < 99,
-            "Слишком много пространств Kaiten; задайте ID вручную"
-        );
-    }
+    let mut result = KaitenDestinations {
+        spaces: kaiten_pages("spaces", &get)?,
+        ..Default::default()
+    };
     if !config.space_id.is_empty() {
         let id = numeric(&config.space_id, "space_id")?;
-        result.boards = serde_json::from_value(get(&format!("spaces/{id}/boards"))?)?;
+        result.boards = kaiten_pages(&format!("spaces/{id}/boards"), &get)?;
     }
     if !config.board_id.is_empty() {
         let id = numeric(&config.board_id, "board_id")?;
-        let board = get(&format!("boards/{id}"))?;
-        result.columns = serde_json::from_value(board["columns"].clone())?;
-        result.lanes = serde_json::from_value(board["lanes"].clone())?;
+        result.columns = kaiten_pages(&format!("boards/{id}/columns"), &get)?;
+        result.lanes = kaiten_pages(&format!("boards/{id}/lanes"), &get)?;
     }
     Ok(result)
+}
+
+/// Some servers return unpaginated collections even when an offset is supplied.
+fn kaiten_pages(path: &str, get: &impl Fn(&str) -> Result<Value>) -> Result<Vec<KaitenChoice>> {
+    let mut result = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for page in 0..100 {
+        let data = get(&format!("{path}?limit=100&offset={}", page * 100))?;
+        let items: Option<Vec<Option<KaitenChoice>>> = serde_json::from_value(data)?;
+        let items = items.unwrap_or_default();
+        let before = result.len();
+        let done = items.len() < 100;
+        result.extend(
+            items
+                .into_iter()
+                .flatten()
+                .filter(|item| seen.insert(item.id)),
+        );
+        if done || result.len() == before {
+            return Ok(result);
+        }
+    }
+    anyhow::bail!("Слишком много объектов Kaiten; задайте ID вручную")
 }

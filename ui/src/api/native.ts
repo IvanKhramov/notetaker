@@ -1,0 +1,292 @@
+import { Channel, invoke } from "@tauri-apps/api/core";
+import type { Bridge } from "./bridge";
+import { day, type Meeting, type Preferences } from "../model";
+
+interface Detail {
+  meta: {
+    id: string;
+    title: string;
+    started_at: string;
+    folder?: string;
+    mode: string;
+    calendar_event?: { title: string; uid: string };
+  };
+  duration_secs: number;
+  participants: string[];
+  notes: string;
+  enhanced: string;
+  attachments: string[];
+  grouped_transcript: {
+    speaker_name: string;
+    segments: { id: string; text: string; start_ms: number }[];
+  }[];
+  merged_blocks: { evidence?: { segment_id: string } }[];
+  sync_conflicts: { source: string; theirs: string }[];
+  audio_status: string;
+}
+type Device = {
+  id: string;
+  name: string;
+  is_default: boolean;
+  channel: string;
+};
+type State = {
+  phase: string;
+  meeting_id: string;
+  elapsed_ms: number;
+  mic_level: number;
+  system_level: number;
+  channel_warnings: string[];
+  milestones: string[];
+  eta_secs?: number;
+};
+function meeting(d: Detail): Meeting {
+  const meta = d.meta,
+    date = new Date(meta.started_at),
+    conflict = d.sync_conflicts[0];
+  return {
+    id: meta.id,
+    title: meta.title,
+    date: day(0, date),
+    time: date.toTimeString().slice(0, 5),
+    folder: meta.folder ?? "",
+    hybrid: meta.mode === "hybrid",
+    duration: d.duration_secs,
+    series: meta.calendar_event?.title,
+    seriesId: meta.calendar_event?.uid,
+    people: d.participants,
+    notes: d.notes,
+    summary: d.enhanced,
+    attachments: d.attachments,
+    segments: d.grouped_transcript.flatMap((g) =>
+      g.segments.map((s) => ({
+        id: s.id,
+        speaker: g.speaker_name,
+        text: s.text,
+        seconds: s.start_ms / 1000,
+      })),
+    ),
+    conflict: conflict?.theirs,
+    conflictField: conflict?.source === "notes.md" ? "notes" : "summary",
+    evidence: d.merged_blocks.find((b) => b.evidence)?.evidence?.segment_id,
+    audio: d.audio_status,
+  };
+}
+const get = async (id: string) =>
+  meeting(await invoke<Detail>("get_meeting", { id }));
+const preferenceKey = "notetaker.preferences";
+export function nativeBridge(): Bridge {
+  let devices: Device[] = [];
+  let active = "";
+  let provider: string | undefined;
+  let exampleId = "";
+  return {
+    demo: false,
+    live: (id) => invoke("live_transcript", { id }),
+    rehearse(update) {
+      const levels = new Channel<number[]>();
+      levels.onmessage = update;
+      return invoke<boolean[]>("rehearse", { levels });
+    },
+    cancelRehearsal: () => invoke("cancel_rehearsal"),
+    calendar: () => invoke("calendar_events"),
+    async load() {
+      const rows = await invoke<{ id: string; status: string }[]>(
+        "list_meetings",
+        { query: "", folder: null },
+      );
+      const meetings: Meeting[] = [];
+      for (const row of rows) {
+        const m = await get(row.id);
+        m.unfinished = row.status === "unfinished";
+        meetings.push(m);
+      }
+      const folders = await invoke<string[]>("list_folders");
+      const prefs = await invoke<
+        Preferences & { providers: string[]; hybrid: boolean }
+      >("preferences");
+      const sources = await invoke<string[]>("list_sources");
+      const stored = JSON.parse(localStorage.getItem(preferenceKey) ?? "{}");
+      if (!prefs.providers.includes(stored.provider)) delete stored.provider;
+      provider = stored.provider;
+      const privacy = await invoke<Record<string, string>>("privacy_summary");
+      const checks = await invoke<{ label: string; ready: boolean }[]>(
+        "readiness_checklist",
+      );
+      devices = (await invoke<Device[]>("list_audio_devices"))
+        .filter((d) => d.channel === "mic")
+        .sort((a, b) => Number(b.is_default) - Number(a.is_default));
+      return {
+        meetings,
+        providers: prefs.providers,
+        hybrid: prefs.hybrid,
+        sources,
+        folders: [
+          ...new Set([
+            ...folders,
+            ...meetings.map((m) => m.folder).filter(Boolean),
+          ]),
+        ],
+        calendar: [],
+        preferences: { ...prefs, ...stored },
+        privacy: [
+          privacy.audio_storage,
+          privacy.transcription,
+          privacy.ai_processing,
+          privacy.library_sync,
+          privacy.ktalk_access,
+        ],
+        ready: checks.map((item) => [item.label, item.ready]),
+        microphones: devices.map((d) => d.name),
+      };
+    },
+    async example() {
+      const m = meeting(await invoke<Detail>("demo_meeting"));
+      exampleId = m.id;
+      return m;
+    },
+    async save(m, old) {
+      if (m.id === exampleId) return;
+      const id = m.id;
+      if (m.conflict === undefined && old.conflict !== undefined) {
+        const field = old.conflictField ?? "summary";
+        await invoke("merge_conflict", {
+          id,
+          mine: old[field],
+          theirs: old.conflict,
+          text: m[field],
+        });
+        return;
+      }
+      if (m.folder !== old.folder)
+        await invoke("bulk_move_folder", {
+          ids: [id],
+          folder: m.folder || null,
+        });
+      if (m.title !== old.title && m.title.trim())
+        await invoke("rename_meeting", { id, title: m.title });
+      if (m.notes !== old.notes)
+        await invoke("save_notes", { id, notes: m.notes });
+      if (m.summary !== old.summary)
+        await invoke("save_summary", { id, enhanced: m.summary });
+      if (m.segments !== old.segments) {
+        const edits = m.segments.flatMap((s, i) => {
+          const prev = old.segments[i];
+          return prev && s !== prev
+            ? [
+                {
+                  id: s.id,
+                  before: prev.text,
+                  text: s.text,
+                  name: prev.speaker === s.speaker ? null : s.speaker,
+                },
+              ]
+            : [];
+        });
+        if (edits.length) await invoke("edit_transcript", { id, edits });
+      }
+    },
+    async preferences(p) {
+      provider = p.provider === "По умолчанию" ? undefined : p.provider;
+      localStorage.setItem(
+        preferenceKey,
+        JSON.stringify({
+          provider,
+          name: p.name,
+          dark: p.dark,
+          calendar: p.calendar,
+          onboarded: p.onboarded,
+        }),
+      );
+    },
+    async folder(name) {
+      await invoke("create_folder", { name });
+    },
+    async trash(id) {
+      if (id !== exampleId) await invoke("trash_meeting", { id });
+    },
+    async restore(id) {
+      if (id !== exampleId) await invoke("restore_trashed_meeting", { id });
+    },
+    async create(options, title, series, notes, record) {
+      const microphone = devices.find((d) => d.name === options.mic)?.id;
+      const d = await invoke<Detail>(
+        record ? "start_recording" : "create_meeting",
+        {
+          title,
+          folder: options.folder || null,
+          template: options.template,
+          microphone,
+          source: options.app,
+          series,
+          notes,
+        },
+      );
+      if (record) active = d.meta.id;
+      return meeting(d);
+    },
+    async status() {
+      const s = await invoke<State>("recording_status");
+      if (s.phase === "idle") return;
+      return {
+        id: s.meeting_id,
+        elapsed: s.elapsed_ms / 1000,
+        mic: s.mic_level,
+        system: s.system_level,
+        paused: s.phase === "paused",
+        finalizing: s.phase === "finalizing",
+        warning: s.channel_warnings.at(-1),
+      };
+    },
+    async pause(paused) {
+      await invoke(paused ? "pause_recording" : "resume_recording");
+    },
+    async stop() {
+      await invoke("stop_recording");
+      return { ...(await get(active)), stage: 0 };
+    },
+    async processing() {
+      const s = await invoke<State>("recording_status");
+      if (s.phase === "idle") {
+        if (s.channel_warnings.length && !s.milestones.includes("ready"))
+          throw Error(s.channel_warnings.join("\n"));
+        return { ...(await get(active)), stage: 4 };
+      }
+      const stage = [
+        "audio_saved",
+        "transcribing",
+        "diarizing",
+        "summarizing",
+        "ready",
+      ].indexOf(s.milestones.at(-1) ?? "audio_saved");
+      return { stage: Math.max(0, stage), eta: s.eta_secs };
+    },
+    async audio(m) {
+      if (m.audio !== "available") return;
+      const bytes = await invoke<ArrayBuffer>("meeting_audio", { id: m.id });
+      return new Blob([bytes], { type: "audio/ogg; codecs=opus" });
+    },
+    async digest(start, end, folder) {
+      return (
+        await invoke<{ markdown: string }>("build_digest", {
+          start,
+          end,
+          folder: folder || null,
+        })
+      ).markdown;
+    },
+    async ask(question, _meetings, scope) {
+      return invoke<string>("ask", { question, provider, ...scope });
+    },
+    async names(m) {
+      return invoke<string[]>("ktalk_names", { id: m.id });
+    },
+    async generate(m, template) {
+      return invoke<string>("summary_candidate", {
+        id: m.id,
+        template,
+        provider,
+      });
+    },
+  };
+}

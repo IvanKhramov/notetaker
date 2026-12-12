@@ -233,7 +233,7 @@ fn answer(
     let fixed = input_tokens(&request("", true)).max(input_tokens(&request("", false)));
     let capacity = context.checked_sub(fixed + output + 2).filter(|n| *n > 64)
         .context("Вопрос или история не помещаются в контекст модели. Очистите диалог или увеличьте context_tokens.")?;
-    let chars = capacity.saturating_mul(3);
+    let units = capacity.saturating_mul(crate::enhance::UNITS_PER_TOKEN);
     for _ in 0..8 {
         ensure!(!cancel.is_cancelled(), "Запрос отменён");
         if estimate_tokens(&evidence) <= capacity {
@@ -241,7 +241,7 @@ fn answer(
         }
         let previous = evidence.chars().count();
         let mut reduced = Vec::new();
-        for chunk in split_text(&evidence, chars) {
+        for chunk in split_text(&evidence, units) {
             ensure!(!cancel.is_cancelled(), "Запрос отменён");
             reduced.push(complete(provider, &request(&chunk, true), &mut |_| {})?);
         }

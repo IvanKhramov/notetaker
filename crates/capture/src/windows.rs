@@ -128,6 +128,10 @@ pub fn live_sources(options: LiveOptions) -> Result<[LiveSource; 2]> {
 }
 
 impl AudioSource for LiveSource {
+    fn origin(&self) -> Option<Instant> {
+        Some(self.options.origin)
+    }
+
     fn start(&mut self, sender: SyncSender<CaptureMessage>) -> Result<()> {
         let channel = self.channel;
         let options = self.options.clone();
@@ -137,12 +141,11 @@ impl AudioSource for LiveSource {
             let enumerator = DeviceEnumerator::new()?;
             let defaults = LiveOptions {
                 microphone_id: None,
-                process_id: None,
                 ..options.clone()
             };
             recover_default(
                 stop,
-                channel == Channel::Mic,
+                true,
                 |use_default, healthy| {
                     let options = if use_default { &defaults } else { &options };
                     let result = match channel {
@@ -153,10 +156,15 @@ impl AudioSource for LiveSource {
                             capture_system(&enumerator, options, &clock, stop, sender, healthy)
                         }
                     };
-                    // E_ACCESSDENIED: preserve the definite access failure before recovery retries.
-                    // https://learn.microsoft.com/windows/win32/seccrypto/common-hresult-values
-                    if channel == Channel::Mic && matches!(result.as_ref().err().and_then(|error| error.downcast_ref::<wasapi::WasapiError>()), Some(wasapi::WasapiError::Windows(error)) if error.code().0 == 0x80070005u32 as i32) {
-                        send(sender, stop, CaptureMessage::Event(CaptureEvent::PermissionDenied {channel}));
+                    if let Err(error) = &result
+                        && access_denied(error)
+                    {
+                        send(
+                            sender,
+                            stop,
+                            CaptureMessage::Event(CaptureEvent::PermissionDenied { channel }),
+                        );
+                        return result.context(crate::source::PermissionDenied);
                     }
                     if stop.load(Ordering::Relaxed) {
                         Ok(())
@@ -177,6 +185,26 @@ impl AudioSource for LiveSource {
     fn stop(&mut self) -> Result<()> {
         self.task.stop()
     }
+}
+
+fn access_denied(error: &anyhow::Error) -> bool {
+    let windows_error = match error.downcast_ref::<wasapi::WasapiError>() {
+        Some(wasapi::WasapiError::Windows(error)) => Some(error),
+        _ => error.downcast_ref::<windows::core::Error>(),
+    };
+    windows_error.is_some_and(|error| error.code().0 == 0x80070005u32 as i32)
+}
+
+#[cfg(test)]
+#[test]
+fn permission_denial_survives_capture_context() {
+    let denied =
+        || windows::core::Error::from_hresult(windows::core::HRESULT(0x80070005u32 as i32));
+    assert!(access_denied(&anyhow::Error::new(denied())));
+    assert!(access_denied(
+        &anyhow::Error::new(wasapi::WasapiError::Windows(denied())).context("open microphone")
+    ));
+    assert!(!access_denied(&anyhow::anyhow!("device disconnected")));
 }
 
 struct Clock {
@@ -331,6 +359,21 @@ impl Stream {
         }))
     }
 
+    fn finish(&mut self, channel: Channel, sender: &SyncSender<CaptureMessage>) -> Result<()> {
+        let samples = self.normalizer.finish()?;
+        if let Some(anchor) = self.anchor
+            && !samples.is_empty()
+        {
+            // stop() joins the source before draining the bounded channel.
+            let _ = sender.try_send(CaptureMessage::Frame(AudioFrame {
+                channel,
+                captured_at: anchor + sample_offset(self.position),
+                samples,
+            }));
+        }
+        Ok(())
+    }
+
     fn drain(
         &mut self,
         channel: Channel,
@@ -413,14 +456,14 @@ fn capture_mic(
     let id = device.get_id()?;
     let mut stream = Stream::endpoint(&device).context("open microphone")?;
     let mut checked = Instant::now();
-    while !stop.load(Ordering::Relaxed) {
+    'capture: while !stop.load(Ordering::Relaxed) {
         let frames = stream.drain(Channel::Mic, clock, sender, stop)?;
         if !frames.is_empty() {
             healthy();
         }
         for frame in frames {
             if !send(sender, stop, CaptureMessage::Frame(frame)) {
-                return Ok(());
+                break 'capture;
             }
         }
         if checked.elapsed() >= Duration::from_secs(1) {
@@ -431,7 +474,7 @@ fn capture_mic(
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    Ok(())
+    stream.finish(Channel::Mic, sender)
 }
 
 fn capture_system(
@@ -468,7 +511,7 @@ fn capture_system(
     let mut checked = Instant::now();
     let started = Instant::now();
     let mut buffer = LoopbackBuffer::new(options.silence_timeout);
-    while !stop.load(Ordering::Relaxed) {
+    'capture: while !stop.load(Ordering::Relaxed) {
         let endpoint_frames = endpoint.drain(Channel::System, clock, sender, stop)?;
         healthy();
         let mut process_frames = Vec::new();
@@ -505,7 +548,7 @@ fn capture_system(
         );
         for frame in frames {
             if !send(sender, stop, CaptureMessage::Frame(frame)) {
-                return Ok(());
+                break 'capture;
             }
         }
         if checked.elapsed() >= Duration::from_secs(1) {
@@ -520,7 +563,11 @@ fn capture_system(
         // timeline to the explicit stop even when its bounded queue is full.
         let _ = sender.try_send(CaptureMessage::Frame(tail));
     }
-    Ok(())
+    // Only flush the selected source. The monitored endpoint may contain unrelated audio.
+    process
+        .as_mut()
+        .unwrap_or(&mut endpoint)
+        .finish(Channel::System, sender)
 }
 
 fn fallback(

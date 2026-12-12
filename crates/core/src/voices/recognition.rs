@@ -88,6 +88,8 @@ impl VoiceLibrary {
             transcript
                 .speaker_suggestions
                 .insert(speaker.clone(), voice.name.clone());
+            // Old transcripts could store a suggested voice as a confirmed link.
+            transcript.speaker_voice_ids.remove(speaker);
             let Some(id) = &voice.id else {
                 continue;
             };
@@ -97,7 +99,6 @@ impl VoiceLibrary {
                 && !transcript.voice_rejected.contains(speaker)
                 && used.insert(id.clone())
             {
-                transcript.speaker_voice_ids.remove(speaker);
                 transcript.speaker_suggestions.remove(speaker);
                 transcript.voice_recognitions.insert(
                     speaker.clone(),
@@ -107,10 +108,6 @@ impl VoiceLibrary {
                         similarity_milli: (score * 1000.0).round().clamp(0.0, 1000.0) as u16,
                     },
                 );
-            } else if !transcript.voice_rejected.contains(speaker) {
-                transcript
-                    .speaker_voice_ids
-                    .insert(speaker.clone(), id.clone());
             }
         }
     }
@@ -273,6 +270,7 @@ mod tests {
         assert_eq!(t.speaker_name("s2"), "Анна Петрова");
         assert!(!t.speaker_names.contains_key("s1"));
         assert!(t.speaker_suggestions.contains_key("s1"));
+        assert!(!t.speaker_voice_ids.contains_key("s1"));
         assert!(!t.speaker_names.contains_key("me"));
         assert_eq!(t.voice_recognitions.len(), 1);
         let _ = t.reject_voice("s2");
@@ -291,6 +289,7 @@ mod tests {
         bank.recognize(&mut t, &BTreeMap::from([("s1".into(), weak)]), true);
         assert!(!t.speaker_names.contains_key("s1"));
         assert!(t.speaker_suggestions.contains_key("s1"));
+        assert!(!t.speaker_voice_ids.contains_key("s1"));
         t.rename_speaker("s1", "Oleg Sidorov");
         t.ktalk_sources.insert("s2".into(), "recording".into());
         t.speaker_names.insert("s2".into(), "Участник Толка".into());
@@ -323,6 +322,7 @@ mod tests {
             false,
         );
         assert!(t.speaker_names.is_empty());
+        assert!(t.speaker_voice_ids.is_empty());
         bank.recognize(
             &mut t,
             &BTreeMap::from([("s1".into(), vec![1.0, 0.0])]),

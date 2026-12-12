@@ -32,27 +32,32 @@ pub fn init() -> io::Result<()> {
     let _ = LOG.set(Mutex::new(RollingLog { path, limit: LIMIT }));
     event(concat!("app start version=", env!("CARGO_PKG_VERSION")));
     std::panic::set_hook(Box::new(|info| {
-        // Payloads may contain transcript text or credentials from a dependency.
-        event(&format!(
-            "panic {}",
-            redact(
-                info.payload()
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .unwrap_or("panic")
-            )
-        ));
-        if let Some(location) = info.location() {
-            event(&format!(
-                "panic location {}:{}",
-                location.file(),
-                location.line()
+        // The panicking thread may already own LOG. Still write the crash flag.
+        if let Some(log) = LOG.get()
+            && let Ok(mut log) = log.try_lock()
+        {
+            // Payloads may contain transcript text or credentials from a dependency.
+            let _ = log.write(&format!(
+                "panic {}",
+                redact(
+                    info.payload()
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .unwrap_or("panic")
+                )
+            ));
+            if let Some(location) = info.location() {
+                let _ = log.write(&format!(
+                    "panic location {}:{}",
+                    location.file(),
+                    location.line()
+                ));
+            }
+            let _ = log.write(&format!(
+                "backtrace {}",
+                std::backtrace::Backtrace::force_capture()
             ));
         }
-        event(&format!(
-            "backtrace {}",
-            std::backtrace::Backtrace::force_capture()
-        ));
         if let Some(path) = directory() {
             let _ = fs::write(path.join("crash.flag"), b"panic");
         }
@@ -175,6 +180,40 @@ pub fn is_log(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn panic_while_logging_still_sets_the_crash_flag() {
+        // Use an isolated process: the hook and log are both global.
+        const CHILD: &str = "NOTETAKER_TEST_PANIC_HOOK";
+        if std::env::var_os(CHILD).is_some() {
+            init().unwrap();
+            let _guard = LOG.get().unwrap().lock().unwrap();
+            assert!(std::panic::catch_unwind(|| panic!("private")).is_err());
+            assert!(previous_crash());
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("panic_while_logging_still_sets_the_crash_flag")
+            .env(CHILD, "1")
+            .env("XDG_DATA_HOME", root.path())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("panic hook blocked on LOG");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn arbitrary_stderr_never_leaks_content() {
         for text in [

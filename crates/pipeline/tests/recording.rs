@@ -129,12 +129,12 @@ fn start(
         Box::new(FileSource::new(
             dir.join("mic.wav"),
             Channel::Mic,
-            PlaybackPace::Accelerated,
+            PlaybackPace::Realtime,
         )),
         Box::new(FileSource::new(
             dir.join("system.wav"),
             Channel::System,
-            PlaybackPace::Accelerated,
+            PlaybackPace::Realtime,
         )),
     ];
     let stats = Arc::new(Mutex::new(Stats::default()));
@@ -200,7 +200,7 @@ fn two_tracks_are_padded_chunks_are_contiguous_and_live_and_final_are_sorted() {
     assert!(!meeting.path().join("audio/.work").exists());
     assert!(meeting.mic_audio_path().is_file() && meeting.system_audio_path().is_file());
     let stats = stats.lock().unwrap();
-    assert_eq!(stats.starts, 1);
+    assert_eq!(stats.starts, 2);
     for channel in [Channel::Mic, Channel::System] {
         let mut end = 0;
         for call in stats
@@ -211,10 +211,8 @@ fn two_tracks_are_padded_chunks_are_contiguous_and_live_and_final_are_sorted() {
             assert_eq!(call.offset, end / 16);
             end += call.len as u64;
         }
-        assert_eq!(
-            end, 6400,
-            "no omitted/duplicated samples, including shorter track's silence"
-        );
+        // Stop discards queued live requests and pads only the final tracks.
+        assert!(end > 0 && end <= if channel == Channel::Mic { 6400 } else { 3200 });
         let final_call = stats
             .calls
             .iter()
@@ -339,7 +337,7 @@ fn crashed_worker_restarts_once_and_recording_survives() {
         1
     );
     session.wait().unwrap();
-    assert_eq!(stats.lock().unwrap().starts, 2);
+    assert_eq!(stats.lock().unwrap().starts, 3);
 }
 
 #[test]
@@ -349,25 +347,60 @@ fn separate_crashes_each_get_one_restart() {
     let (session, stats) = start(dir.path(), config(), vec![1, 3], None);
     drain(&session);
     session.wait().unwrap();
-    assert_eq!(stats.lock().unwrap().starts, 3);
+    assert_eq!(stats.lock().unwrap().starts, 4);
 }
 
 #[test]
-fn second_crash_does_not_restart_and_preserves_audio_and_work_for_recovery() {
+fn exhausted_live_retries_do_not_consume_the_final_retry_budget() {
     let dir = tempfile::tempdir().unwrap();
-    let (session, stats) = start(dir.path(), config(), vec![1, 2], None);
-    let meeting = session.meeting().clone();
+    // Two live failures, followed by a final failure and successful retry.
+    let (session, stats) = start(dir.path(), config(), vec![1, 2, 3], None);
     let events = drain(&session);
     assert!(
-        !events
+        events
             .iter()
-            .any(|e| matches!(e, PipelineEvent::Finished { .. }))
+            .any(|e| matches!(e, PipelineEvent::LiveDisabled))
     );
+    let meeting = session.wait().unwrap();
+    let stats = stats.lock().unwrap();
+    assert_eq!(stats.starts, 4);
+    assert_eq!(stats.calls.len(), 2);
+    assert!(stats.calls.iter().all(|c| c.final_pass));
+    assert_eq!(meeting.read_transcript().unwrap().segments.len(), 4);
+}
+
+#[test]
+fn failed_final_keeps_recovery_audio_but_drops_scratch_even_with_zero_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config.max_live_lag = Duration::ZERO;
+    config.retention = Some(Duration::ZERO);
+    let (release, gate) = mpsc::channel();
+    let (session, stats) = start(dir.path(), config, vec![1, 2], Some(gate));
+    let meeting = session.meeting().clone();
+    loop {
+        if matches!(
+            session
+                .events()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap(),
+            PipelineEvent::FinalPassProgress { completed: 0, .. }
+        ) {
+            break;
+        }
+    }
+    let library = Library::open(dir.path().join("library")).unwrap();
+    assert!(meeting.read_meta().unwrap().audio_expires_at.is_none());
+    assert!(library.sweep_audio(Utc::now()).unwrap().is_empty());
+    assert!(meeting.path().join("audio/.work/mic.wav").is_file());
+    release.send(()).unwrap();
     assert!(session.wait().is_err());
     assert_eq!(stats.lock().unwrap().starts, 2);
-    assert!(meeting.mic_audio_path().is_file());
-    assert!(meeting.path().join("audio/.work/mic.wav").is_file());
     assert!(meeting.read_meta().unwrap().ended_at.is_some());
+    assert!(meeting.read_meta().unwrap().audio_expires_at.is_none());
+    assert!(library.sweep_audio(Utc::now()).unwrap().is_empty());
+    assert!(meeting.mic_audio_path().is_file() && meeting.system_audio_path().is_file());
+    assert!(!meeting.path().join("audio/.work").exists());
 }
 
 #[test]
@@ -891,6 +924,8 @@ fn failed_import_does_not_publish_a_final_transcript_and_keeps_audio() {
     assert!(session.wait().is_err());
     assert!(meeting.read_transcript().unwrap().segments.is_empty());
     assert!(meeting.system_audio_path().is_file());
+    assert!(meeting.read_meta().unwrap().audio_expires_at.is_none());
+    assert!(!meeting.path().join("audio/.work").exists());
 }
 
 #[test]
@@ -1021,4 +1056,186 @@ fn final_pass_runs_after_metadata_lock_exceeds_normal_timeout() {
             .iter()
             .any(|e| matches!(e, PipelineEvent::Finished { .. }))
     );
+}
+
+#[test]
+fn pause_resume_freezes_silence_and_compresses_both_tracks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config.auto_stop_after_silence = Some(Duration::from_millis(400));
+    let stats = Arc::new(Mutex::new(Stats::default()));
+    let session = RecordingSession::start_with_asr(
+        Library::open(dir.path()).unwrap(),
+        MeetingMeta::new("Pause", Utc::now()),
+        [
+            Box::new(QuietSource::new(Channel::Mic, true)),
+            Box::new(QuietSource::new(Channel::System, true)),
+        ],
+        Fake {
+            stats: stats.clone(),
+            crashes: vec![],
+            gate: None,
+        },
+        config,
+    )
+    .unwrap();
+    let pause = session.pause_handle();
+    while !matches!(
+        session
+            .events()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap(),
+        PipelineEvent::LiveSegments(_)
+    ) {}
+    session.pause();
+    pause.pause();
+    assert!(session.is_paused());
+    std::thread::sleep(Duration::from_millis(650));
+    assert!(!session.events().try_iter().any(|e| matches!(
+        e,
+        PipelineEvent::AutoStopped | PipelineEvent::Finished { .. }
+    )));
+    pause.resume();
+    session.resume();
+    assert!(!pause.is_paused());
+    let events = drain(&session);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, PipelineEvent::AutoStopped))
+            .count(),
+        1
+    );
+    let meeting = session.wait().unwrap();
+    let stats = stats.lock().unwrap();
+    let lengths: Vec<_> = stats
+        .calls
+        .iter()
+        .filter(|c| c.final_pass)
+        .map(|c| c.len)
+        .collect();
+    assert_eq!(lengths.len(), 2);
+    assert_eq!(lengths[0], lengths[1]);
+    assert!((6400..11200).contains(&lengths[0]), "{lengths:?}");
+    assert!(
+        meeting
+            .read_transcript()
+            .unwrap()
+            .segments
+            .iter()
+            .all(|s| s.end_ms < 700)
+    );
+}
+
+#[test]
+fn recovering_one_channel_keeps_the_other_transcript_even_if_it_sounds_like_echo() {
+    for (recorded, missing) in [
+        (Channel::Mic, notetaker_core::Channel::System),
+        (Channel::System, notetaker_core::Channel::Mic),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let meeting = library
+            .create_meeting(MeetingMeta::new("Recovery", Utc::now()))
+            .unwrap();
+        let path = match recorded {
+            Channel::Mic => meeting.mic_audio_path(),
+            Channel::System => meeting.system_audio_path(),
+        };
+        let mut audio = notetaker_capture::TrackWriter::create(path).unwrap();
+        audio.write_samples(&[0.1; 3200]).unwrap();
+        audio.finish().unwrap();
+        let keep = notetaker_core::Segment {
+            id: meeting.read_meta().unwrap().id,
+            speaker: notetaker_core::SpeakerId("s1".into()),
+            channel: missing,
+            start_ms: 10,
+            end_ms: 150,
+            // Exact match for the system fake's two segments. Rebuilding only
+            // the system track must not echo-filter the retained mic.
+            text: "System first System second".into(),
+            source: Source::Final,
+            edited: false,
+            lang: None,
+        };
+        meeting
+            .update_transcript(|t| {
+                t.segments.push(keep.clone());
+                t.rename_speaker("s1", "Known speaker");
+            })
+            .unwrap();
+        let session = RecordingSession::retranscribe_with_asr(
+            meeting.clone(),
+            Fake {
+                stats: Arc::default(),
+                crashes: vec![],
+                gate: None,
+            },
+            config(),
+        )
+        .unwrap();
+        session.wait().unwrap();
+        let t = meeting.read_transcript().unwrap();
+        assert_eq!(t.segments.len(), 3);
+        assert!(t.segments.contains(&keep));
+        assert_eq!(t.speaker_name("s1"), "Known speaker");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stopping_import_and_recovery_interrupts_a_worker_blocked_before_ready() {
+    use notetaker_pipeline::{AsrConfig, WorkerAsr};
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let library = Library::open(root.path().join("library")).unwrap();
+    let input = root.path().join("input.wav");
+    wav(&input, 3200);
+    let mut asr = AsrConfig::new("auto").unwrap();
+    asr.provider = notetaker_asr_proto::Provider::Cpu;
+    asr.timeout = Duration::from_secs(12);
+    asr.binary = root.path().join("worker");
+    std::fs::write(
+        &asr.binary,
+        "#!/bin/sh\ntouch \"$0.started\"\nexec sleep 15\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&asr.binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let started = root.path().join("worker.started");
+    let mut previous = None;
+    for _ in 0..2 {
+        let session = match previous.take() {
+            None => RecordingSession::import(
+                library.clone(),
+                &input,
+                notetaker_core::Mode::Local,
+                asr.clone(),
+                config(),
+            )
+            .unwrap(),
+            Some(meeting) => RecordingSession::retranscribe_with_asr(
+                meeting,
+                WorkerAsr::new(asr.clone()),
+                config(),
+            )
+            .unwrap(),
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !started.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not launch"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::remove_file(&started).unwrap();
+        let meeting = session.meeting().clone();
+        let now = std::time::Instant::now();
+        session.stop();
+        assert!(session.wait().is_err());
+        assert!(now.elapsed() < Duration::from_secs(3));
+        assert!(meeting.system_audio_path().exists());
+        assert!(!meeting.path().join("audio/.work").exists());
+        previous = Some(meeting);
+    }
 }

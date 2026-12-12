@@ -64,7 +64,8 @@ impl AsrCalibration {
 
     pub(crate) fn cached(&self) -> Option<bool> {
         let result: Measurement = serde_json::from_slice(&fs::read(&self.cache).ok()?).ok()?;
-        (result.key == self.key).then(|| result.cpu.is_some_and(|cpu| gpu_wins(cpu, result.gpu)))
+        let cpu = result.cpu?;
+        (result.key == self.key).then(|| gpu_wins(cpu, result.gpu))
     }
 
     pub fn needs_measurement(&self) -> bool {
@@ -103,19 +104,16 @@ impl AsrCalibration {
             worker.shutdown()?;
             Ok(timing)
         };
-        let cpu = measure(&config.binary, Provider::Cpu).ok();
+        let cpu = measure(&config.binary, Provider::Cpu);
         if cancel.is_cancelled() {
             return Ok(());
         }
-        let gpu = cpu.and_then(|_| measure(&self.binary, self.provider).ok());
+        let cpu = cpu.context("CPU calibration failed")?;
+        let gpu = measure(&self.binary, self.provider).ok();
         if cancel.is_cancelled() {
             return Ok(());
         }
-        let winner = if cpu.is_some_and(|cpu| gpu_wins(cpu, gpu)) {
-            "gpu"
-        } else {
-            "cpu"
-        };
+        let winner = if gpu_wins(cpu, gpu) { "gpu" } else { "cpu" };
         let format_times = |label, timing: Option<AsrTiming>| {
             timing.map_or_else(
                 || format!("{label}_load_us=unavailable {label}_run_us=unavailable"),
@@ -132,13 +130,13 @@ impl AsrCalibration {
             self.key.model_id,
             self.provider,
             self.key.ort_version,
-            format_times("cpu", cpu),
+            format_times("cpu", Some(cpu)),
             format_times("gpu", gpu),
         );
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         file.write_all(&serde_json::to_vec(&Measurement {
             key: self.key,
-            cpu,
+            cpu: Some(cpu),
             gpu,
         })?)?;
         file.as_file().sync_all()?;
@@ -212,6 +210,30 @@ read -r shutdown"#
         }
         assert_eq!(launches.get(), 2);
         assert_eq!(calibration().cached(), Some(false));
+    }
+
+    #[test]
+    fn cpu_failure_is_not_cached_and_legacy_failures_are_retried() {
+        let root = tempfile::tempdir().unwrap();
+        let config = AsrConfig::new("auto").unwrap();
+        let calibration = || AsrCalibration::new(root.path(), "auto", "gpu".into(), Provider::Cuda);
+        let cancel = CancellationHandle::default();
+        assert!(
+            calibration()
+                .run(&config, root.path(), &cancel, |_| Command::new(
+                    root.path().join("missing")
+                ))
+                .is_err()
+        );
+        let c = calibration();
+        assert!(!c.cache.exists());
+        let failure = Measurement {
+            key: c.key.clone(),
+            cpu: None,
+            gpu: None,
+        };
+        fs::write(&c.cache, serde_json::to_vec(&failure).unwrap()).unwrap();
+        assert!(c.needs_measurement());
     }
 
     #[test]

@@ -19,7 +19,7 @@ pub struct Config {
     pub providers: Vec<ProviderConfig>,
     #[serde(default)]
     pub scenarios: Scenarios,
-    /// Opt-in remote embeddings for Hybrid sources only. Empty disables HTTP.
+    /// Opt-in HTTP embeddings. Only loopback providers can index Local sources.
     #[serde(default)]
     pub embeddings: ModelChoice,
 }
@@ -186,7 +186,7 @@ impl Config {
         } else {
             self.select(mode, Some(&choice.provider))?.clone()
         };
-        if !choice.model.trim().is_empty() {
+        if !(mode == Mode::Local && choice.provider.is_empty()) && !choice.model.trim().is_empty() {
             provider.model = choice.model.clone();
         }
         provider.validate(mode)?;
@@ -281,6 +281,15 @@ mod scenario_tests {
     #[test]
     fn scenarios_inherit_defaults_override_models_and_fall_back_for_local() {
         let base = "[defaults]\nlocal='local'\nhybrid='cloud'\n[[providers]]\nid='local'\nkind='openai'\nbase_url='http://localhost:11434/v1'\nmodel='local-model'\n[[providers]]\nid='cloud'\nkind='openai'\nbase_url='https://example.invalid/v1'\nmodel='default-cloud'\n";
+        let inherited =
+            Config::parse(&format!("{base}\n[scenarios.chat]\nmodel='cloud-only'")).unwrap();
+        assert_eq!(
+            inherited
+                .select_scenario(Mode::Local, Scenario::Chat, None)
+                .unwrap()
+                .model,
+            "local-model"
+        );
         let config = Config::parse(base).unwrap();
         assert_eq!(
             config

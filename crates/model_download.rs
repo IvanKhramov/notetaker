@@ -24,6 +24,51 @@ pub fn staging(root: &Path, id: &str) -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
+/// A pre-existing partial can still have a writable handle in an older worker.
+/// Isolate that inode. A newly created file can be linked with no second copy.
+pub fn stage_verified(partial: &Path, dest: &Path, preexisting: bool) -> Result<()> {
+    if preexisting || fs::hard_link(partial, dest).is_err() {
+        fs::copy(partial, dest)?;
+        fs::OpenOptions::new().write(true).open(dest)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Call under the model lock. Recover a crash between the two renames and
+/// restore the previous installation if publishing the staged directory fails.
+pub fn install(staged: &Path, target: &Path) -> Result<()> {
+    let old = target.with_added_extension("old");
+    if old.exists() {
+        if target.exists() {
+            fs::remove_dir_all(&old)?;
+        } else {
+            fs::rename(&old, target)?;
+        }
+    }
+    let replace = target.exists();
+    if replace {
+        fs::rename(target, &old)?;
+    }
+    if let Err(error) = fs::rename(staged, target) {
+        if replace {
+            fs::rename(&old, target).context("Не удалось восстановить предыдущую модель")?;
+        }
+        return Err(error.into());
+    }
+    if replace {
+        fs::remove_dir_all(old)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Interrupted;
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Загрузка прервана")
+    }
+}
+
 /// Retain the partial file on transport failure. Only append a validated 206 range.
 pub fn download(url: &str, path: &Path, size: u64, id: &str, stall: Duration) -> Result<()> {
     let mut file = OpenOptions::new()
@@ -32,27 +77,69 @@ pub fn download(url: &str, path: &Path, size: u64, id: &str, stall: Duration) ->
         .read(true)
         .write(true)
         .open(path)?;
-    let mut received = file.metadata()?.len();
-    ensure!(
-        received <= size,
-        "Частичный файл превышает размер модели: {}",
-        path.display()
-    );
-    eprintln!("NOTETAKER_DOWNLOAD {id} {received} {size}");
-    if received == size {
-        return Ok(());
+    if file.metadata()?.len() > size {
+        file.set_len(0)?;
     }
-    // The blocking client applies this timeout separately to send and each Read.
-    // An async read_timeout body requires a Tokio reactor while being polled.
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(30))
         .timeout(stall)
         .build()?;
-    let mut request = client.get(url);
-    if received > 0 {
-        request = request.header(reqwest::header::RANGE, format!("bytes={received}-"));
+    let mut reset = false;
+    let mut retries = 0;
+    let mut first_error = None;
+    loop {
+        let received = file.metadata()?.len();
+        eprintln!("NOTETAKER_DOWNLOAD {id} {received} {size}");
+        if received == size {
+            return Ok(());
+        }
+        let mut request = client.get(url);
+        if received > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={received}-"));
+        }
+        let result = match request.send().and_then(|r| r.error_for_status()) {
+            Ok(response) => receive(response, &mut file, received, size, id, stall),
+            Err(error)
+                if error.status() == Some(reqwest::StatusCode::RANGE_NOT_SATISFIABLE)
+                    && received > 0
+                    && !reset =>
+            {
+                file.set_len(0)?;
+                reset = true;
+                continue;
+            }
+            Err(error)
+                if error.status().is_some_and(|status| {
+                    status.is_server_error() || status.as_u16() == 429 || status.as_u16() == 408
+                }) || error.is_timeout()
+                    || error.is_connect()
+                    || (error.is_request() && error.status().is_none()) =>
+            {
+                Err(anyhow::Error::new(error).context(Interrupted))
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let Err(error) = result else { return Ok(()) };
+        if !error.is::<Interrupted>() {
+            return Err(error);
+        }
+        if retries == 3 {
+            return Err(first_error.unwrap_or(error));
+        }
+        first_error.get_or_insert(error);
+        std::thread::sleep(Duration::from_millis(250 << retries));
+        retries += 1;
     }
-    let mut response = request.send()?.error_for_status()?;
+}
+
+fn receive(
+    mut response: reqwest::blocking::Response,
+    file: &mut fs::File,
+    mut received: u64,
+    size: u64,
+    id: &str,
+    stall: Duration,
+) -> Result<()> {
     if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         let range = response
             .headers()
@@ -78,21 +165,27 @@ pub fn download(url: &str, path: &Path, size: u64, id: &str, stall: Duration) ->
     let mut buffer = [0u8; 65536];
     let mut last = Instant::now();
     loop {
-        let n = response.read(&mut buffer).map_err(|error| {
-            let timeout = error.kind() == std::io::ErrorKind::TimedOut
-                || error
-                    .get_ref()
-                    .and_then(|e| e.downcast_ref::<reqwest::Error>())
-                    .is_some_and(reqwest::Error::is_timeout);
-            if timeout {
-                anyhow::anyhow!(
-                    "Загрузка остановилась: {} с без данных. Проверьте сеть. {error}",
-                    stall.as_secs()
-                )
-            } else {
-                anyhow::Error::new(error)
-            }
-        })?;
+        let n = response
+            .read(&mut buffer)
+            .map_err(|error| {
+                let timeout = error.kind() == std::io::ErrorKind::TimedOut
+                    || error
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<reqwest::Error>())
+                        .is_some_and(reqwest::Error::is_timeout);
+                if timeout {
+                    anyhow::anyhow!(
+                        "Загрузка остановилась: {} с без данных. Проверьте сеть. {error}",
+                        stall.as_secs()
+                    )
+                } else {
+                    anyhow::Error::new(error)
+                }
+            })
+            .map_err(|error| {
+                let message = error.to_string();
+                error.context(Interrupted).context(message)
+            })?;
         if n == 0 {
             break;
         }
@@ -105,10 +198,11 @@ pub fn download(url: &str, path: &Path, size: u64, id: &str, stall: Duration) ->
         }
     }
     file.sync_all()?;
-    ensure!(
-        received == size,
-        "Загрузка оборвалась: {received} из {size} байт; повтор продолжит файл"
-    );
+    if received != size {
+        return Err(
+            anyhow::anyhow!("Загрузка оборвалась: {received} из {size} байт").context(Interrupted),
+        );
+    }
     Ok(())
 }
 pub fn discard_corrupt(path: &Path) -> Result<()> {
@@ -176,6 +270,65 @@ mod tests {
         });
         (url, request, worker)
     }
+    #[test]
+    fn retries_and_resets_unsatisfiable_and_oversized_partials() {
+        for initial in [b"ab".as_slice(), b"abcdefg"] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("model.part");
+            fs::write(&path, initial).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/model", listener.local_addr().unwrap());
+            let worker = thread::spawn(move || {
+                let mut responses = vec!["429 Rate Limited", "503 Unavailable", "200 OK"];
+                if initial.len() == 2 {
+                    responses.insert(0, "416 Unsatisfiable");
+                }
+                for status in responses {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut request = vec![];
+                    let mut byte = [0];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        stream.read_exact(&mut byte).unwrap();
+                        request.push(byte[0]);
+                    }
+                    assert_eq!(
+                        String::from_utf8(request)
+                            .unwrap()
+                            .to_lowercase()
+                            .contains("range: bytes=2-"),
+                        status.starts_with("416")
+                    );
+                    let body = if status.starts_with("200") {
+                        "abcdef"
+                    } else {
+                        ""
+                    };
+                    write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                }
+            });
+            download(&url, &path, 6, "test", Duration::from_secs(2)).unwrap();
+            worker.join().unwrap();
+            assert_eq!(fs::read(path).unwrap(), b"abcdef");
+        }
+    }
+
+    #[test]
+    fn directory_install_rolls_back_then_replaces_old_files() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("model.1");
+        let stage = root.path().join("stage");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("before"), b"old").unwrap();
+        assert!(install(&stage, &dest).is_err());
+        assert!(dest.join("before").is_file());
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("after"), b"new").unwrap();
+        install(&stage, &dest).unwrap();
+        assert!(!dest.join("before").exists());
+        assert!(!dest.with_added_extension("old").exists());
+        assert!(dest.join("after").is_file());
+    }
+
     #[test]
     fn honors_range_and_keeps_exact_prefix() {
         let root = tempfile::tempdir().unwrap();

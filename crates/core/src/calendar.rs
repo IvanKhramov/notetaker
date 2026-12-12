@@ -69,7 +69,8 @@ pub fn link_meeting(meta: &mut crate::MeetingMeta, event: &CalendarEvent, typed_
 #[error("Некорректный или неподдерживаемый календарь ICS: {0}")]
 pub struct CalendarError(&'static str);
 type Result<T> = std::result::Result<T, CalendarError>;
-type Expansion = (Vec<CalendarEvent>, Option<(String, DateTime<Utc>)>);
+type Occurrence = (String, DateTime<Utc>);
+type Expansion = (Vec<CalendarEvent>, Option<Occurrence>);
 
 #[derive(Clone)]
 struct Property {
@@ -103,11 +104,7 @@ fn property(line: &str) -> Result<Property> {
         let (key, value) = field.split_once('=').ok_or(CalendarError("параметр"))?;
         params.insert(
             key.to_ascii_uppercase(),
-            value
-                .trim_matches('"')
-                .replace("^n", "\n")
-                .replace("^'", "\"")
-                .replace("^^", "^"),
+            unescape_parameter(value.trim_matches('"')),
         );
     }
     Ok(Property {
@@ -116,6 +113,28 @@ fn property(line: &str) -> Result<Property> {
         value: value.into(),
     })
 }
+fn unescape_parameter(value: &str) -> String {
+    let mut chars = value.chars().peekable();
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '^' {
+            match chars.peek() {
+                Some('n' | 'N') => out.push('\n'),
+                Some('\'') => out.push('"'),
+                Some('^') => out.push('^'),
+                _ => {
+                    out.push(ch);
+                    continue;
+                }
+            }
+            chars.next();
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn unescape(text: &str) -> String {
     let mut chars = text.chars();
     let mut out = String::new();
@@ -136,15 +155,151 @@ fn unescape(text: &str) -> String {
 /// IANA TZIDs plus common Outlook Windows IDs. Unknown zones fail explicitly.
 pub fn timezone(id: &str) -> Result<Tz> {
     let id = match id {
-        "Russian Standard Time" => "Europe/Moscow",
-        "GMT Standard Time" => "Europe/London",
-        "W. Europe Standard Time" => "Europe/Berlin",
-        "Romance Standard Time" => "Europe/Paris",
-        "Eastern Standard Time" => "America/New_York",
+        // CLDR supplemental/windowsZones.xml, global defaults (territory 001),
+        // plus the Samara alias used by some Outlook exporters.
+        "AUS Central Standard Time" => "Australia/Darwin",
+        "AUS Eastern Standard Time" => "Australia/Sydney",
+        "Afghanistan Standard Time" => "Asia/Kabul",
+        "Alaskan Standard Time" => "America/Anchorage",
+        "Alberta Standard Time" => "America/Edmonton",
+        "Aleutian Standard Time" => "America/Adak",
+        "Altai Standard Time" => "Asia/Barnaul",
+        "Arab Standard Time" => "Asia/Riyadh",
+        "Arabian Standard Time" => "Asia/Dubai",
+        "Arabic Standard Time" => "Asia/Baghdad",
+        "Argentina Standard Time" => "America/Buenos_Aires",
+        "Astrakhan Standard Time" => "Europe/Astrakhan",
+        "Atlantic Standard Time" => "America/Halifax",
+        "Aus Central W. Standard Time" => "Australia/Eucla",
+        "Azerbaijan Standard Time" => "Asia/Baku",
+        "Azores Standard Time" => "Atlantic/Azores",
+        "Bahia Standard Time" => "America/Bahia",
+        "Bangladesh Standard Time" => "Asia/Dhaka",
+        "Belarus Standard Time" => "Europe/Minsk",
+        "Bougainville Standard Time" => "Pacific/Bougainville",
+        "British Columbia Standard Time" => "America/Vancouver",
+        "Canada Central Standard Time" => "America/Regina",
+        "Cape Verde Standard Time" => "Atlantic/Cape_Verde",
+        "Caucasus Standard Time" => "Asia/Yerevan",
+        "Cen. Australia Standard Time" => "Australia/Adelaide",
+        "Central America Standard Time" => "America/Guatemala",
+        "Central Asia Standard Time" => "Asia/Bishkek",
+        "Central Brazilian Standard Time" => "America/Cuiaba",
+        "Central Europe Standard Time" => "Europe/Budapest",
+        "Central European Standard Time" => "Europe/Warsaw",
+        "Central Pacific Standard Time" => "Pacific/Guadalcanal",
         "Central Standard Time" => "America/Chicago",
+        "Central Standard Time (Mexico)" => "America/Mexico_City",
+        "Chatham Islands Standard Time" => "Pacific/Chatham",
+        "China Standard Time" => "Asia/Shanghai",
+        "Cuba Standard Time" => "America/Havana",
+        "Dateline Standard Time" => "Etc/GMT+12",
+        "E. Africa Standard Time" => "Africa/Nairobi",
+        "E. Australia Standard Time" => "Australia/Brisbane",
+        "E. Europe Standard Time" => "Europe/Chisinau",
+        "E. South America Standard Time" => "America/Sao_Paulo",
+        "Easter Island Standard Time" => "Pacific/Easter",
+        "Eastern Standard Time" => "America/New_York",
+        "Eastern Standard Time (Mexico)" => "America/Cancun",
+        "Egypt Standard Time" => "Africa/Cairo",
+        "Ekaterinburg Standard Time" => "Asia/Yekaterinburg",
+        "FLE Standard Time" => "Europe/Kiev",
+        "Fiji Standard Time" => "Pacific/Fiji",
+        "GMT Standard Time" => "Europe/London",
+        "GTB Standard Time" => "Europe/Bucharest",
+        "Georgian Standard Time" => "Asia/Tbilisi",
+        "Greenland Standard Time" => "America/Godthab",
+        "Greenwich Standard Time" => "Atlantic/Reykjavik",
+        "Haiti Standard Time" => "America/Port-au-Prince",
+        "Hawaiian Standard Time" => "Pacific/Honolulu",
+        "India Standard Time" => "Asia/Calcutta",
+        "Iran Standard Time" => "Asia/Tehran",
+        "Israel Standard Time" => "Asia/Jerusalem",
+        "Jordan Standard Time" => "Asia/Amman",
+        "Kaliningrad Standard Time" => "Europe/Kaliningrad",
+        "Korea Standard Time" => "Asia/Seoul",
+        "Libya Standard Time" => "Africa/Tripoli",
+        "Line Islands Standard Time" => "Pacific/Kiritimati",
+        "Lord Howe Standard Time" => "Australia/Lord_Howe",
+        "Magadan Standard Time" => "Asia/Magadan",
+        "Magallanes Standard Time" => "America/Punta_Arenas",
+        "Manitoba Standard Time" => "America/Winnipeg",
+        "Marquesas Standard Time" => "Pacific/Marquesas",
+        "Mauritius Standard Time" => "Indian/Mauritius",
+        "Middle East Standard Time" => "Asia/Beirut",
+        "Montevideo Standard Time" => "America/Montevideo",
+        "Morocco Standard Time" => "Africa/Casablanca",
         "Mountain Standard Time" => "America/Denver",
+        "Mountain Standard Time (Mexico)" => "America/Mazatlan",
+        "Myanmar Standard Time" => "Asia/Rangoon",
+        "N. Central Asia Standard Time" => "Asia/Novosibirsk",
+        "Namibia Standard Time" => "Africa/Windhoek",
+        "Nepal Standard Time" => "Asia/Katmandu",
+        "New Zealand Standard Time" => "Pacific/Auckland",
+        "Newfoundland Standard Time" => "America/St_Johns",
+        "Norfolk Standard Time" => "Pacific/Norfolk",
+        "North Asia East Standard Time" => "Asia/Irkutsk",
+        "North Asia Standard Time" => "Asia/Krasnoyarsk",
+        "North Korea Standard Time" => "Asia/Pyongyang",
+        "Omsk Standard Time" => "Asia/Omsk",
+        "Pacific SA Standard Time" => "America/Santiago",
         "Pacific Standard Time" => "America/Los_Angeles",
+        "Pacific Standard Time (Mexico)" => "America/Tijuana",
+        "Pakistan Standard Time" => "Asia/Karachi",
+        "Paraguay Standard Time" => "America/Asuncion",
+        "Qyzylorda Standard Time" => "Asia/Qyzylorda",
+        "Romance Standard Time" => "Europe/Paris",
+        "Russia Time Zone 10" => "Asia/Srednekolymsk",
+        "Russia Time Zone 11" => "Asia/Kamchatka",
+        "Russia Time Zone 3" => "Europe/Samara",
+        "Russian Standard Time" => "Europe/Moscow",
+        "SA Eastern Standard Time" => "America/Cayenne",
+        "SA Pacific Standard Time" => "America/Bogota",
+        "SA Western Standard Time" => "America/La_Paz",
+        "SE Asia Standard Time" => "Asia/Bangkok",
+        "Saint Pierre Standard Time" => "America/Miquelon",
+        "Sakhalin Standard Time" => "Asia/Sakhalin",
+        "Samara Standard Time" => "Europe/Samara",
+        "Samoa Standard Time" => "Pacific/Apia",
+        "Sao Tome Standard Time" => "Africa/Sao_Tome",
+        "Saratov Standard Time" => "Europe/Saratov",
+        "Singapore Standard Time" => "Asia/Singapore",
+        "South Africa Standard Time" => "Africa/Johannesburg",
+        "South Sudan Standard Time" => "Africa/Juba",
+        "Sri Lanka Standard Time" => "Asia/Colombo",
+        "Sudan Standard Time" => "Africa/Khartoum",
+        "Syria Standard Time" => "Asia/Damascus",
+        "Taipei Standard Time" => "Asia/Taipei",
+        "Tasmania Standard Time" => "Australia/Hobart",
+        "Tocantins Standard Time" => "America/Araguaina",
+        "Tokyo Standard Time" => "Asia/Tokyo",
+        "Tomsk Standard Time" => "Asia/Tomsk",
+        "Tonga Standard Time" => "Pacific/Tongatapu",
+        "Transbaikal Standard Time" => "Asia/Chita",
+        "Turkey Standard Time" => "Europe/Istanbul",
+        "Turks And Caicos Standard Time" => "America/Grand_Turk",
+        "US Eastern Standard Time" => "America/Indianapolis",
+        "US Mountain Standard Time" => "America/Phoenix",
         "UTC" => "Etc/UTC",
+        "UTC+12" => "Etc/GMT-12",
+        "UTC+13" => "Etc/GMT-13",
+        "UTC-02" => "Etc/GMT+2",
+        "UTC-08" => "Etc/GMT+8",
+        "UTC-09" => "Etc/GMT+9",
+        "UTC-11" => "Etc/GMT+11",
+        "Ulaanbaatar Standard Time" => "Asia/Ulaanbaatar",
+        "Venezuela Standard Time" => "America/Caracas",
+        "Vladivostok Standard Time" => "Asia/Vladivostok",
+        "Volgograd Standard Time" => "Europe/Volgograd",
+        "W. Australia Standard Time" => "Australia/Perth",
+        "W. Central Africa Standard Time" => "Africa/Lagos",
+        "W. Europe Standard Time" => "Europe/Berlin",
+        "W. Mongolia Standard Time" => "Asia/Hovd",
+        "West Asia Standard Time" => "Asia/Tashkent",
+        "West Bank Standard Time" => "Asia/Hebron",
+        "West Pacific Standard Time" => "Pacific/Port_Moresby",
+        "Yakutsk Standard Time" => "Asia/Yakutsk",
+        "Yukon Standard Time" => "America/Whitehorse",
         other => other,
     };
     id.parse().map_err(|_| CalendarError("неизвестный TZID"))
@@ -168,7 +323,10 @@ fn wall_utc(zone: Tz, wall: NaiveDateTime) -> Result<DateTime<Utc>> {
         .ok_or(CalendarError("время попало в пропуск DST"))
 }
 fn date(value: &str, params: &BTreeMap<String, String>, fallback: Tz) -> Result<Date> {
-    let all_day = params.get("VALUE").is_some_and(|v| v == "DATE") || value.len() == 8;
+    let all_day = params
+        .get("VALUE")
+        .is_some_and(|v| v.eq_ignore_ascii_case("DATE"))
+        || value.len() == 8;
     let zone = if value.ends_with('Z') {
         chrono_tz::UTC
     } else {
@@ -452,13 +610,34 @@ pub fn parse_ics_report(
                     Err(error) => event_error = Some(error),
                 }
             }
-        } else if let Some(id) = line.strip_prefix("X-WR-TIMEZONE:") {
-            feed_zone = timezone(id);
+        } else if let Ok(p) = property(&line)
+            && p.name == "X-WR-TIMEZONE"
+        {
+            feed_zone = timezone(&p.value);
         }
     }
     if depth != 0 {
         components.push((props, Some(CalendarError("незавершённый VEVENT"))));
     }
+    // Detached instances can precede their master, or move outside this window.
+    let mut master_zones = BTreeMap::new();
+    for (props, error) in &components {
+        if error.is_some() || props.iter().any(|p| p.name == "RECURRENCE-ID") {
+            continue;
+        }
+        if let Some(uid) = props.iter().find(|p| p.name == "UID")
+            && let Ok(uid) = bounded_id(&uid.value)
+            && let Some(start) = props.iter().find(|p| p.name == "DTSTART")
+            && let Ok(start) = date(
+                &start.value,
+                &start.params,
+                *feed_zone.as_ref().unwrap_or(&fallback),
+            )
+        {
+            master_zones.insert(uid, start.zone);
+        }
+    }
+    let mut occurrences: BTreeMap<Occurrence, (bool, CalendarEvent)> = BTreeMap::new();
     let mut usage = FeedUsage::default();
     // Each component is transactional: failed expansion never leaves partial events.
     for detached in [false, true] {
@@ -471,11 +650,16 @@ pub fn parse_ics_report(
                 if let Some(error) = error {
                     return Err(CalendarError(error.0));
                 }
+                let master_zone = recurrence.and_then(|_| {
+                    let uid = props.iter().find(|p| p.name == "UID")?;
+                    master_zones.get(&bounded_id(&uid.value).ok()?).copied()
+                });
                 let zone = match &feed_zone {
                     Ok(zone) => *zone,
                     Err(error) => {
                         if props.iter().any(|p| {
-                            ["DTSTART", "RECURRENCE-ID"].contains(&p.name.as_str())
+                            (p.name == "DTSTART"
+                                || (p.name == "RECURRENCE-ID" && master_zone.is_none()))
                                 && !p.value.ends_with('Z')
                                 && !p.params.contains_key("TZID")
                         }) {
@@ -492,45 +676,43 @@ pub fn parse_ics_report(
                         .iter()
                         .find(|p| p.name == "UID")
                         .ok_or(CalendarError("нет UID"))?;
+                    let uid = bounded_id(&uid.value)?;
+                    let master_zone = master_zone.unwrap_or(zone);
                     Some((
-                        // The same cleaning as the event's own UID, or an
-                        // override would not find the occurrence it replaces.
-                        bounded_id(&uid.value)?,
-                        date(&recurrence.value, &recurrence.params, zone)?.utc()?,
+                        uid,
+                        date(&recurrence.value, &recurrence.params, master_zone)?.utc()?,
                     ))
                 } else {
                     None
                 };
                 let mut events = Vec::new();
                 let mut available = usage;
-                if let Some((uid, start)) = &original {
-                    for event in result
-                        .events
-                        .iter()
-                        .filter(|e| &e.link.uid == uid && e.start == *start)
-                    {
-                        available.count -= 1;
-                        available.bytes -= event_bytes(event);
-                    }
+                if let Some((_, previous)) = original.as_ref().and_then(|key| occurrences.get(key))
+                {
+                    available.count -= 1;
+                    available.bytes -= event_bytes(previous);
                 }
                 expand(props, from, to, zone, &mut events, available)?;
                 Ok((events, original))
             };
             match attempt() {
                 Ok((events, original)) => {
-                    if let Some((uid, start)) = original {
-                        result.events.retain(|event| {
-                            let keep = event.link.uid != uid || event.start != start;
-                            if !keep {
-                                usage.count -= 1;
-                                usage.bytes -= event_bytes(event);
-                            }
-                            keep
+                    if let Some(key) = &original
+                        && let Some((_, previous)) = occurrences.remove(key)
+                    {
+                        usage.count -= 1;
+                        usage.bytes -= event_bytes(&previous);
+                    }
+                    for event in events {
+                        let key = original
+                            .clone()
+                            .unwrap_or_else(|| (event.link.uid.clone(), event.start));
+                        occurrences.entry(key).or_insert_with(|| {
+                            usage.count += 1;
+                            usage.bytes += event_bytes(&event);
+                            (detached, event)
                         });
                     }
-                    usage.count += events.len();
-                    usage.bytes += events.iter().map(event_bytes).sum::<usize>();
-                    result.events.extend(events);
                 }
                 Err(error) if [FEED_LIMIT_ERROR, FEED_BYTES_ERROR].contains(&error.0) => {
                     return Err(error);
@@ -547,11 +729,72 @@ pub fn parse_ics_report(
             }
         }
     }
-    result.events.sort_by_key(|e| (e.start, e.link.uid.clone()));
-    result
-        .events
-        .dedup_by(|a, b| a.start == b.start && a.link.uid == b.link.uid);
+    // Resolve original identities before deduplicating display slots. At a
+    // collision, prefer an override to the unmodified master occurrence.
+    let mut displayed = BTreeMap::new();
+    for (detached, event) in occurrences.into_values() {
+        let key = (event.start, event.link.uid.clone());
+        if detached {
+            displayed.insert(key, event);
+        } else {
+            displayed.entry(key).or_insert(event);
+        }
+    }
+    result.events = displayed.into_values().collect();
     Ok(result)
+}
+
+fn parse_duration(value: &str, all_day: bool) -> Result<(Duration, Duration)> {
+    let invalid = || CalendarError("DURATION");
+    let mut rest = value
+        .strip_prefix('+')
+        .unwrap_or(value)
+        .strip_prefix('P')
+        .ok_or_else(invalid)?;
+    let mut take = |unit: char| -> Result<Option<i64>> {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || !rest[digits..].starts_with(unit) {
+            return Ok(None);
+        }
+        let n = rest[..digits].parse().map_err(|_| invalid())?;
+        rest = &rest[digits + 1..];
+        Ok(Some(n))
+    };
+    let weeks = take('W')?;
+    let days = take('D')?;
+    let nominal = weeks
+        .unwrap_or(0)
+        .checked_mul(7)
+        .and_then(|n| n.checked_add(days.unwrap_or(0)))
+        .and_then(Duration::try_days)
+        .ok_or_else(invalid)?;
+    if rest.is_empty() && (weeks.is_some() || days.is_some()) {
+        return Ok((nominal, Duration::zero()));
+    }
+    if all_day {
+        return Err(invalid());
+    }
+    rest = rest.strip_prefix('T').ok_or_else(invalid)?;
+    let mut clock = Duration::zero();
+    let mut any = false;
+    for (unit, scale) in [('H', 3600), ('M', 60), ('S', 1)] {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || !rest[digits..].starts_with(unit) {
+            continue;
+        }
+        let n = rest[..digits].parse::<i64>().map_err(|_| invalid())?;
+        clock = n
+            .checked_mul(scale)
+            .and_then(Duration::try_seconds)
+            .and_then(|value| clock.checked_add(&value))
+            .ok_or_else(invalid)?;
+        rest = &rest[digits + 1..];
+        any = true;
+    }
+    if !any || !rest.is_empty() {
+        return Err(invalid());
+    }
+    Ok((nominal, clock))
 }
 
 fn expand(
@@ -564,23 +807,24 @@ fn expand(
 ) -> Result<()> {
     let mut budget = 100_000usize;
     let get = |name: &str| props.iter().find(|p| p.name == name);
-    if get("STATUS").is_some_and(|p| p.value == "CANCELLED") {
+    if get("STATUS").is_some_and(|p| p.value.eq_ignore_ascii_case("CANCELLED")) {
         return Ok(());
-    }
-    if get("DURATION").is_some() {
-        return Err(CalendarError("DURATION не поддержан"));
     }
     let start = get("DTSTART").ok_or(CalendarError("нет DTSTART"))?;
     let start = date(&start.value, &start.params, fallback)?;
     let end = get("DTEND")
         .map(|p| date(&p.value, &p.params, start.zone))
         .transpose()?;
-    let duration = match &end {
-        Some(end) => end.utc()? - start.utc()?,
-        None if start.all_day => Duration::days(1),
-        None => Duration::hours(1),
+    let (days, clock) = match (&end, get("DURATION")) {
+        (Some(_), Some(_)) => return Err(CalendarError("DTEND вместе с DURATION")),
+        (Some(end), None) if start.all_day => (end.wall - start.wall, Duration::zero()),
+        (Some(end), None) => (Duration::zero(), end.utc()? - start.utc()?),
+        (None, Some(value)) => parse_duration(&value.value, start.all_day)?,
+        (None, None) if start.all_day => (Duration::days(1), Duration::zero()),
+        (None, None) => (Duration::zero(), Duration::hours(1)),
     };
-    if duration <= Duration::zero() {
+    let duration = days.checked_add(&clock).ok_or(CalendarError("DURATION"))?;
+    if duration < Duration::zero() {
         return Err(CalendarError("DTEND раньше DTSTART"));
     }
     let title = get("SUMMARY")
@@ -620,23 +864,26 @@ fn expand(
     let template = CalendarEvent {
         link,
         start: start.utc()?,
-        end: start.utc()? + duration,
+        end: start.utc()?, // Set for each occurrence below.
         all_day: start.all_day,
         organizer,
     };
     let entry_bytes = event_bytes(&template);
     let mut seen = BTreeSet::new();
     let mut add = |begin: DateTime<Utc>, wall: NaiveDateTime| -> Result<()> {
-        let finish = if start.all_day {
+        // Nominal weeks/days follow wall time across DST. Hours are elapsed time.
+        let after_days = if days.is_zero() {
+            begin
+        } else {
             wall_utc(
                 start.zone,
-                wall + end
-                    .as_ref()
-                    .map_or(Duration::days(1), |end| end.wall - start.wall),
+                wall.checked_add_signed(days)
+                    .ok_or(CalendarError("DURATION"))?,
             )?
-        } else {
-            begin + duration
         };
+        let finish = after_days
+            .checked_add_signed(clock)
+            .ok_or(CalendarError("DURATION"))?;
         if begin <= to && finish >= from && !excluded.contains(&begin) {
             if !seen.insert(begin) {
                 return Ok(());
@@ -661,7 +908,10 @@ fn expand(
         Ok(())
     };
     for p in props.iter().filter(|p| p.name == "RDATE") {
-        if p.params.get("VALUE").is_some_and(|v| v == "PERIOD") {
+        if p.params
+            .get("VALUE")
+            .is_some_and(|v| v.eq_ignore_ascii_case("PERIOD"))
+        {
             return Err(CalendarError("RDATE PERIOD не поддержан"));
         }
         for value in p.value.split(',') {
@@ -681,12 +931,15 @@ fn expand(
         recurrence::expand(
             &rule.value,
             &start,
-            from - duration
-                - if start.all_day {
-                    Duration::days(1)
-                } else {
-                    Duration::zero()
-                },
+            from.checked_sub_signed(duration)
+                .and_then(|date| {
+                    date.checked_sub_signed(if days.is_zero() {
+                        Duration::zero()
+                    } else {
+                        Duration::days(1)
+                    })
+                })
+                .ok_or(CalendarError("DURATION"))?,
             to,
             &mut budget,
             emit,
@@ -807,6 +1060,82 @@ mod tests {
         .unwrap();
         assert!(events[0].link.call_url.is_none());
     }
+    #[test]
+    fn floating_overrides_keep_original_identity_across_moves() {
+        let text = "BEGIN:VCALENDAR\nx-wr-timezone;VALUE=TEXT:Europe/London\nBEGIN:VEVENT\nUID:x\nRECURRENCE-ID:20261101T120000\nDTSTART:20261102T090000Z\nSUMMARY:Moved\nDURATION:PT30M\nEND:VEVENT\nBEGIN:VEVENT\nUID:x\nDTSTART;TZID=Russian Standard Time:20261101T120000\nRRULE:FREQ=DAILY;COUNT=2\nEND:VEVENT\nBEGIN:VEVENT\nUID:x\nRECURRENCE-ID:20261102T120000\nSTATUS:cancelled\nEND:VEVENT\nEND:VCALENDAR";
+        let events = parse_ics(
+            text,
+            utc("2026-11-01T00:00:00Z"),
+            utc("2026-11-03T00:00:00Z"),
+            chrono_tz::UTC,
+        )
+        .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].link.title, "Moved");
+        assert_eq!(events[0].end, utc("2026-11-02T09:30:00Z"));
+        let collision = text.replace(
+            "BEGIN:VEVENT\nUID:x\nRECURRENCE-ID:20261102T120000\nSTATUS:cancelled\nEND:VEVENT\n",
+            "",
+        );
+        assert_ne!(collision, text);
+        let events = parse_ics(
+            &collision,
+            utc("2026-11-01T00:00:00Z"),
+            utc("2026-11-03T00:00:00Z"),
+            chrono_tz::UTC,
+        )
+        .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].link.title, "Moved");
+    }
+
+    #[test]
+    fn durations_parameter_escapes_and_windows_timezones() {
+        assert_eq!(unescape_parameter("^^n^n^'^^^x"), "^n\n\"^^x");
+        assert_eq!(
+            parse_duration("P1W2DT3H4M5S", false).unwrap(),
+            (Duration::days(9), Duration::seconds(11045))
+        );
+        for bad in [
+            "P",
+            "PT",
+            "P1DT",
+            "-P1D",
+            "PT1M3H",
+            "P9999999999999999W",
+            "P1S",
+        ] {
+            assert!(parse_duration(bad, false).is_err(), "{bad}");
+        }
+        for zone in [
+            "Samara",
+            "Ekaterinburg",
+            "Belarus",
+            "N. Central Asia",
+            "FLE",
+            "Turkey",
+            "India",
+            "China",
+            "Tokyo",
+            "Singapore",
+            "Arabian",
+        ] {
+            assert!(timezone(&format!("{zone} Standard Time")).is_ok(), "{zone}");
+        }
+        let text = "BEGIN:VCALENDAR\nx-wr-timezone;VALUE=TEXT:Ekaterinburg Standard Time\nBEGIN:VEVENT\nUID:zero\nDTSTART:20261101T120000\nDTEND:20261101T120000\nEND:VEVENT\nBEGIN:VEVENT\nUID:dst\nDTSTART;TZID=America/New_York:20261031T090000\nDURATION:P1D\nEND:VEVENT\nEND:VCALENDAR";
+        let events = parse_ics(
+            text,
+            utc("2026-10-31T00:00:00Z"),
+            utc("2026-11-03T00:00:00Z"),
+            chrono_tz::UTC,
+        )
+        .unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].end - events[0].start, Duration::hours(25));
+        assert_eq!(events[1].start, utc("2026-11-01T07:00:00Z"));
+        assert_eq!(events[1].end, events[1].start);
+    }
+
     #[test]
     fn daily_until_dst_and_windows_zone() {
         let text = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:dst\nDTSTART;TZID=Eastern Standard Time:20261031T100000\nDTEND;TZID=Eastern Standard Time:20261031T110000\nRRULE:FREQ=DAILY;UNTIL=20261102T150000Z\nEND:VEVENT\nEND:VCALENDAR";

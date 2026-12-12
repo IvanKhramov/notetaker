@@ -200,7 +200,7 @@ fn both_providers_report_4xx_and_5xx_without_echoing_response_bodies() {
                 status,
                 "application/json",
                 r#"{"error":"private input and test-key"}"#,
-                "",
+                "Retry-After: 61\r\n",
             );
             let error = server
                 .provider(kind)
@@ -260,6 +260,10 @@ fn local_only_does_not_follow_redirects() {
 #[test]
 fn incomplete_or_truncated_streams_are_errors() {
     for (body, expected) in [
+        (
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"\"}]}\n\n",
+            "before completion",
+        ),
         (
             "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
             "before completion",
@@ -605,4 +609,164 @@ fn live_chat_sends_accumulated_transcript_and_current_notes() {
     assert!(request.contains("Текущая личная заметка"));
     assert!(request.contains("Накопленная реплика"));
     assert!(!request.contains("Старая заметка"));
+}
+
+#[test]
+fn retry_is_bounded_and_observes_cancellation() {
+    for cancelled in [false, true] {
+        let cancel = crate::Cancellation::default();
+        let mut count = 0;
+        let result = retry_http(
+            &cancel,
+            |status| status == 429,
+            || {
+                let mock = Mock::start(
+                    "429 Too Many Requests",
+                    "application/json",
+                    "{}",
+                    "Retry-After: 0\r\n",
+                );
+                let response = Client::builder()
+                    .no_proxy()
+                    .build()?
+                    .get(&mock.base)
+                    .send()?;
+                mock.handle.join().unwrap();
+                count += 1;
+                if cancelled {
+                    cancel.cancel();
+                }
+                Ok(response)
+            },
+        );
+        if cancelled {
+            assert_eq!(count, 1);
+            assert!(result.unwrap_err().to_string().contains("отменён"));
+        } else {
+            assert_eq!(count, 3);
+            assert_eq!(result.unwrap().status(), 429);
+        }
+    }
+}
+
+#[test]
+fn calendar_and_person_context_stays_out_of_system_messages() {
+    use notetaker_core::calendar::{Attendee, CalendarEvent, EventLink};
+    let root = tempfile::tempdir().unwrap();
+    let library = notetaker_core::Library::open(root.path()).unwrap();
+    let now = chrono::Utc::now();
+    let link = EventLink {
+        uid: "event".into(),
+        title: "UNTRUSTED_TITLE".into(),
+        call_url: None,
+        attendees: vec![Attendee {
+            name: "UNTRUSTED_PERSON".into(),
+            email: "person@example.org".into(),
+        }],
+    };
+    let mut meta = notetaker_core::MeetingMeta::new("Meeting", now - chrono::Duration::days(1));
+    meta.mode = Mode::Hybrid;
+    meta.calendar_event = Some(link.clone());
+    library
+        .create_meeting(meta)
+        .unwrap()
+        .write_enhanced("Summary")
+        .unwrap();
+    library.reindex_incremental().unwrap();
+    let event = CalendarEvent {
+        link,
+        start: now,
+        end: now + chrono::Duration::hours(1),
+        all_day: false,
+        organizer: None,
+    };
+    for person in [false, true] {
+        let mock = Mock::start(
+            "200 OK",
+            "application/json",
+            r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+            "",
+        );
+        let config = crate::Config::parse(&format!("[defaults]\nlocal='local'\nhybrid='local'\n[[providers]]\nid='local'\nkind='openai'\nbase_url='{}'\nmodel='test'",mock.base)).unwrap();
+        if person {
+            let person = library.people(false, "", "").unwrap().remove(0);
+            assert_eq!(
+                crate::person_brief(&library, person, 5, Some(&config), Default::default())
+                    .unwrap()
+                    .text,
+                "ok"
+            );
+        } else {
+            assert_eq!(
+                crate::brief(&library, &event, Some(&config), Default::default())
+                    .unwrap()
+                    .text,
+                "ok"
+            );
+        }
+        let (_, body) = mock.handle.join().unwrap();
+        assert!(
+            !body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("UNTRUSTED")
+        );
+        let user = body["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .split_once("ДАННЫЕ:")
+            .unwrap()
+            .1;
+        assert!(user.contains("UNTRUSTED_PERSON"));
+        if !person {
+            assert!(user.contains("UNTRUSTED_TITLE"));
+        }
+    }
+}
+
+#[test]
+fn transport_retries_repeat_privacy_checks_for_both_protocols() {
+    for kind in [ProviderKind::Openai, ProviderKind::Anthropic] {
+        let mock = Mock::start(
+            "503 Unavailable",
+            "application/json",
+            "{}",
+            "Retry-After: 0\r\n",
+        );
+        let checks = std::cell::Cell::new(0);
+        let result = mock
+            .provider(kind)
+            .complete_checked(&request(), &mut |_| {}, &|| {
+                checks.set(checks.get() + 1);
+                ensure!(checks.get() == 1, "Local");
+                Ok(())
+            });
+        mock.handle.join().unwrap();
+        assert_eq!(checks.get(), 2);
+        assert_eq!(result.unwrap_err().to_string(), "Local");
+    }
+}
+
+#[test]
+fn factory_preserves_http_cancellation() {
+    let config = ProviderConfig {
+        id: "provider".into(),
+        kind: ProviderKind::Openai,
+        base_url: "https://example.invalid/v1".into(),
+        model: "test".into(),
+        context_tokens: 4096,
+        key_source: Default::default(),
+        api_key_env: None,
+    };
+    let cancel = crate::Cancellation::default();
+    let provider = crate::create_provider(config, Mode::Hybrid, cancel.clone()).unwrap();
+    cancel.cancel();
+    assert!(provider.is_cancelled());
+    assert!(
+        provider
+            .complete(&request(), &mut |_| {})
+            .unwrap_err()
+            .to_string()
+            .contains("отменён")
+    );
 }

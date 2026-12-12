@@ -1,8 +1,21 @@
-# Windows audio capture probe
+# Audio capture probe on Windows and macOS
 
-`notetaker probe` diagnoses two separate tracks: microphone and system audio.
-It does not transcribe or upload audio. Live capture is Windows-only; `FileSource`
-is available for pipeline tests on other operating systems.
+`notetaker probe` records microphone and system audio separately for local
+diagnostics. It neither transcribes nor uploads audio. Ctrl+C stops capture
+early and finalizes the tracks and report. Linux supports file-based tests only.
+
+## macOS 14.4 or later on Apple Silicon
+
+Allow microphone and system audio recording for the process running the probe.
+Play audio in another application, speak into the microphone and run:
+
+```sh
+/Applications/notetaker.app/Contents/MacOS/notetaker probe --seconds 15 --out ./probe-mac
+```
+
+Check both Opus tracks and `report.json` as described below. Core Audio captures
+system-wide output excluding the recorder. Both `record` and `probe` reject
+`--pid` and `--app` on macOS. The following per-process tests apply to Windows.
 
 ## Get the executable
 
@@ -118,16 +131,16 @@ the selected output device. Confirm remote speech in both modes.
   20 seconds. Expect `process_silent` around 10 seconds. Repeat with the whole
   system silent and expect no silence-triggered fallback.
 - During another run, switch the default microphone or output device, or unplug
-  the active device. Within approximately one second the affected source should
-  report an error, with no panic. This milestone stops that source; it does not
-  reopen the stream. Restart the probe after changing devices.
+  the active device. Check the recovery events in the report. The recorder
+  attempts to reopen the default device after a recoverable failure. Verify
+  that sound resumes on the affected track or that a failure is reported.
 
 ## Inspect and send results
 
 Each output directory contains `mic.opus`, `system.opus`, and `report.json`.
 Play **both files** in VLC or another Ogg Opus player. Check local/remote voices,
 truncation, distortion and missing speech before and after any fallback. Both
-tracks should have the requested duration; missing packets are padded with
+tracks should have the requested duration unless stopped early with Ctrl+C; missing packets are padded with
 silence on their shared timeline, not concatenated away.
 
 Send back:
@@ -156,11 +169,11 @@ API references: [wasapi 0.26.0](https://docs.rs/wasapi/0.26.0/wasapi/),
 [Opus encoder](https://github.com/restsend/opus-rs),
 [Ogg Opus mapping](https://www.rfc-editor.org/rfc/rfc7845).
 
-## Watch for calls (M7)
+## Watch for calls
 
-`notetaker watch` polls once per second and prints `CallStarted`/`CallEnded`
-with the application name and PID. It only offers **«Записать?»**; it does not
-start recording. Stop the watcher with Ctrl+C.
+`notetaker watch` polls once per second on Windows and macOS. It prints call
+starts and ends with the application name and PID. It never starts recording.
+Stop the watcher with Ctrl+C.
 
 ```powershell
 .\notetaker.exe watch
@@ -172,8 +185,8 @@ start recording. Stop the watcher with Ctrl+C.
 Check these scenarios on Windows with the same interactive user as the call:
 
 - **Zoom:** join with the microphone enabled. After at least 5 seconds of
-  continuous microphone use, expect one `CallStarted` for Zoom. Leave and expect
-  `CallEnded` after at least 20 seconds without microphone use.
+  continuous microphone use, expect one `Call started` for Zoom. Leave and expect
+  `Call ended` after at least 20 seconds without microphone use.
 - **Teams:** repeat with classic `Teams.exe` and new `ms-teams.exe` where available.
   New Teams is matched by its package family as well as the executable path;
   confirm that WebView2 audio does not cause duplicate hints.
@@ -183,7 +196,7 @@ Check these scenarios on Windows with the same interactive user as the call:
   Muting inside the call may keep the microphone open; leaving is the decisive
   release test.
 - **Idle browser:** with `--browsers`, leave a browser open without any tab using
-  the microphone for over 5 seconds. Expect no `CallStarted`. Playing music or
+  the microphone for over 5 seconds. Expect no `Call started`. Playing music or
   video without microphone access must not trigger a hint either.
 - **Browser flag:** without `--browsers`, even a browser holding the microphone
   must not trigger a hint. Opting in also detects dictation/voice messages;
@@ -216,7 +229,7 @@ when possible. Ambiguous owners without session evidence are skipped. Active
 never a trigger by themselves. Registry/inventory failures print warnings and
 must not produce an artificial end event. Validate registry behavior on the
 Windows versions being shipped; stale records or a call app retaining the
-microphone after leaving can delay or prevent `CallEnded`.
+microphone after leaving can delay or prevent `Call ended`.
 
 Recording separately defaults to an automatic stop after **15 minutes** without
 sound above `RecordingConfig.chunks.silence_level` on either track (default
@@ -233,7 +246,7 @@ on either track to confirm the timer resets. Use
 `--auto-stop-silence-seconds 0` to disable it. The API option is
 `RecordingConfig.auto_stop_after_silence: Option<Duration>` (`None` disables),
 and `PipelineEvent::AutoStopped` precedes the final pass and `Finished`.
-`CallEnded` does not stop the pipeline; the application decides that policy.
+`Call ended` does not stop the pipeline; the application decides that policy.
 
 Linux fake-snapshot/fake-source tests and the MSVC detector check do not validate
 real ConsentStore updates, package/PID permissions, audio-session ownership,

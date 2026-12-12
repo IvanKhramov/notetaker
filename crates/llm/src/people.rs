@@ -48,10 +48,8 @@ pub fn person_brief_in_folder(
         })
         .collect::<Vec<_>>()
         .join("\n\n");
-    let instruction = format!(
-        "Сводка по человеку «{}» на русском: темы, решения, обязательства и вопросы к следующей встрече. Сохрани источники и даты. Не делай выводов о личности, не выдумывай факты.",
-        page.person.name
-    );
+    let instruction = "Сводка по человеку на русском: темы, решения, обязательства и вопросы к следующей встрече. Сохрани источники и даты. Не делай выводов о личности, не выдумывай факты.";
+    let context = format!("Человек: {}", page.person.name);
     let generated = (|| -> Result<String> {
         anyhow::ensure!(!meetings.is_empty(), "Нет встреч");
         let selected = config.context("Модель не настроена")?.select_scenario(
@@ -60,7 +58,13 @@ pub fn person_brief_in_folder(
             None,
         )?;
         let provider = create_provider(selected, mode, cancel.clone())?;
-        compose(&instruction, &evidence, provider.as_ref(), &cancel)
+        crate::drafts::compose_with_context(
+            instruction,
+            &context,
+            &evidence,
+            provider.as_ref(),
+            &cancel,
+        )
     })();
     Ok(match generated {
         Ok(text) => PeopleBrief {

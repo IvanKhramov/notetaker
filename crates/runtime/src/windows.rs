@@ -238,7 +238,15 @@ pub fn open(path: &Path) -> Result<()> {
     shell_open(path.as_os_str())
 }
 pub fn open_url(url: &str) -> Result<()> {
+    crate::validate_url(url)?;
     shell_open(std::ffi::OsStr::new(url))
+}
+pub fn open_os_settings(uri: &str) -> Result<()> {
+    ensure!(
+        matches!(uri, "ms-settings:privacy-microphone" | "ms-settings:sound"),
+        "Недопустимая ссылка на настройки"
+    );
+    shell_open(std::ffi::OsStr::new(uri))
 }
 fn shell_open(value: &std::ffi::OsStr) -> Result<()> {
     unsafe {

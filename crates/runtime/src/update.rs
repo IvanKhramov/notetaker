@@ -80,10 +80,17 @@ impl Release {
             .context("Некорректный тег релиза")?;
         semver::Version::parse(version)?;
         let name = format!("notetaker-{version}-macos-arm64.dmg");
-        self.assets
+        let asset = self
+            .assets
             .iter()
             .find(|a| a.name == name)
-            .context("Нет образа для macOS")
+            .context("Нет образа для macOS")?;
+        ensure!(
+            asset.browser_download_url
+                == format!("{REPOSITORY}/releases/download/{}/{name}", self.tag_name),
+            "Недопустимый URL файла релиза"
+        );
+        Ok(asset)
     }
     pub fn assets(&self) -> Result<(&Asset, &Asset)> {
         let version = self
@@ -256,7 +263,18 @@ mod tests {
             name: "notetaker-0.8.0-macos-arm64.dmg".into(),
             browser_download_url: String::new(),
         });
+        assert!(r.dmg().is_err());
+        let name = r.assets[0].name.clone();
+        r.assets[0].browser_download_url = format!("{REPOSITORY}/releases/download/v0.8.0/{name}");
         assert!(r.dmg().is_ok());
+        for url in [
+            format!("https://example.com/releases/download/v0.8.0/{name}"),
+            format!("{REPOSITORY}/releases/download/v0.7.0/{name}"),
+            format!("{REPOSITORY}/releases/download/v0.8.0/{name}?other"),
+        ] {
+            r.assets[0].browser_download_url = url;
+            assert!(r.dmg().is_err());
+        }
     }
     #[test]
     fn signature_binds_the_checksum_to_the_key() {

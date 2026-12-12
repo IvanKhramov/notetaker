@@ -30,7 +30,7 @@ pub fn public_config(config: &toml::Value) -> String {
         }
     }
     for (key, allowed) in [
-        ("model", &["gigaam-v3", "parakeet-v3"][..]),
+        ("model", &["auto", "gigaam-v3", "parakeet-v3"][..]),
         ("mode", &["local", "hybrid"][..]),
         ("theme", &["system", "dark", "light"][..]),
     ] {
@@ -86,6 +86,7 @@ mod tests {
     #[test]
     fn report_only_includes_typed_public_fields() {
         let config: toml::Value = toml::from_str("check_updates = true\nmodel = 'gigaam-v3'\nvocabulary = 'private notes'\nlibrary = '/private'\napi_key = 'secret'\nbase_url = 'https://secret'\ncalendars = [{url = 'https://secret.ics', name = 'private'}]\n[future]\nkey = 'secret'\n").unwrap();
+        assert!(public_config(&toml::from_str("model = 'auto'").unwrap()).contains("auto"));
         let safe = public_config(&config);
         assert!(safe.contains("check_updates = true"));
         assert!(safe.contains("gigaam-v3"));

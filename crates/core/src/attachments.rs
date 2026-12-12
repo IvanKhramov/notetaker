@@ -175,6 +175,11 @@ impl Meeting {
             if references.contains(&format!("attachments/{}", name.to_string_lossy())) {
                 continue;
             }
+            // A pasted image can precede notes autosave while a background
+            // summary write is already reconciling the meeting directory.
+            if now - DateTime::<Utc>::from(entry.metadata()?.modified()?) < Duration::seconds(60) {
+                continue;
+            }
             if !has_trash {
                 fs::create_dir_all(&trash)?;
                 if !directory(&trash)? {
@@ -322,6 +327,37 @@ mod tests {
         );
     }
 
+    fn age_attachment(path: &std::path::Path) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+            .unwrap();
+    }
+
+    #[test]
+    fn background_summary_preserves_new_paste_until_notes_autosave() {
+        let dir = tempfile::tempdir().unwrap();
+        let meeting = Library::open(dir.path())
+            .unwrap()
+            .create_meeting(MeetingMeta::new("Paste", Utc::now()))
+            .unwrap();
+        let image = meeting.add_attachment(b"image", "png").unwrap();
+        let path = meeting.path.join(&image);
+        meeting.write_enhanced("summary").unwrap();
+        assert!(path.exists());
+        let modified = DateTime::<Utc>::from(path.metadata().unwrap().modified().unwrap());
+        meeting
+            .reconcile_attachments(modified + Duration::seconds(59))
+            .unwrap();
+        assert!(path.exists());
+        meeting
+            .reconcile_attachments(modified + Duration::seconds(60))
+            .unwrap();
+        assert!(!path.exists());
+    }
+
     #[test]
     fn enhanced_and_export_references_survive_cleanup_and_expired_trash() {
         let now = DateTime::<Utc>::from(std::time::SystemTime::now());
@@ -330,6 +366,7 @@ mod tests {
         for name in ["enhanced.md", "summary-export.md", "chat-export.md"] {
             let meeting = library.create_meeting(MeetingMeta::new(name, now)).unwrap();
             let image = meeting.add_attachment(b"image", "png").unwrap();
+            age_attachment(&meeting.path.join(&image));
             let markdown = format!("![]({image})");
             fs::write(meeting.path.join(name), &markdown).unwrap();
             meeting.write_notes("").unwrap();
@@ -367,6 +404,7 @@ mod tests {
             .create_meeting(MeetingMeta::new("Images", now))
             .unwrap();
         let relative = meeting.add_attachment(b"image", "png").unwrap();
+        age_attachment(&meeting.path.join(&relative));
         let notes = format!("![]({relative})");
         let revision = meeting.load_notes().unwrap().revision;
         let revision = meeting.save_notes(&notes, revision).unwrap();

@@ -1,6 +1,6 @@
 ; Inno Setup 6, current user only. CI supplies the audited ZIP staging directory.
 #ifndef AppVersion
-  #define AppVersion "0.7.0"
+  #define AppVersion "0.40.1"
 #endif
 #ifndef PayloadDir
   #define PayloadDir "..\..\target\release"
@@ -32,18 +32,22 @@ OutputBaseFilename=notetaker-v{#AppVersion}-windows-x64-setup
 ; Our IPC checks recording/finalization before closing a tray app.
 CloseApplications=no
 RestartApplications=no
+ChangesEnvironment=yes
 
 [Languages]
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "en"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
+ru.AddToPath=Добавить каталог notetaker в PATH текущего пользователя
+en.AddToPath=Add the notetaker folder to the current user's PATH
 ru.Autostart=Запускать notetaker при входе в Windows
 en.Autostart=Start notetaker when I sign in to Windows
 ru.StopFailed=Не удалось закрыть notetaker. Завершите запись и чистовой проход, закройте приложение и повторите попытку.
 en.StopFailed=Could not close notetaker. Finish recording and finalization, close the app and try again.
 
 [Tasks]
+Name: "addtopath"; Description: "{cm:AddToPath}"
 Name: "autostart"; Description: "{cm:Autostart}"; Flags: unchecked
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
@@ -105,4 +109,75 @@ begin
   Result := StopApp(ExpandConstant('{app}\notetaker-app.exe'));
   if not Result and not UninstallSilent then
     MsgBox(CustomMessage('StopFailed'), mbError, MB_OK);
+end;
+
+// Track ownership across upgrades. Never remove a pre-existing user entry.
+const
+  PathKey = 'Software\IvanKhramov\notetaker';
+
+procedure UpdateUserPath(Enable: Boolean);
+var
+  Dir, Owned, Value, Entry: String;
+  Start, Stop: Integer;
+begin
+  Dir := ExpandConstant('{app}');
+  Owned := '';
+  RegQueryStringValue(HKCU, PathKey, 'AddedPath', Owned);
+  if not Enable and (CompareText(Owned, Dir) <> 0) then Exit;
+
+  Value := '';
+  if RegValueExists(HKCU, 'Environment', 'Path') and
+     not RegQueryStringValue(HKCU, 'Environment', 'Path', Value) then
+  begin
+    Log('Cannot read user PATH, leaving it unchanged.');
+    Exit;
+  end;
+  Start := 1;
+  while Start <= Length(Value) do
+  begin
+    Stop := Start;
+    while (Stop <= Length(Value)) and (Value[Stop] <> ';') do
+      Stop := Stop + 1;
+    Entry := RemoveBackslashUnlessRoot(RemoveQuotes(Trim(Copy(Value, Start, Stop - Start))));
+    if CompareText(Entry, Dir) = 0 then
+    begin
+      if Enable then Exit;
+      if Stop <= Length(Value) then
+        Delete(Value, Start, Stop - Start + 1)
+      else if Start > 1 then
+        Delete(Value, Start - 1, Stop - Start + 1)
+      else
+        Value := '';
+      Break;
+    end;
+    Start := Stop + 1;
+  end;
+  if Enable then
+  begin
+    if (Value <> '') and (Value[Length(Value)] <> ';') then Value := Value + ';';
+    Value := Value + Dir;
+  end;
+  if not RegWriteExpandStringValue(HKCU, 'Environment', 'Path', Value) then
+  begin
+    Log('Cannot update user PATH.');
+    Exit;
+  end;
+  if Enable then
+    RegWriteStringValue(HKCU, PathKey, 'AddedPath', Dir)
+  else
+  begin
+    RegDeleteValue(HKCU, PathKey, 'AddedPath');
+    RegDeleteKeyIfEmpty(HKCU, PathKey);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    UpdateUserPath(WizardIsTaskSelected('addtopath'));
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then UpdateUserPath(False);
 end;

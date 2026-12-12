@@ -3104,6 +3104,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "notetaker-service"
+version = "0.40.1"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "notetaker-asr-proto",
+ "notetaker-capture",
+ "notetaker-core",
+ "notetaker-detect",
+ "notetaker-llm",
+ "notetaker-pipeline",
+ "notetaker-runtime",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "ntapi"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

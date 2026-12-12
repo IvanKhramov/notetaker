@@ -1,0 +1,230 @@
+import { useState, useEffect, useRef } from "react";
+import { Check, Circle, Volume2 } from "lucide-react";
+import { useWorkspace } from "../context";
+import { providers } from "../model";
+import { Choices, Modal, Meter } from "./Common";
+
+export function Settings({
+  start,
+  saved,
+}: {
+  start: () => void;
+  saved: string;
+}) {
+  const { library, settings } = useWorkspace();
+  const p = library.preferences;
+  const [group, set] = useState("Основные");
+  const [view, browse] = useState(p.provider);
+  const privacy = library.privacy ?? [
+    "На этом устройстве",
+    "Локально",
+    p.provider,
+    "Отключена",
+    "По запросу",
+  ];
+  return (
+    <section className="column">
+      <div className="line">
+        <h1 className="grow">Настройки</h1>
+        <small role="status">{saved}</small>
+      </div>
+      <div className="line wrap">
+        {["Основные", "Подключения", "Хранилище и приватность"].map((g) => (
+          <button key={g} onClick={() => set(g)} aria-pressed={g === group}>
+            {g}
+          </button>
+        ))}
+      </div>
+      {group === "Основные" ? (
+        <>
+          <label className="item">
+            Ваше имя
+            <input
+              value={p.name}
+              onChange={(e) => settings({ name: e.target.value })}
+            />
+          </label>
+          <button className="item" onClick={start}>
+            Быстрый старт
+          </button>
+        </>
+      ) : group === "Подключения" ? (
+        <>
+          <label className="item">
+            <input
+              checked={p.calendar}
+              onChange={() => settings({ calendar: !p.calendar })}
+              type="checkbox"
+            />
+            Календарь
+          </label>
+          <div className="item wrap">
+            <span>Провайдер AI</span>
+            <Choices
+              label="Провайдер AI"
+              options={library.providers ?? providers}
+              value={view}
+              change={browse}
+            />
+            <button
+              className="primary"
+              disabled={view === p.provider}
+              onClick={() => settings({ provider: view })}
+            >
+              Активировать
+            </button>
+          </div>
+          <p>Активен · {p.provider}</p>
+          {view !== p.provider && (
+            <p className="muted">Просмотр настроек не меняет провайдера.</p>
+          )}
+        </>
+      ) : (
+        <p>
+          Оригиналы заметок и конспектов хранятся в библиотеке в формате
+          Markdown.
+        </p>
+      )}
+      <article className="panel detail">
+        <h3>Как обрабатываются данные</h3>
+        {[
+          "Аудио",
+          "Распознавание",
+          "AI-конспект",
+          "Синхронизация",
+          "Доступ к Толку",
+        ].map((s, i) => (
+          <div key={s} className="item">
+            <span className="grow">{s}</span>
+            <small>{privacy[i]}</small>
+          </div>
+        ))}
+      </article>
+    </section>
+  );
+}
+
+export function Onboarding({ close }: { close: () => void }) {
+  const { api, library, settings, showExample, recording } = useWorkspace();
+  const [seconds, set] = useState<number>();
+  const [levels, meter] = useState([0, 0]);
+  const context = useRef<AudioContext | null>(null);
+  const [result, report] = useState("");
+  const testing = !!seconds;
+  useEffect(() => {
+    if (!testing) return;
+    const started = Date.now();
+    let disposed = false;
+    const measure = api.rehearse?.(meter);
+    if (measure)
+      measure
+        .then((signals) => {
+          if (disposed) return;
+          report(
+            signals
+              .map(
+                (ok, i) =>
+                  (i ? "Система" : "Микрофон") +
+                  (ok
+                    ? " · сигнал есть"
+                    : " · нет сигнала, проверьте разрешения"),
+              )
+              .join(". "),
+          );
+          set(0);
+        })
+        .catch((e) => {
+          if (!disposed) {
+            report(String(e));
+            set(0);
+          }
+        });
+    const timer = setInterval(() => {
+      const elapsed = (Date.now() - started) / 1000;
+      set(Math.max(measure ? 1 : 0, Math.ceil(5 - elapsed)));
+      if (measure) return;
+      meter([
+        0.45 + 0.35 * Math.sin(elapsed * 8),
+        0.53 + 0.3 * Math.cos(elapsed * 7),
+      ]);
+    }, 100);
+    return () => {
+      clearInterval(timer);
+      disposed = true;
+      if (measure) void api.cancelRehearsal?.().catch(() => undefined);
+      void context.current?.close();
+      context.current = null;
+    };
+  }, [api, testing]);
+  function test() {
+    report("");
+    set(5);
+    if (!window.AudioContext) return;
+    const ctx = new AudioContext();
+    context.current = ctx;
+    const tone = ctx.createOscillator(),
+      gain = ctx.createGain();
+    gain.gain.value = 0.04;
+    tone.connect(gain);
+    gain.connect(ctx.destination);
+    tone.start();
+    tone.stop(ctx.currentTime + 0.6);
+  }
+  const ready = library.ready ?? [
+    ["Запись", true],
+    ["AI-конспект", false],
+    ["Календарь", library.preferences.calendar],
+  ];
+  return (
+    <Modal title="Быстрый старт" close={close}>
+      <p>
+        Проверьте звук перед первой встречей. Скажите пару слов после сигнала.
+      </p>
+      <div className="line wrap">
+        <button
+          className="primary"
+          disabled={testing || !!recording}
+          onClick={test}
+        >
+          <Volume2 />
+          {testing ? "Осталось " + seconds + " с" : "Проверить звук · 5 с"}
+        </button>
+        <Meter name="Микрофон" value={testing ? levels[0] : 0} />
+        <Meter name="Система" value={testing ? levels[1] : 0} />
+      </div>
+      <small>
+        {seconds === 0 ? "Репетиция завершена. " : ""}
+        {api.demo
+          ? "Демонстрация индикаторов. Проверьте разрешения для обоих каналов."
+          : result}
+      </small>
+      <label className="item">
+        Ваше имя
+        <input
+          value={library.preferences.name}
+          onChange={(e) => settings({ name: e.target.value })}
+        />
+      </label>
+      {ready.map(([label, ok]) => (
+        <div className="item" key={String(label)}>
+          {ok ? <Check className="green" /> : <Circle />}
+          {label}
+          <small>{ok ? "Готово" : "Подготовка"}</small>
+        </div>
+      ))}
+      <div className="line wrap">
+        <button className="primary" onClick={close}>
+          Начать
+        </button>
+        <button
+          onClick={() => {
+            close();
+            showExample();
+          }}
+        >
+          Посмотреть пример встречи
+        </button>
+      </div>
+    </Modal>
+  );
+}

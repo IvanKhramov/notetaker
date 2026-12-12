@@ -1,5 +1,5 @@
 //! Virtual folders and shared-library controls, with file work off the UI thread.
-use crate::{state::AppState, theme, worker::Command};
+use crate::{state::AppState, theme};
 use eframe::egui;
 use notetaker_core::{
     Library, Meeting, MeetingMeta, Mode, Versioned,
@@ -21,6 +21,36 @@ struct Snapshot {
     shared: bool,
 }
 impl Snapshot {
+    fn unchanged(&self, old: &Self) -> bool {
+        self.shared == old.shared
+            && self.folders.revision == old.folders.revision
+            && self.metas == old.metas
+            && self.conflict_revisions().eq(old.conflict_revisions())
+    }
+    fn conflict_revisions(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &PathBuf,
+            &str,
+            &str,
+            notetaker_core::Revision,
+            notetaker_core::Revision,
+        ),
+    > {
+        self.conflicts.iter().flat_map(|(path, conflicts)| {
+            conflicts.iter().map(move |c| {
+                (
+                    path,
+                    c.source.as_str(),
+                    c.copy.as_str(),
+                    c.mine.revision,
+                    c.theirs.revision,
+                )
+            })
+        })
+    }
+
     fn read(library: &Library) -> anyhow::Result<Self> {
         let mut metas = BTreeMap::new();
         let mut conflicts = BTreeMap::new();
@@ -56,6 +86,7 @@ pub struct Panel {
     snapshot: Option<Snapshot>,
     receiver: Option<Receiver<Result<Snapshot, String>>>,
     checked: Option<Instant>,
+    periodic: bool,
     selected: BTreeSet<PathBuf>,
     settings_open: bool,
     folder_name: String,
@@ -107,21 +138,22 @@ impl Panel {
             state.tag_filter = None;
             state.record_mode_edited = false;
         }
-        if let Some(result) = self
-            .destinations_rx
-            .as_ref()
-            .and_then(|r| r.try_recv().ok())
-        {
-            self.destinations_rx = None;
+        if let Some(result) = crate::worker::poll_result(ctx, &mut self.destinations_rx) {
             match result {
                 Ok(destinations) => self.destinations = destinations,
                 Err(error) => self.message = error,
             }
         }
-        if let Some(result) = self.receiver.as_ref().and_then(|r| r.try_recv().ok()) {
-            self.receiver = None;
+        if let Some(result) = crate::worker::poll_result(ctx, &mut self.receiver) {
+            let periodic = std::mem::take(&mut self.periodic);
             self.checked = Some(Instant::now());
             match result {
+                Ok(snapshot)
+                    if periodic
+                        && self
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|old| snapshot.unchanged(old)) => {}
                 Ok(snapshot) => {
                     if self
                         .snapshot
@@ -146,7 +178,7 @@ impl Panel {
                                 || d.attachments_pending > 0
                         });
                         if let Some(m) = current {
-                            state.send(Command::Load(m));
+                            state.load_document(m);
                         }
                         state.refresh();
                         if state.tasks_open {
@@ -172,6 +204,7 @@ impl Panel {
                 .checked
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
         {
+            self.periodic = true;
             self.launch(ctx, |_| Ok(()));
         }
         if state.ready
@@ -1368,6 +1401,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn unchanged_periodic_snapshot_does_not_refresh_the_library() {
+        let (mut state, commands, _events) = crate::test_ui::state();
+        let (tx, rx) = mpsc::channel();
+        let mut panel = Panel {
+            root: state.settings.library.clone(),
+            snapshot: Some(snapshot(Default::default())),
+            periodic: true,
+            receiver: Some(rx),
+            ..Default::default()
+        };
+        tx.send(Ok(snapshot(Default::default()))).unwrap();
+        panel.poll(&egui::Context::default(), &mut state);
+        assert_eq!(panel.revision, 0);
+        assert!(commands.try_recv().is_err());
+        assert!(panel.receiver.is_none());
+    }
     #[test]
     fn renaming_another_folder_reloads_its_entire_editor() {
         let settings = FolderSettings {

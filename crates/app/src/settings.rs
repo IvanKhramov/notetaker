@@ -91,9 +91,19 @@ impl Edits {
         self.blur |= response.lost_focus();
     }
 }
+fn acceleration_label(provider: notetaker_asr_proto::Provider) -> &'static str {
+    use notetaker_asr_proto::Provider;
+    match provider {
+        Provider::Auto => "Авто",
+        Provider::Cpu => "CPU",
+        Provider::Cuda => "GPU (CUDA)",
+        Provider::Coreml => "Core ML",
+        Provider::Directml => "GPU (DirectML)",
+    }
+}
 fn list_hint(label: &str) -> &'static str {
     match label {
-        "Другие варианты имени" => "Ваня, Ivan, Храмов И.",
+        "Другие варианты имени" => "Имя, псевдоним, инициалы",
         "Словарь (один термин на строку)" => {
             "Kubernetes = кубернетес, кубер
 PostgreSQL = постгрес"
@@ -431,27 +441,24 @@ impl Panel {
                         });
                         setting(ui, "Ускорение ASR", |ui| {
                             crate::theme::select("acceleration")
-                                .selected_text(format!("{:?}", settings.asr_acceleration))
+                                .selected_text(acceleration_label(settings.asr_acceleration))
                                 .show_ui(ui, |ui| {
-                                    crate::theme::select_value(
-                                        ui,
-                                        &mut settings.asr_acceleration,
-                                        notetaker_asr_proto::Provider::Auto,
-                                        "Авто",
-                                    );
-                                    crate::theme::select_value(
-                                        ui,
-                                        &mut settings.asr_acceleration,
-                                        notetaker_asr_proto::Provider::Cpu,
-                                        "CPU",
-                                    );
-                                    #[cfg(windows)]
-                                    crate::theme::select_value(
-                                        ui,
-                                        &mut settings.asr_acceleration,
-                                        notetaker_asr_proto::Provider::Cuda,
-                                        "GPU (CUDA)",
-                                    );
+                                    use notetaker_asr_proto::Provider;
+                                    for provider in [
+                                        Provider::Auto,
+                                        Provider::Cpu,
+                                        #[cfg(windows)]
+                                        Provider::Cuda,
+                                        #[cfg(target_os = "macos")]
+                                        Provider::Coreml,
+                                    ] {
+                                        crate::theme::select_value(
+                                            ui,
+                                            &mut settings.asr_acceleration,
+                                            provider,
+                                            acceleration_label(provider),
+                                        );
+                                    }
                                 });
                         });
                         edits.multiline(
@@ -576,21 +583,6 @@ impl Panel {
                                 ui.colored_label(Palette::of(ui).red, message);
                             }
                             crate::calendar_ui::setup_help(ui);
-                            theme::disclosure("Для опытных").show(ui, |ui| {
-                                edits.text(
-                                    ui,
-                                    "Часовой пояс без TZID",
-                                    &mut state.settings_draft.calendar_timezone,
-                                );
-                                error(
-                                    ui,
-                                    notetaker_core::calendar::timezone(
-                                        &state.settings_draft.calendar_timezone,
-                                    )
-                                    .map(|_| ())
-                                    .map_err(Into::into),
-                                );
-                            });
                             if crate::theme::button(
                                 ui,
                                 "Удалить календарь",
@@ -602,6 +594,21 @@ impl Panel {
                             }
                         });
                     }
+                    theme::disclosure("Для опытных").show(ui, |ui| {
+                        edits.text(
+                            ui,
+                            "Часовой пояс без TZID",
+                            &mut state.settings_draft.calendar_timezone,
+                        );
+                        error(
+                            ui,
+                            notetaker_core::calendar::timezone(
+                                &state.settings_draft.calendar_timezone,
+                            )
+                            .map(|_| ())
+                            .map_err(Into::into),
+                        );
+                    });
                     if let Some(id) = remove {
                         state
                             .settings_draft
@@ -791,14 +798,18 @@ impl Panel {
             }
             Section::Storage => {
                 let paths = (state.settings.library.clone(), state.settings.models_path());
-                if self.usage_paths.as_ref() != Some(&paths)
-                    || self
-                        .usage_checked
-                        .is_none_or(|at| at.elapsed().as_secs() >= 10)
+                let paths_changed = self.usage_paths.as_ref() != Some(&paths);
+                if paths_changed
+                    || (self.disk_usage.is_none()
+                        && self
+                            .usage_checked
+                            .is_none_or(|at| at.elapsed().as_secs() >= 10))
                 {
                     self.usage_checked = Some(std::time::Instant::now());
                     self.usage_paths = Some(paths.clone());
-                    self.usage = None;
+                    if paths_changed {
+                        self.usage = None;
+                    }
                     let (tx, rx) = std::sync::mpsc::channel();
                     self.disk_usage = Some(rx);
                     let ctx = ui.ctx().clone();
@@ -807,11 +818,17 @@ impl Panel {
                         ctx.request_repaint();
                     });
                 }
-                if let Some(rx) = &self.disk_usage
-                    && let Ok(usage) = rx.try_recv()
-                {
-                    self.usage = Some(usage);
-                    self.disk_usage = None;
+                if let Some(rx) = &self.disk_usage {
+                    match rx.try_recv() {
+                        Ok(usage) => {
+                            self.usage = Some(usage);
+                            self.disk_usage = None;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => self.disk_usage = None,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => ui
+                            .ctx()
+                            .request_repaint_after(std::time::Duration::from_secs(1)),
+                    }
                 }
                 if self.disk_usage.is_none()
                     && let Some(checked) = self.usage_checked
@@ -1216,6 +1233,14 @@ mod tests {
 #[cfg(test)]
 mod list_hint_tests {
     #[test]
+    fn acceleration_labels_match_the_selector() {
+        use notetaker_asr_proto::Provider;
+        assert_eq!(super::acceleration_label(Provider::Auto), "Авто");
+        assert_eq!(super::acceleration_label(Provider::Cpu), "CPU");
+        assert_eq!(super::acceleration_label(Provider::Cuda), "GPU (CUDA)");
+        assert_eq!(super::acceleration_label(Provider::Coreml), "Core ML");
+    }
+    #[test]
     fn aliases_hint_and_description_are_visible_without_becoming_a_value() {
         let ctx = eframe::egui::Context::default();
         crate::theme::install(&ctx);
@@ -1224,7 +1249,7 @@ mod list_hint_tests {
         let output = crate::test_ui::frame(&ctx, vec![], &mut |ui| {
             edits.text(ui, "Другие варианты имени", &mut value)
         });
-        crate::test_ui::text_rect(&output.shapes, "Ваня, Ivan, Храмов И.");
+        crate::test_ui::text_rect(&output.shapes, "Имя, псевдоним, инициалы");
         crate::test_ui::text_rect(
             &output.shapes,
             "Через запятую. По этим именам приложение находит ваши задачи и реплики.",

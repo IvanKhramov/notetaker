@@ -19,12 +19,12 @@ pub fn run(args: Args) -> Result<()> {
         args.install.is_absolute() && args.installer.is_absolute() && args.ready_file.is_absolute(),
         "Требуются абсолютные пути"
     );
-    ensure!(
-        args.install.join("notetaker-app.exe").is_file() && args.installer.is_file(),
-        "Нет приложения или установщика"
-    );
     #[cfg(windows)]
     {
+        ensure!(
+            args.install.join("notetaker-app.exe").is_file() && args.installer.is_file(),
+            "Нет приложения или установщика"
+        );
         std::fs::write(&args.ready_file, b"ready")?;
         notetaker_runtime::windows::wait_for_exit(
             args.parent_pid,
