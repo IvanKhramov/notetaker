@@ -492,10 +492,30 @@ fn content_stamp(meeting: &Meeting, mut hash: Sha256) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
+fn enable_wal(connection: &Connection) -> Result<()> {
+    // SQLite can return SQLITE_BUSY without invoking busy_timeout when multiple
+    // connections race to switch a brand-new database into WAL mode.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;") {
+            Ok(()) => return Ok(()),
+            Err(rusqlite::Error::SqliteFailure(code, _))
+                if matches!(
+                    code.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 fn connect_index(path: &Path) -> Result<Connection> {
     let connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_secs(5))?;
-    connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+    enable_wal(&connection)?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let initializing = version != 4;
     if initializing {
@@ -505,26 +525,27 @@ fn connect_index(path: &Path) -> Result<Connection> {
         let current: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if current != 4 {
             connection.execute_batch(
-            "DROP TABLE IF EXISTS meeting_stems; DROP TABLE IF EXISTS meetings; DROP TABLE IF EXISTS tasks; DROP TABLE IF EXISTS people_sources; DROP TABLE IF EXISTS semantic_chunks; DROP TABLE IF EXISTS semantic_sources; PRAGMA user_version = 4;",
-        )?;
+                "DROP TABLE IF EXISTS meeting_stems; DROP TABLE IF EXISTS meetings; DROP TABLE IF EXISTS tasks; DROP TABLE IF EXISTS people_sources; DROP TABLE IF EXISTS semantic_chunks; DROP TABLE IF EXISTS semantic_sources; PRAGMA user_version = 4;",
+            )?;
+            connection.execute_batch(
+                "CREATE TABLE IF NOT EXISTS semantic_chunks (id INTEGER PRIMARY KEY, path TEXT NOT NULL, model TEXT NOT NULL, stamp TEXT NOT NULL, local INTEGER NOT NULL, chunk TEXT NOT NULL, vector BLOB NOT NULL);
+                CREATE INDEX IF NOT EXISTS semantic_model_path ON semantic_chunks(model,path);
+                CREATE TABLE IF NOT EXISTS semantic_sources(path TEXT NOT NULL, model TEXT NOT NULL, stamp TEXT NOT NULL, local INTEGER NOT NULL, PRIMARY KEY(path,model));
+                CREATE TABLE IF NOT EXISTS people_sources (path TEXT PRIMARY KEY, stamp TEXT NOT NULL, item TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS tasks (path TEXT NOT NULL, line INTEGER NOT NULL, item TEXT NOT NULL, PRIMARY KEY(path, line));
+                CREATE VIRTUAL TABLE IF NOT EXISTS meetings USING fts5(
+                    meeting_id UNINDEXED, path UNINDEXED, stamp UNINDEXED,
+                    title, notes, enhanced, transcript,
+                    tokenize = 'unicode61 remove_diacritics 2'
+                );",
+            )?;
         }
-    }
-    connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS semantic_chunks (id INTEGER PRIMARY KEY, path TEXT NOT NULL, model TEXT NOT NULL, stamp TEXT NOT NULL, local INTEGER NOT NULL, chunk TEXT NOT NULL, vector BLOB NOT NULL);
-        CREATE INDEX IF NOT EXISTS semantic_model_path ON semantic_chunks(model,path);
-        CREATE TABLE IF NOT EXISTS semantic_sources(path TEXT NOT NULL, model TEXT NOT NULL, stamp TEXT NOT NULL, local INTEGER NOT NULL, PRIMARY KEY(path,model));
-        CREATE TABLE IF NOT EXISTS people_sources (path TEXT PRIMARY KEY, stamp TEXT NOT NULL, item TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS tasks (path TEXT NOT NULL, line INTEGER NOT NULL, item TEXT NOT NULL, PRIMARY KEY(path, line));
-        CREATE VIRTUAL TABLE IF NOT EXISTS meetings USING fts5(
-            meeting_id UNINDEXED, path UNINDEXED, stamp UNINDEXED,
-            title, notes, enhanced, transcript,
-            tokenize = 'unicode61 remove_diacritics 2'
-        );",
-    )?;
-    connection
-        .prepare("SELECT path,model,stamp,local,chunk,vector FROM semantic_chunks LIMIT 0")?;
-    if initializing {
+        connection
+            .prepare("SELECT path,model,stamp,local,chunk,vector FROM semantic_chunks LIMIT 0")?;
         connection.execute_batch("COMMIT")?;
+    } else {
+        connection
+            .prepare("SELECT path,model,stamp,local,chunk,vector FROM semantic_chunks LIMIT 0")?;
     }
     connection.prepare("SELECT path,model,stamp,local FROM semantic_sources LIMIT 0")?;
     connection.prepare("SELECT path, line, item FROM tasks LIMIT 0")?;
