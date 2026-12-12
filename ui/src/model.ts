@@ -30,6 +30,7 @@ export type Meeting = {
   segments: Segment[];
   attachments: string[];
   audio?: string;
+  audioTracks?: { system: boolean; mic: boolean };
   conflict?: string;
   conflictField?: "summary" | "notes";
   stage?: number;

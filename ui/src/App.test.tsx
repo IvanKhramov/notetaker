@@ -105,6 +105,65 @@ describe("Библиотека", () => {
   });
 });
 describe("Документ", () => {
+  it("переключает аудиоканалы с сохранением позиции, скорости и паузы", async () => {
+    const api = await start(true);
+    const load = vi.spyOn(api, "meetingAudio").mockResolvedValue(new Blob());
+    const play = vi
+      .spyOn(HTMLMediaElement.prototype, "play")
+      .mockResolvedValue();
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "readyState", "get").mockReturnValue(
+      1,
+    );
+    const revoke = vi.fn();
+    vi.stubGlobal(
+      "URL",
+      class extends URL {
+        static createObjectURL = () => "blob:" + load.mock.calls.length;
+        static revokeObjectURL = revoke;
+      },
+    );
+    try {
+      click("Посмотреть пример встречи");
+      await screen.findByLabelText("Название встречи");
+      click("Источник");
+      await act(async () => click(/К реплике/));
+      const channels = within(field("Аудиоканал"));
+      const player = () => document.querySelector("audio")!;
+      const option = (name: string) => channels.getByRole("button", { name });
+      expect(option("Все")).toHaveAttribute("aria-pressed", "true");
+      expect(load).toHaveBeenLastCalledWith("demo", "all");
+      fireEvent.loadedMetadata(player());
+      expect(player().currentTime).toBe(12);
+      click("1x");
+      click("Воспроизвести");
+      player().currentTime = 27.25;
+      await act(async () => fireEvent.click(option("Собеседники")));
+      expect(load).toHaveBeenLastCalledWith("demo", "system");
+      expect(revoke).toHaveBeenCalledWith("blob:1");
+      expect(option("Собеседники")).toHaveAttribute("aria-pressed", "true");
+      fireEvent.loadedMetadata(player());
+      expect(player().currentTime).toBe(27.25);
+      expect(player().playbackRate).toBe(1.5);
+      expect(play).toHaveBeenCalledTimes(2);
+      click("Пауза аудио");
+      await act(async () => fireEvent.click(option("Я")));
+      expect(load).toHaveBeenLastCalledWith("demo", "mic");
+      expect(option("Я")).toHaveAttribute("aria-pressed", "true");
+      fireEvent.loadedMetadata(player());
+      expect(player().currentTime).toBe(27.25);
+      expect(play).toHaveBeenCalledTimes(2);
+      await act(async () => fireEvent.click(option("Все")));
+      expect(load).toHaveBeenLastCalledWith("demo", "all");
+      fireEvent.loadedMetadata(player());
+      expect(player().currentTime).toBe(27.25);
+      click("Закрыть транскрипт");
+      expect(revoke).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  });
   it("меняет исходную задачу в объединённом документе и обновляет счётчик", async () => {
     await example();
     expect(button("Задачи 3")).toBeVisible();

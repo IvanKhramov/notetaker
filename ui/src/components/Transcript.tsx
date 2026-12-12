@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowDown, Pause, Play, X, Copy } from "lucide-react";
+import type { AudioChannel } from "../api/bridge";
 import { clock, type Meeting, type Segment } from "../model";
 import { useWorkspace } from "../context";
+
+const channels = [
+  ["all", "Все"],
+  ["system", "Собеседники"],
+  ["mic", "Я"],
+] as const;
 
 export function Transcript({
   m,
@@ -20,26 +27,44 @@ export function Transcript({
   const [time, seek] = useState(0);
   const [speed, rate] = useState(1);
   const [playing, play] = useState(false);
+  const [channel, setChannel] = useState<AudioChannel>("all");
   const [url, setUrl] = useState<string>();
   const audio = useRef<HTMLAudioElement>(null);
   const turns = useRef<HTMLDivElement>(null);
+  const available = api.demo || m.audio === "available";
   useEffect(() => {
+    if (!available) return;
     let cancelled = false,
       objectUrl: string | undefined;
     api
-      .audio(m)
+      .meetingAudio(m.id, channel)
       .then((blob) => {
         if (!cancelled && blob) {
           objectUrl = URL.createObjectURL(blob);
           setUrl(objectUrl);
         }
       })
-      .catch(error);
+      .catch((e) => {
+        if (cancelled) return;
+        play(false);
+        error(e);
+      });
     return () => {
       cancelled = true;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [m.id, api]);
+  }, [m.id, api, available, channel]);
+  function switchChannel(next: AudioChannel) {
+    if (next === channel) return;
+    const player = audio.current;
+    if (player) {
+      if (player.readyState >= HTMLMediaElement.HAVE_METADATA)
+        seek(player.currentTime);
+      player.pause();
+    }
+    setUrl(undefined);
+    setChannel(next);
+  }
   function jump(seconds: number) {
     if (audio.current && url) audio.current.currentTime = seconds;
     seek(seconds);
@@ -51,15 +76,15 @@ export function Transcript({
         .getElementById("turn-" + target.id)
         ?.scrollIntoView({ block: "center" });
     }
-  }, [target, url]);
+  }, [target?.id, target?.seconds]);
   useEffect(() => {
-    if (!playing || url) return;
+    if (!api.demo || !playing || url) return;
     const id = setInterval(
       () => seek((t) => Math.min(m.duration, t + 0.25 * speed)),
       250,
     );
     return () => clearInterval(id);
-  }, [playing, url, speed, m.duration]);
+  }, [api.demo, playing, url, speed, m.duration]);
   useEffect(() => {
     if (playing && time >= m.duration) play(false);
   }, [time, m.duration, playing]);
@@ -74,15 +99,18 @@ export function Transcript({
       ],
     });
   }
+  function startPlayback(player: HTMLAudioElement) {
+    player.play().catch((e) => {
+      if (player !== audio.current) return;
+      play(false);
+      error(e);
+    });
+  }
   function toggle() {
     if (time >= m.duration) jump(0);
     if (url && audio.current) {
       if (playing) audio.current.pause();
-      else
-        audio.current.play().catch((e) => {
-          play(false);
-          error(e);
-        });
+      else startPlayback(audio.current);
     }
     play(!playing);
   }
@@ -228,39 +256,64 @@ export function Transcript({
           <ArrowDown />К последней реплике
         </button>
       </div>
-      <audio
-        ref={audio}
-        src={url}
-        onTimeUpdate={(e) => seek(e.currentTarget.currentTime)}
-        onEnded={() => play(false)}
-      />
-      <div className="line player" aria-label="Аудио Opus">
-        <button
-          disabled={!m.duration || (!url && !api.demo)}
-          aria-label={playing ? "Пауза аудио" : "Воспроизвести"}
-          onClick={toggle}
-        >
-          {playing ? <Pause /> : <Play />}
-        </button>
-        <small>{clock(time)}</small>
-        <input
-          aria-label="Позиция аудио"
-          className="grow"
-          type="range"
-          min={0}
-          max={m.duration}
-          value={time}
-          onChange={(e) => jump(+e.target.value)}
-        />
-        <button
-          onClick={() => {
-            const next = speed === 2 ? 1 : speed + 0.5;
-            rate(next);
-            if (audio.current) audio.current.playbackRate = next;
+      {url && (
+        <audio
+          key={url}
+          ref={audio}
+          src={url}
+          onLoadedMetadata={({ currentTarget }) => {
+            currentTarget.currentTime = time;
+            currentTarget.playbackRate = speed;
+            if (playing) startPlayback(currentTarget);
           }}
-        >
-          {speed}x
-        </button>
+          onTimeUpdate={(e) => seek(e.currentTarget.currentTime)}
+          onEnded={() => play(false)}
+        />
+      )}
+      <div className="player" role="group" aria-label="Аудио встречи">
+        <div className="audioChannels" role="group" aria-label="Аудиоканал">
+          {channels.map(([value, label]) => (
+            <button
+              key={value}
+              aria-pressed={channel === value}
+              disabled={
+                !available ||
+                (value !== "all" && m.audioTracks && !m.audioTracks[value])
+              }
+              onClick={() => switchChannel(value)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div className="line">
+          <button
+            disabled={!m.duration || (!url && !api.demo)}
+            aria-label={playing ? "Пауза аудио" : "Воспроизвести"}
+            onClick={toggle}
+          >
+            {playing ? <Pause /> : <Play />}
+          </button>
+          <small>{clock(time)}</small>
+          <input
+            aria-label="Позиция аудио"
+            className="grow"
+            type="range"
+            min={0}
+            max={m.duration}
+            value={time}
+            onChange={(e) => jump(+e.target.value)}
+          />
+          <button
+            onClick={() => {
+              const next = speed === 2 ? 1 : speed + 0.5;
+              rate(next);
+              if (audio.current) audio.current.playbackRate = next;
+            }}
+          >
+            {speed}x
+          </button>
+        </div>
       </div>
     </aside>
   );

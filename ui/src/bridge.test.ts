@@ -20,6 +20,14 @@ it("вызывает IPC в Tauri, не подменяет сбой демоби
       "pause_recording",
       "resume_recording",
     ]);
+    invoke.mockResolvedValue(new ArrayBuffer(44));
+    const wav = await api.meetingAudio("meeting-id", "mic");
+    expect(invoke.mock.lastCall?.slice(0, 2)).toEqual([
+      "meeting_audio",
+      { id: "meeting-id", channel: "mic" },
+    ]);
+    expect(wav?.type).toBe("audio/wav");
+    expect(wav?.size).toBe(44);
   } finally {
     vi.unstubAllGlobals();
   }

@@ -23,6 +23,7 @@ interface Detail {
   merged_blocks: { evidence?: { segment_id: string } }[];
   sync_conflicts: { source: string; theirs: string }[];
   audio_status: string;
+  audio_paths: { mic: string | null; system: string | null };
 }
 type Device = {
   id: string;
@@ -70,6 +71,10 @@ function meeting(d: Detail): Meeting {
     conflictField: conflict?.source === "notes.md" ? "notes" : "summary",
     evidence: d.merged_blocks.find((b) => b.evidence)?.evidence?.segment_id,
     audio: d.audio_status,
+    audioTracks: {
+      system: !!d.audio_paths.system,
+      mic: !!d.audio_paths.mic,
+    },
   };
 }
 const get = async (id: string) =>
@@ -261,10 +266,9 @@ export function nativeBridge(): Bridge {
       ].indexOf(s.milestones.at(-1) ?? "audio_saved");
       return { stage: Math.max(0, stage), eta: s.eta_secs };
     },
-    async audio(m) {
-      if (m.audio !== "available") return;
-      const bytes = await invoke<ArrayBuffer>("meeting_audio", { id: m.id });
-      return new Blob([bytes], { type: "audio/ogg; codecs=opus" });
+    async meetingAudio(id, channel = "all") {
+      const bytes = await invoke<ArrayBuffer>("meeting_audio", { id, channel });
+      return new Blob([bytes], { type: "audio/wav" });
     },
     async digest(start, end, folder) {
       return (
