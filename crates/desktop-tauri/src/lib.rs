@@ -1,0 +1,522 @@
+//! Local Tauri IPC. Only the host resolves meeting ids to files and reads credentials.
+mod probe;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use chrono::{Local, NaiveDate, Utc};
+use notetaker_capture::{LiveOptions, inventory, live_sources};
+use notetaker_core::{
+    Meeting, MeetingMeta,
+    calendar::{EventLink, is_allowed_call_link},
+    sharing::MergeChoice,
+};
+use notetaker_llm::{self as llm, Cancellation, Config, OsCredentialStore, ktalk};
+use notetaker_pipeline::{AsrConfig, RecordingConfig, RecordingSession};
+use notetaker_service::{
+    AppSettings, AudioDeviceDto, DigestDto, Library, MeetingDetail, MeetingListItem, Mode,
+    NotetakerService, PrivacySummaryDto, ReadinessItem, RecordingPhase, RecordingStateDto,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tauri::State;
+use uuid::Uuid;
+
+struct Backend {
+    service: NotetakerService,
+    settings: AppSettings,
+    library: Library,
+    trash: HashMap<Uuid, PathBuf>,
+    events: HashMap<String, EventLink>,
+}
+type Shared = Arc<Mutex<Backend>>;
+type Reply<T> = Result<T, String>;
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Reply<T> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+// Service revision snapshots and the recording session are owned by one instance.
+macro_rules! command {
+    ($name:ident($($arg:ident:$ty:ty),* $(,)?) -> $output:ty, |$b:ident| $body:block) => {
+        #[tauri::command]
+        async fn $name(state:State<'_,Shared>, $($arg:$ty),*)->Reply<$output>{
+            let shared=state.inner().clone();
+            blocking(move ||{
+                let mut guard=shared.lock().map_err(|_| anyhow::anyhow!("Сервис недоступен"))?;
+                let $b=&mut *guard;
+                $body
+            }).await
+        }
+    }
+}
+
+fn lookup(library: &Library, id: Uuid) -> Result<Meeting> {
+    let mut matches = library
+        .list_meetings_with_meta()?
+        .into_iter()
+        .filter(|(_, meta)| meta.id == id);
+    let (m, _) = matches.next().context("Встреча не найдена")?;
+    ensure!(matches.next().is_none(), "Повтор идентификатора встречи");
+    m.validate_source_paths()?;
+    Ok(m)
+}
+
+command!(
+    list_meetings(query: String, folder: Option<String>) -> Vec<MeetingListItem>,
+    |b| { b.service.list_meetings(&query, folder.as_deref(), None) }
+);
+command!(get_meeting(id: Uuid) -> MeetingDetail, |b| {
+    b.service.get_meeting(id)
+});
+command!(demo_meeting()->MeetingDetail,|b|{Ok(b.service.demo_meeting().meeting)});
+command!(save_notes(id: Uuid, notes: String) -> (), |b| {
+    b.service.save_notes(id, &notes)
+});
+command!(save_summary(id: Uuid, enhanced: String) -> (), |b| {
+    b.service.save_summary(id, &enhanced)
+});
+command!(rename_meeting(id: Uuid, title: String) -> (), |b| {
+    b.service.rename_meeting(id, &title)
+});
+command!(
+    bulk_move_folder(ids: Vec<Uuid>, folder: Option<String>) -> (),
+    |b| { b.service.bulk_move_folder(&ids, folder.as_deref()) }
+);
+command!(list_folders()->Vec<String>,|b|{Ok(b.library.load_folders()?.value.into_keys().collect())});
+command!(create_folder(name: String) -> (), |b| {
+    let mut folders = b.library.load_folders()?;
+    folders.value.entry(name).or_default();
+    b.library.save_folders(&folders.value, folders.revision)?;
+    Ok(())
+});
+command!(trash_meeting(id: Uuid) -> (), |b| {
+    let receipt = b.service.trash_meeting(id)?;
+    b.trash.insert(id, receipt.trash_path);
+    Ok(())
+});
+command!(restore_trashed_meeting(id: Uuid) -> (), |b| {
+    b.service
+        .restore_trashed_meeting(b.trash.get(&id).context("Нет записи в корзине")?)?;
+    b.trash.remove(&id);
+    Ok(())
+});
+command!(
+    merge_conflict(id: Uuid, mine: String, theirs: String, text: String) -> (),
+    |b| {
+        let meeting = lookup(&b.library, id)?;
+        let mut conflict = meeting
+            .sync_conflicts()?
+            .into_iter()
+            .next()
+            .context("Нет конфликта")?;
+        ensure!(
+            conflict.mine.value == mine && conflict.theirs.value == theirs,
+            "Файлы изменились. Обновите сравнение"
+        );
+        // Keep both original revisions. Core rechecks them under the normal write path.
+        conflict.mine.value = text;
+        meeting.merge_sync_conflict(&conflict, MergeChoice::Mine)?;
+        b.service.get_meeting(id)?;
+        Ok(())
+    }
+);
+
+#[derive(Deserialize)]
+struct Edit {
+    id: Uuid,
+    before: String,
+    text: String,
+    name: Option<String>,
+}
+command!(edit_transcript(id: Uuid, edits: Vec<Edit>) -> (), |b| {
+    let meeting = lookup(&b.library, id)?;
+    let mut source = meeting.load_transcript()?;
+    for edit in edits {
+        let segment = source
+            .value
+            .segments
+            .iter_mut()
+            .find(|s| s.id == edit.id)
+            .context("Реплика не найдена")?;
+        ensure!(segment.text == edit.before, "Реплика уже изменена");
+        if segment.text != edit.text {
+            segment.text = edit.text;
+            segment.edited = true;
+        }
+        if let Some(name) = edit.name {
+            let speaker = segment.speaker.0.clone();
+            source.value.rename_speaker(&speaker, &name);
+        }
+    }
+    meeting.save_transcript(&source.value, source.revision)?;
+    Ok(())
+});
+
+command!(
+    build_digest(start: NaiveDate, end: NaiveDate, folder: Option<String>) -> DigestDto,
+    |b| { b.service.build_digest(start, end, folder.as_deref()) }
+);
+command!(privacy_summary()->PrivacySummaryDto,|b|{Ok(b.service.privacy_summary())});
+command!(readiness_checklist()->Vec<ReadinessItem>,|b|{Ok(b.service.readiness_checklist())});
+command!(preferences()->Value,|b|{
+    let s=&b.settings;
+    let mut providers=vec!["По умолчанию".to_string()];
+    if let Ok(config)=Config::load(){
+        providers.extend(config.providers.iter().filter(|p|p.validate(s.mode).is_ok()).map(|p|p.id.clone()));
+    }
+    Ok(json!({"name":s.user_name,"dark":s.theme.as_str()==Some("dark"),"onboarded":s.onboarding_complete.unwrap_or(false),
+        "calendar":!s.calendars.is_empty(),"provider":"По умолчанию","providers":providers,"hybrid":s.mode==Mode::Hybrid}))
+});
+fn sources() -> Result<Vec<(String, u32)>> {
+    let inventory = inventory()?;
+    Ok(inventory
+        .processes
+        .iter()
+        .filter(|p| {
+            inventory
+                .sessions
+                .iter()
+                .any(|s| s.active && s.pid == p.pid)
+        })
+        .map(|p| (format!("{} ({})", p.exe, p.pid), p.pid))
+        .collect())
+}
+command!(list_sources()->Vec<String>,|_b|{
+    let mut result=vec!["Система".to_owned()];
+    result.extend(sources()?.into_iter().map(|(name,_)|name));
+    Ok(result)
+});
+command!(list_audio_devices()->Vec<AudioDeviceDto>,|b|{b.service.list_audio_devices()});
+command!(live_transcript(id: Uuid) -> Vec<Value>, |b| {
+    let transcript = lookup(&b.library, id)?.read_transcript()?;
+    Ok(transcript
+        .segments
+        .iter()
+        .map(|s| {
+            json!({
+                "id":s.id,"speaker":transcript.speaker_name(&s.speaker.0),
+                "text":s.text,"seconds":s.start_ms as f64/1000.0
+            })
+        })
+        .collect())
+});
+command!(recording_status()->RecordingStateDto,|b|{Ok(b.service.recording_status())});
+command!(pause_recording()->(),|b|{b.service.pause_recording()});
+command!(resume_recording()->(),|b|{b.service.resume_recording()});
+command!(stop_recording()->(),|b|{b.service.stop_recording()});
+
+fn template_id(label: &str) -> &'static str {
+    match label {
+        "Кратко" => "standup",
+        "План действий" => "followup-team",
+        _ => "general",
+    }
+}
+
+command!(
+    create_meeting(
+        title: String,
+        folder: Option<String>,
+        notes: String,
+        series: Option<String>,
+    ) -> MeetingDetail,
+    |b| {
+        let mut meta = MeetingMeta::new(title, Utc::now());
+        meta.folder = folder;
+        meta.calendar_event = series.and_then(|key| b.events.get(&key).cloned());
+        meta.ended_at = Some(meta.started_at);
+        let id = meta.id;
+        b.library.create_meeting(meta)?;
+        b.service.save_notes(id, &notes)?;
+        b.service.get_meeting(id)
+    }
+);
+
+command!(
+    start_recording(
+        title: String,
+        folder: Option<String>,
+        template: String,
+        microphone: Option<String>,
+        source: String,
+        series: Option<String>,
+    ) -> MeetingDetail,
+    |b| {
+        ensure!(
+            b.service.recording_status().phase == RecordingPhase::Idle,
+            "Запись уже идёт"
+        );
+        let preflight =
+            b.service
+                .preflight_recording(&title, folder.as_deref(), series.as_deref())?;
+        ensure!(
+            b.settings.mode != Mode::Local || preflight.effective_mode == Mode::Local,
+            "В папке включён гибридный режим. Проверьте настройки перед записью."
+        );
+        let mut meta = MeetingMeta::new(title, Utc::now());
+        meta.folder = preflight.folder;
+        meta.mode = preflight.effective_mode;
+        meta.template = if template == "Обычный" {
+            preflight.template
+        } else {
+            Some(template_id(&template).into())
+        };
+        meta.calendar_event = series.and_then(|key| b.events.get(&key).cloned());
+        let link = meta
+            .calendar_event
+            .as_ref()
+            .and_then(|e| e.call_url.clone())
+            .filter(|url| is_allowed_call_link(url));
+        let id = meta.id;
+        let process_id = if source == "Система" {
+            None
+        } else {
+            Some(
+                sources()?
+                    .into_iter()
+                    .find(|(name, _)| *name == source)
+                    .context("Источник больше не доступен")?
+                    .1,
+            )
+        };
+        let [mic, system] = live_sources(LiveOptions {
+            process_id,
+            microphone_id: microphone.or(preflight.microphone_id),
+            ..Default::default()
+        })?;
+        let mut asr = AsrConfig::new(&b.settings.model)?;
+        asr.num_threads = b.settings.asr_threads;
+        let options = RecordingConfig {
+            retention: b
+                .settings
+                .retention_days
+                .map(|d| Duration::from_secs(u64::from(d) * 86400)),
+            auto_stop_after_silence: (b.settings.auto_stop_minutes > 0)
+                .then(|| Duration::from_secs(u64::from(b.settings.auto_stop_minutes) * 60)),
+            ..Default::default()
+        };
+        if let Some(url) = link {
+            open::that_detached(url)?;
+        }
+        let session = RecordingSession::start(
+            b.library.clone(),
+            meta,
+            [Box::new(mic), Box::new(system)],
+            asr,
+            options,
+        )?;
+        b.service.attach_recording(session)?;
+
+        b.service.get_meeting(id)
+    }
+);
+
+// Network and model operations must never hold the recording mutex.
+fn library(state: &State<'_, Shared>) -> Reply<Library> {
+    state
+        .lock()
+        .map(|b| b.library.clone())
+        .map_err(|_| "Сервис недоступен".into())
+}
+
+#[tauri::command]
+async fn meeting_audio(state: State<'_, Shared>, id: Uuid) -> Reply<tauri::ipc::Response> {
+    let lib = library(&state)?;
+    blocking(move || {
+        let m = lookup(&lib, id)?;
+        let path = [m.system_audio_path(), m.mic_audio_path()]
+            .into_iter()
+            .find(|p| p.is_file() && p.canonicalize().is_ok_and(|real| real == *p))
+            .context("Аудио недоступно")?;
+        Ok(tauri::ipc::Response::new(std::fs::read(path)?))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn ask(
+    state: State<'_, Shared>,
+    question: String,
+    provider: Option<String>,
+    id: Option<Uuid>,
+    folder: Option<String>,
+) -> Reply<String> {
+    let lib = library(&state)?;
+    blocking(move || {
+        let meeting = id.map(|id| lookup(&lib, id)).transpose()?;
+        let scope = match (&meeting, folder.as_deref()) {
+            (Some(m), _) => llm::ChatScope::Meeting(m),
+            (_, Some(f)) => llm::ChatScope::Folder(f),
+            _ => llm::ChatScope::All,
+        };
+        let mut config = Config::load()?;
+        if let Some(provider) = provider {
+            config.scenarios.chat = llm::ModelChoice {
+                provider,
+                model: String::new(),
+            };
+        }
+        Ok(llm::ask(
+            &lib,
+            scope,
+            &question,
+            &[],
+            &config,
+            Cancellation::default(),
+            &mut |_| {},
+        )?
+        .turn
+        .answer)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn summary_candidate(
+    state: State<'_, Shared>,
+    id: Uuid,
+    template: String,
+    provider: Option<String>,
+) -> Reply<String> {
+    let lib = library(&state)?;
+    blocking(move || {
+        let m = lookup(&lib, id)?;
+        let meta = m.read_meta()?;
+        let selected = Config::load()?.select_scenario(
+            meta.mode,
+            llm::Scenario::Summary,
+            provider.as_deref(),
+        )?;
+        let provider = llm::create_provider(selected, meta.mode, Cancellation::default())?;
+        let tpl = llm::Template::load(lib.root(), template_id(&template))?;
+        llm::enhance(
+            &meta,
+            &m.read_notes()?,
+            &m.read_transcript()?,
+            &tpl,
+            provider.as_ref(),
+            &mut |_| {},
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn ktalk_names(state: State<'_, Shared>, id: Uuid) -> Reply<Vec<String>> {
+    let lib = library(&state)?;
+    blocking(move || {
+        let meeting = lookup(&lib, id)?;
+        let config = ktalk::Settings::from_path(&Config::path()?)?.context("Толк не подключён")?;
+        let client = config.client(&OsCredentialStore)?;
+        let recording = ktalk::select_recording(&client, &meeting, None)?;
+        let remote = client.transcript(&recording.id)?;
+        let transcript = meeting.read_transcript()?;
+        let plan = ktalk::plan(
+            &transcript,
+            meeting.read_meta()?.started_at,
+            recording,
+            &remote,
+            None,
+        )?;
+        Ok(transcript
+            .segments
+            .iter()
+            .map(|s| {
+                let speaker = &s.speaker.0;
+                let mut names = plan.rows.iter().filter(|r| r.speaker == *speaker);
+                if let Some(row) = names.next()
+                    && names.next().is_none()
+                    && transcript.speaker_identity(speaker).is_none()
+                {
+                    return row.participant.clone();
+                }
+                transcript.speaker_name(speaker).to_owned()
+            })
+            .collect())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn calendar_events(state: State<'_, Shared>) -> Reply<Vec<Value>> {
+    let shared = state.inner().clone();
+    blocking(move ||{
+        let settings=shared.lock().map_err(|_|anyhow::anyhow!("Сервис недоступен"))?.settings.clone();
+        let subscriptions=settings.calendars.into_iter().map(|s|s.try_into()).collect::<Result<Vec<llm::calendar::Subscription>,_>>()?;
+        if subscriptions.is_empty(){return Ok(vec![])}
+        let now=Utc::now();
+        let mut events=llm::calendar::refresh(&subscriptions,&settings.calendar_timezone,now,&OsCredentialStore,&Cancellation::default())?.into_iter()
+            .flat_map(|s|s.events).filter(|e|!e.all_day&&e.end>now).collect::<Vec<_>>();
+        events.sort_by_key(|e|e.start);
+        events.truncate(3);
+        let mut b=shared.lock().map_err(|_|anyhow::anyhow!("Сервис недоступен"))?;
+        b.service.set_calendar_events(events.iter().map(|e|e.link.clone()));
+        b.events=events.iter().map(|e|(e.link.uid.clone(),e.link.clone())).collect();
+        events.into_iter().map(|e|{
+            let p=b.service.preflight_recording(&e.link.title,None,Some(&e.link.uid))?;
+            Ok(json!({"title":e.link.title,"time":e.start.with_timezone(&Local).format("%d.%m %H:%M").to_string(),"folder":p.folder.unwrap_or_default(),"series":e.link.uid}))
+        }).collect()
+    }).await
+}
+
+pub fn run() -> Result<()> {
+    let settings = AppSettings::load()?;
+    let library = Library::open(&settings.library)?;
+    let backend = Backend {
+        service: NotetakerService::new(library.clone(), settings.clone()),
+        library,
+        settings,
+        trash: HashMap::new(),
+        events: HashMap::new(),
+    };
+    tauri::Builder::default()
+        .manage(probe::Probe::default())
+        .manage(Arc::new(Mutex::new(backend)))
+        .invoke_handler(tauri::generate_handler![
+            probe::rehearse,
+            probe::cancel_rehearsal,
+            list_meetings,
+            get_meeting,
+            demo_meeting,
+            save_notes,
+            save_summary,
+            rename_meeting,
+            bulk_move_folder,
+            list_folders,
+            create_folder,
+            trash_meeting,
+            restore_trashed_meeting,
+            merge_conflict,
+            edit_transcript,
+            build_digest,
+            privacy_summary,
+            readiness_checklist,
+            preferences,
+            list_sources,
+            list_audio_devices,
+            live_transcript,
+            recording_status,
+            pause_recording,
+            resume_recording,
+            stop_recording,
+            create_meeting,
+            start_recording,
+            meeting_audio,
+            ask,
+            summary_candidate,
+            ktalk_names,
+            calendar_events
+        ])
+        .run(tauri::generate_context!())?;
+    Ok(())
+}

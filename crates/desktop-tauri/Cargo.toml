@@ -1,0 +1,30 @@
+[package]
+name = "notetaker-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Standalone until the platform build jobs have WebView prerequisites.
+[workspace]
+resolver = "3"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+notetaker-capture = { path = "../capture" }
+notetaker-core = { path = "../core" }
+notetaker-llm = { path = "../llm" }
+notetaker-pipeline = { path = "../pipeline" }
+notetaker-service = { path = "../service" }
+open = "5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+uuid = { version = "1", features = ["serde"] }
