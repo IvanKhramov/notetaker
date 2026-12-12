@@ -60,7 +60,7 @@ impl Settings {
             .transpose()
     }
     pub fn save_to(&self, path: &std::path::Path) -> Result<()> {
-        client::base_url(&self.base_url)?;
+        self.validate()?;
         crate::config_write::save(
             path,
             crate::config_write::Section::Ktalk,
@@ -79,19 +79,35 @@ impl Settings {
     }
     pub fn validate(&self) -> Result<()> {
         client::base_url(&self.base_url)?;
+        ensure!(
+            !self.credential_id.is_empty()
+                && self
+                    .credential_id
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                && !matches!(self.credential_id.as_str(), "." | ".."),
+            "Некорректное имя ключа Толка"
+        );
+        ensure!(
+            self.api_key_env
+                .as_deref()
+                .is_none_or(|name| !name.trim().is_empty() && !name.contains(['=', '\0'])),
+            "Укажите имя переменной окружения с ключом Толка"
+        );
         Ok(())
     }
     pub fn save_key(&self, key: &str, store: &dyn CredentialStore) -> Result<()> {
+        self.validate()?;
         let origin = client::base_url(&self.base_url)?
             .origin()
             .ascii_serialization();
-        ensure!(!self.credential_id.is_empty(), "Укажите имя ключа Толка");
         store.write_many(&[
             (&format!("ktalk/{}", self.credential_id), key),
             (&format!("ktalk-origin/{}", self.credential_id), &origin),
         ])
     }
     pub fn client(&self, store: &dyn CredentialStore) -> Result<Client> {
+        self.validate()?;
         let origin = client::base_url(&self.base_url)?
             .origin()
             .ascii_serialization();
@@ -111,6 +127,22 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_validate_key_sources() {
+        let mut settings = super::Settings {
+            base_url: "https://space.ktalk.ru".into(),
+            credential_id: "work".into(),
+            api_key_env: Some(String::new()),
+            extra: Default::default(),
+        };
+        assert!(settings.validate().is_err());
+        settings.api_key_env = None;
+        assert!(settings.validate().is_ok());
+        for id in ["", " ", "../work", "a/b", "a\\b", "a\0b"] {
+            settings.credential_id = id.into();
+            assert!(settings.validate().is_err());
+        }
+    }
     #[test]
     fn integration_section_saves_without_ai_and_preserves_other_tables() {
         let root = tempfile::tempdir().unwrap();

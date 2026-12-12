@@ -35,11 +35,11 @@ fn server() -> MutexGuard<'static, Option<Server>> {
 }
 
 /// Keeps the server running while a request uses it.
-pub struct Lease(());
+pub struct Lease(String);
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        if let Some(server) = server().as_mut() {
+        if let Some(server) = server().as_mut().filter(|s| s.key == self.0) {
             server.active = server.active.saturating_sub(1);
             server.last_used = Instant::now();
         }
@@ -48,21 +48,30 @@ impl Drop for Lease {
 
 /// The OpenAI-compatible base URL and key of the running server, starting it when needed.
 pub fn acquire() -> Result<(String, String, Lease)> {
+    // Serialize launches while allowing idle checks and lease drops during startup.
+    static LAUNCH: Mutex<()> = Mutex::new(());
+    let _launch = LAUNCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut slot = server();
     if let Some(running) = slot.as_mut() {
         if running.child.try_wait()?.is_none() {
             running.active += 1;
-            return Ok((running.base_url.clone(), running.key.clone(), Lease(())));
+            return Ok((
+                running.base_url.clone(),
+                running.key.clone(),
+                Lease(running.key.clone()),
+            ));
         }
         *slot = None;
     }
+    drop(slot);
     let mut started = start()?;
     started.active = 1;
     let endpoint = (started.base_url.clone(), started.key.clone());
-    *slot = Some(started);
-    drop(slot);
+    *server() = Some(started);
     watch_idle();
-    Ok((endpoint.0, endpoint.1, Lease(())))
+    Ok((endpoint.0, endpoint.1.clone(), Lease(endpoint.1)))
 }
 
 fn start() -> Result<Server> {
@@ -83,7 +92,7 @@ fn start() -> Result<Server> {
         .arg("--model")
         .arg(&model)
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-        .args(["--api-key", &key])
+        .env("LLAMA_API_KEY", &key)
         .args(["--ctx-size", &CONTEXT_TOKENS.to_string()])
         // Notes need the answer, not a long hidden chain of thought.
         .args(["--reasoning-budget", "0"])
@@ -98,9 +107,10 @@ fn start() -> Result<Server> {
     }
     let mut child = process::spawn(&mut command, Kind::Background)
         .context("Не удалось запустить локальный AI")?;
-    let health = format!("http://127.0.0.1:{port}/health");
+    let health = format!("http://127.0.0.1:{port}/v1/models");
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
         .build()?;
     let begun = Instant::now();
@@ -114,8 +124,16 @@ fn start() -> Result<Server> {
         // 503 while the weights load, 200 when ready.
         if client
             .get(&health)
+            .bearer_auth(&key)
             .send()
-            .is_ok_and(|response| response.status().is_success())
+            .is_ok_and(|response| {
+                response.status().is_success()
+                    && response.json::<serde_json::Value>().is_ok_and(|body| {
+                        body["data"]
+                            .as_array()
+                            .is_some_and(|models| !models.is_empty())
+                    })
+            })
         {
             break;
         }

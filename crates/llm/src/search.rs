@@ -1,4 +1,4 @@
-//! Optional local search, with an explicit Hybrid-only remote alternative.
+//! Search via the local worker or an HTTP embedder. Off-device access requires Hybrid.
 use crate::{Config, OsCredentialStore, ProviderKind, resolve_key};
 use anyhow::{Context, Result, ensure};
 use notetaker_core::{
@@ -18,6 +18,8 @@ pub struct SearchOutcome {
 struct RemoteEmbedder {
     client: reqwest::blocking::Client,
     url: String,
+    local: bool,
+    cancel: crate::Cancellation,
     model: String,
     id: String,
     key: Option<String>,
@@ -36,8 +38,21 @@ impl RemoteEmbedder {
         );
         let url = format!("{}/embeddings", provider.base_url.trim_end_matches('/'));
         let id = format!("remote:{url}:{}", choice.model);
+        let local = provider.validate(Mode::Local).is_ok();
+        let mut client = reqwest::blocking::Client::builder();
+        if local {
+            client = client.no_proxy().resolve_to_addrs(
+                "localhost",
+                &[
+                    ([127, 0, 0, 1], 0).into(),
+                    (std::net::Ipv6Addr::LOCALHOST, 0).into(),
+                ],
+            );
+        }
         Ok(Self {
-            client: reqwest::blocking::Client::builder()
+            local,
+            cancel: Default::default(),
+            client: client
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(15))
                 .timeout(Duration::from_secs(90))
@@ -54,7 +69,7 @@ impl Embedder for RemoteEmbedder {
         &self.id
     }
     fn is_local(&self) -> bool {
-        false
+        self.local
     }
     fn embed(&mut self, text: &str, _query: bool) -> notetaker_core::Result<Vec<f32>> {
         let result = (|| -> Result<Vec<f32>> {
@@ -64,9 +79,17 @@ impl Embedder for RemoteEmbedder {
             if let Some(key) = &self.key {
                 request = request.bearer_auth(key);
             }
-            let response = request
-                .send()
-                .map_err(|_| anyhow::anyhow!("Embeddings: ошибка соединения"))?;
+            let response = crate::provider::retry_http(
+                &self.cancel,
+                |code| matches!(code, 429 | 500..=599),
+                || {
+                    request
+                        .try_clone()
+                        .context("Embeddings: некорректный запрос")?
+                        .send()
+                        .map_err(|_| anyhow::anyhow!("Embeddings: ошибка соединения"))
+                },
+            )?;
             ensure!(
                 response.status().is_success(),
                 "Embeddings: HTTP {}",
@@ -168,7 +191,7 @@ pub fn search(
             return Ok(outcome);
         }
         if let Ok(hits) = library.search_filtered(query, limit, mode, filter, Some(&mut embedder)) {
-            return Ok(SearchOutcome {hits,note:Some("Local-встречи ищутся только по словам; удалённые embeddings доступны только для Hybrid".into())});
+            return Ok(SearchOutcome {hits,note:(!embedder.is_local()).then(|| "Local-встречи ищутся только по словам; удалённые embeddings доступны только для Hybrid".into())});
         }
     }
     let mut outcome = keyword()?;
@@ -236,9 +259,10 @@ pub fn reindex(
     let mut embedder: Box<dyn Embedder> = if notetaker_core::embedding::installed() {
         Box::new(LazyLocal { inner: None })
     } else {
-        Box::new(RemoteEmbedder::new(
-            config.context("Скачайте модель поиска по смыслу в настройках")?,
-        )?)
+        let mut embedder =
+            RemoteEmbedder::new(config.context("Скачайте модель поиска по смыслу в настройках")?)?;
+        embedder.cancel = cancel.clone();
+        Box::new(embedder)
     };
     Ok(library.reindex_semantic(
         &mut IndexEmbedder {
@@ -300,7 +324,8 @@ mod tests {
     fn remote_index_sends_only_hybrid_text_to_embeddings_endpoint() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://remote.test:{}/v1", address.port());
         let config=Config::parse(&format!("[defaults]\nlocal='server'\nhybrid='server'\n[[providers]]\nid='server'\nkind='openai'\nbase_url='{base}'\nmodel='chat'\n[embeddings]\nprovider='server'\nmodel='embed'\n")).unwrap();
         let handle = thread::spawn(move || {
             let until = std::time::Instant::now() + Duration::from_secs(10);
@@ -358,6 +383,17 @@ mod tests {
             .write_notes("PUBLIC деньги")
             .unwrap();
         let mut embedder = RemoteEmbedder::new(&config).unwrap();
+        assert!(!embedder.is_local());
+        embedder.client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .resolve("remote.test", address)
+            .build()
+            .unwrap();
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            let mut config = config.clone();
+            config.providers[0].base_url = format!("http://{host}/v1");
+            assert!(RemoteEmbedder::new(&config).unwrap().is_local());
+        }
         let result = library
             .reindex_semantic(&mut embedder, false, &mut |_| {})
             .unwrap();

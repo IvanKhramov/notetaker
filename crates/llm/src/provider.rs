@@ -43,11 +43,84 @@ pub trait Provider: Send + Sync {
     fn is_cancelled(&self) -> bool {
         false
     }
+    /// Called before every outbound attempt, including HTTP retries.
+    fn complete_checked(
+        &self,
+        request: &CompletionRequest,
+        on_text: &mut dyn FnMut(&str),
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
+        check()?;
+        self.complete(request, on_text)
+    }
     fn complete(
         &self,
         request: &CompletionRequest,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<String>;
+}
+
+/// Never retry after handing a response stream to the caller. A server asking
+/// us to wait longer than the interactive budget gets the final word.
+pub(crate) fn retry_http(
+    cancel: &crate::Cancellation,
+    retryable: impl Fn(u16) -> bool,
+    mut send: impl FnMut() -> Result<Response>,
+) -> Result<Response> {
+    for attempt in 0..3 {
+        ensure!(!cancel.is_cancelled(), "Запрос отменён");
+        let response = send()?;
+        ensure!(!cancel.is_cancelled(), "Запрос отменён");
+        if attempt == 2 || !retryable(response.status().as_u16()) {
+            return Ok(response);
+        }
+        let delay = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| {
+                value
+                    .parse::<u64>()
+                    .ok()
+                    .map(Duration::from_secs)
+                    .or_else(|| {
+                        let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+                        Some(
+                            (date.to_utc() - chrono::Utc::now())
+                                .to_std()
+                                .unwrap_or_default(),
+                        )
+                    })
+            })
+            .unwrap_or_else(|| Duration::from_millis(500 << attempt));
+        if delay > Duration::from_secs(60) {
+            return Ok(response);
+        }
+        drop(response);
+        let deadline = std::time::Instant::now() + delay;
+        while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+            ensure!(!cancel.is_cancelled(), "Запрос отменён");
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
+    }
+    unreachable!("third attempt returns")
+}
+
+fn check_status(response: Response) -> Result<Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let hint = match status.as_u16() {
+        400 => "Проверьте параметры запроса и модель. Сократите текст или увеличьте контекст.",
+        401 | 403 => "Проверьте API-ключ и права доступа к модели.",
+        402 => "Проверьте баланс и квоту аккаунта.",
+        404 => "Проверьте адрес API и имя модели.",
+        429 => "Превышен лимит запросов. Повторите позже или проверьте квоту.",
+        500..=599 => "Сервис временно недоступен. Повторите позже.",
+        _ => "Проверьте настройки провайдера.",
+    };
+    bail!("AI: HTTP {status}. {hint}")
 }
 
 pub struct HttpProvider {
@@ -159,14 +232,7 @@ impl HttpProvider {
                 request.bearer_auth(key)
             };
         }
-        let response = request.send().map_err(|_| {
-            anyhow::anyhow!("Не удалось загрузить модели; проверьте VPN, адрес и ключ")
-        })?;
-        ensure!(
-            response.status().is_success(),
-            "Список моделей: HTTP {}",
-            response.status().as_u16()
-        );
+        let response = self.send(request, &|| Ok(()))?;
         parse_models(
             response
                 .json()
@@ -174,7 +240,30 @@ impl HttpProvider {
         )
     }
 
-    fn response(&self, body: Value) -> Result<Response> {
+    fn send(
+        &self,
+        request: reqwest::blocking::RequestBuilder,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Response> {
+        let response = retry_http(
+            &self.cancel,
+            |code| matches!(code, 429 | 502..=504 | 529),
+            || {
+                let request = request
+                    .try_clone()
+                    .context("Не удалось подготовить запрос AI")?;
+                check()?;
+                self.cancel.wait(move || {
+                    request.send().map_err(|_| {
+                        anyhow::anyhow!("Не удалось связаться с AI. Проверьте интернет, VPN, адрес и ключ в «Настройки → AI».")
+                    })
+                })
+            },
+        )?;
+        check_status(response)
+    }
+
+    fn response(&self, body: Value, check: &dyn Fn() -> Result<()>) -> Result<Response> {
         ensure!(!self.cancel.is_cancelled(), "Запрос отменён");
         let mut request = self.client.post(self.endpoint.clone()).json(&body);
         match self.config.kind {
@@ -190,21 +279,7 @@ impl HttpProvider {
             }
             _ => unreachable!("HTTP provider"),
         }
-        let response = request.send().map_err(|_| {
-            anyhow::anyhow!(
-                "Не удалось связаться с AI. Проверьте интернет, VPN, адрес и ключ в «Настройки → AI»."
-            )
-        })?;
-        ensure!(!self.cancel.is_cancelled(), "Запрос отменён");
-        let status = response.status();
-        // Error bodies may echo private inputs or credentials; never include them.
-        ensure!(
-            status.is_success(),
-            "AI ответил ошибкой {} {}. Проверьте ключ, модель и адрес в «Настройки → AI».",
-            status.as_u16(),
-            status.canonical_reason().unwrap_or("error")
-        );
-        Ok(response)
+        self.send(request, check)
     }
 }
 
@@ -222,6 +297,15 @@ impl Provider for HttpProvider {
         request: &CompletionRequest,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<String> {
+        self.complete_checked(request, on_text, &|| Ok(()))
+    }
+
+    fn complete_checked(
+        &self,
+        request: &CompletionRequest,
+        on_text: &mut dyn FnMut(&str),
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
         let text = match self.config.kind {
             ProviderKind::Openai => {
                 let mut body = json!({
@@ -233,7 +317,7 @@ impl Provider for HttpProvider {
                     "stream": true
                 });
                 body[output_token_parameter(&self.config)] = json!(request.max_output_tokens);
-                let response = self.response(body)?;
+                let response = self.response(body, check)?;
                 if response
                     .headers()
                     .get(reqwest::header::CONTENT_TYPE)
@@ -259,12 +343,15 @@ impl Provider for HttpProvider {
                 }
             }
             ProviderKind::Anthropic => {
-                let response = self.response(json!({
-                    "model": self.config.model,
-                    "system": request.system,
-                    "messages": [{"role": "user", "content": request.user}],
-                    "max_tokens": request.max_output_tokens
-                }))?;
+                let response = self.response(
+                    json!({
+                        "model": self.config.model,
+                        "system": request.system,
+                        "messages": [{"role": "user", "content": request.user}],
+                        "max_tokens": request.max_output_tokens
+                    }),
+                    check,
+                )?;
                 let value: Value = response.json().context("invalid Anthropic JSON response")?;
                 let blocks = value["content"]
                     .as_array()
@@ -348,7 +435,10 @@ fn read_sse(
             if let Some(choices) = value["choices"].as_array() {
                 for choice in choices {
                     limited |= choice["finish_reason"] == "length";
-                    if !choice["finish_reason"].is_null() {
+                    if choice["finish_reason"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                    {
                         finished = true;
                     }
                     if let Some(delta) = choice["delta"]["content"].as_str() {

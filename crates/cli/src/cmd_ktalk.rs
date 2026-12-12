@@ -72,9 +72,8 @@ fn load_settings(path: &std::path::Path) -> Result<ktalk::Settings> {
 pub fn run(args: Args) -> Result<()> {
     let settings = load_settings(&Config::path()?)?;
     let client = settings.client(&OsCredentialStore)?;
-    let owner = client.profile()?;
     match args.command {
-        Command::Status => println!("Толк: {}", owner.name()),
+        Command::Status => println!("Толк: {}", client.profile()?.name()),
         Command::Sync {
             meeting,
             dry_run,
@@ -92,12 +91,20 @@ pub fn run(args: Args) -> Result<()> {
             let local = meeting.load_transcript()?.value;
             let recording = ktalk::select_recording(&client, &meeting, recording.as_deref())?;
             let remote = client.transcript(&recording.id)?;
+            let needs_owner = !local.speaker_names.contains_key("me")
+                && !local.voice_rejected.contains("me")
+                && !local.voice_recognitions.contains_key("me")
+                && local
+                    .segments
+                    .iter()
+                    .any(|segment| segment.speaker.0 == "me" && !segment.edited);
+            let owner = needs_owner.then(|| client.profile()).transpose()?;
             let plan = ktalk::plan(
                 &local,
                 meeting.read_meta()?.started_at,
                 recording,
                 &remote,
-                None,
+                owner.as_ref(),
             )?;
             sync(&library, &meeting, &plan, dry_run, &mut std::io::stdout())?;
         }

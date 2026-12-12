@@ -31,15 +31,28 @@ pub trait CredentialStore {
 
 pub struct OsCredentialStore;
 
+/// Only a confirmed absent item may enter a legacy binding flow.
+#[derive(Debug)]
+pub struct CredentialNotFound;
+impl std::fmt::Display for CredentialNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ключ не найден в хранилище учётных данных")
+    }
+}
+impl std::error::Error for CredentialNotFound {}
+
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug)]
 pub(crate) struct KeychainAccessDenied;
 
+#[cfg(any(target_os = "macos", test))]
 impl std::fmt::Display for KeychainAccessDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Доступ к Keychain запрещён")
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl std::error::Error for KeychainAccessDenied {}
 
 pub fn resolve_key(config: &ProviderConfig, store: &dyn CredentialStore) -> Result<Option<String>> {
@@ -56,10 +69,14 @@ pub fn resolve_key(config: &ProviderConfig, store: &dyn CredentialStore) -> Resu
 #[cfg(not(any(windows, target_os = "macos")))]
 impl CredentialStore for OsCredentialStore {
     fn read(&self, _id: &str) -> Result<String> {
-        anyhow::bail!("Хранилище ключей доступно на Windows; используйте api_key_env в Расширенных")
+        anyhow::bail!(
+            "Хранилище ключей доступно на Windows и macOS; используйте api_key_env в Расширенных"
+        )
     }
     fn write(&self, _id: &str, _key: &str) -> Result<()> {
-        anyhow::bail!("Хранилище ключей доступно на Windows; используйте api_key_env в Расширенных")
+        anyhow::bail!(
+            "Хранилище ключей доступно на Windows и macOS; используйте api_key_env в Расширенных"
+        )
     }
 }
 
@@ -78,7 +95,14 @@ impl CredentialStore for OsCredentialStore {
                 None,
                 &mut credential,
             )
-            .map_err(|_| anyhow::anyhow!("Ключ LLM не найден в Credential Manager"))?;
+            .map_err(|error| {
+                if error.code() == windows::core::HRESULT::from_win32(1168) {
+                    // ERROR_NOT_FOUND
+                    anyhow::Error::from(CredentialNotFound)
+                } else {
+                    anyhow::anyhow!("Не удалось прочитать ключ в Credential Manager")
+                }
+            })?;
             let result = if (*credential).CredentialBlobSize == 0
                 || (*credential).CredentialBlob.is_null()
             {
@@ -125,6 +149,7 @@ impl CredentialStore for OsCredentialStore {
 /// Raw generic-password items, addressed by service and account.
 #[cfg(any(target_os = "macos", test))]
 trait RawItems {
+    fn lock_bundle(&self) -> Result<Option<std::fs::File>>;
     fn get(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>>;
     fn set(&self, service: &str, account: &str, data: &[u8]) -> Result<()>;
     /// Succeeds when the item is already absent.
@@ -165,31 +190,28 @@ impl<R: RawItems> Bundled<R> {
     /// One item per secret, written by versions up to 0.37.0.
     const LEGACY: &str = "notetaker/llm";
 
-    fn loaded_map<'a>(
+    fn reload_map<'a>(
         &self,
         state: &'a mut BundleState,
-        retry_denied: bool,
     ) -> Result<&'a mut BTreeMap<String, String>> {
-        if matches!(state, BundleState::Unloaded)
-            || (retry_denied && matches!(state, BundleState::Denied))
-        {
-            *state = BundleState::Unloaded;
-            let map = match self.raw.get(Self::SERVICE, Self::ACCOUNT) {
-                Ok(Some(bytes)) => serde_json::from_slice(&bytes)
-                    .context("Хранилище ключей в Keychain повреждено")?,
-                Ok(None) => BTreeMap::new(),
-                Err(error) => {
+        *state = BundleState::Unloaded;
+        let map = match self.raw.get(Self::SERVICE, Self::ACCOUNT) {
+            Ok(Some(bytes)) => {
+                serde_json::from_slice(&bytes).context("Хранилище ключей в Keychain повреждено")?
+            }
+            Ok(None) => BTreeMap::new(),
+            Err(error) => {
+                if error.is::<KeychainAccessDenied>() {
                     *state = BundleState::Denied;
-                    return Err(error);
                 }
-            };
-            *state = BundleState::Loaded(map);
-        }
-        match state {
-            BundleState::Loaded(map) => Ok(map),
-            BundleState::Denied => Err(KeychainAccessDenied.into()),
-            BundleState::Unloaded => unreachable!("bundle loaded above"),
-        }
+                return Err(error);
+            }
+        };
+        *state = BundleState::Loaded(map);
+        let BundleState::Loaded(map) = state else {
+            unreachable!()
+        };
+        Ok(map)
     }
     fn store(&self, map: &BTreeMap<String, String>) -> Result<()> {
         self.raw
@@ -206,31 +228,40 @@ impl<R: RawItems> Bundled<R> {
             denied_legacy,
             missing_legacy,
         } = &mut *self.lock();
-        let map = self.loaded_map(bundle, false)?;
-        if let Some(secret) = map.get(id) {
+        if let BundleState::Loaded(map) = bundle
+            && let Some(secret) = map.get(id)
+        {
             return Ok(secret.clone());
         }
-        if denied_legacy.contains(id) {
+        if matches!(bundle, BundleState::Denied) || denied_legacy.contains(id) {
             return Err(KeychainAccessDenied.into());
         }
         if missing_legacy.contains(id) {
-            anyhow::bail!("Ключ не найден в Keychain");
+            return Err(CredentialNotFound.into());
+        }
+        // A legacy lookup may migrate a secret. Read and update the latest
+        // bundle under the same inter-process lock as explicit mutations.
+        let _guard = self.raw.lock_bundle()?;
+        let map = self.reload_map(bundle)?;
+        if let Some(secret) = map.get(id) {
+            return Ok(secret.clone());
         }
         let bytes = match self.raw.get(Self::LEGACY, id) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 missing_legacy.insert(id.into());
-                anyhow::bail!("Ключ не найден в Keychain");
+                return Err(CredentialNotFound.into());
             }
             Err(error) => {
-                denied_legacy.insert(id.into());
+                if error.is::<KeychainAccessDenied>() {
+                    denied_legacy.insert(id.into());
+                }
                 return Err(error);
             }
         };
         let secret = String::from_utf8(bytes).context("Некорректный ключ в Keychain")?;
         map.insert(id.into(), secret.clone());
         // Keep the readable legacy secret available for this run even if migration fails.
-        // A later successful write persists it along with the rest of the bundle.
         let _ = self.store(map);
         Ok(secret)
     }
@@ -248,7 +279,8 @@ impl<R: RawItems> Bundled<R> {
             );
         }
         let mut cache = self.lock();
-        let map = self.loaded_map(&mut cache.bundle, true)?;
+        let _guard = self.raw.lock_bundle()?;
+        let map = self.reload_map(&mut cache.bundle)?;
         let mut updated = map.clone();
         for &(id, key) in entries {
             updated.insert(id.into(), key.into());
@@ -273,7 +305,8 @@ impl<R: RawItems> Bundled<R> {
             denied_legacy,
             missing_legacy,
         } = &mut *self.lock();
-        let map = self.loaded_map(bundle, true)?;
+        let _guard = self.raw.lock_bundle()?;
+        let map = self.reload_map(bundle)?;
         let mut updated = map.clone();
         let mut result = Ok(());
         for &id in ids {
@@ -302,6 +335,14 @@ struct Keychain;
 
 #[cfg(target_os = "macos")]
 impl RawItems for Keychain {
+    fn lock_bundle(&self) -> Result<Option<std::fs::File>> {
+        let path = crate::Config::path()?.with_extension("keychain.lock");
+        std::fs::create_dir_all(path.parent().context("Нет каталога настроек")?)?;
+        Ok(Some(notetaker_runtime::file_lock::exclusive(
+            &path,
+            std::time::Duration::from_secs(5),
+        )?))
+    }
     fn get(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>> {
         use security_framework::passwords::get_generic_password;
         match get_generic_password(service, account) {
@@ -309,7 +350,16 @@ impl RawItems for Keychain {
             Err(error) if error.code() == security_framework_sys::base::errSecItemNotFound => {
                 Ok(None)
             }
-            Err(_) => Err(KeychainAccessDenied.into()),
+            // errSecUserCanceled (-128) is not exported by security-framework-sys.
+            Err(error)
+                if matches!(
+                    error.code(),
+                    security_framework_sys::base::errSecAuthFailed | -128
+                ) =>
+            {
+                Err(KeychainAccessDenied.into())
+            }
+            Err(_) => anyhow::bail!("Не удалось прочитать ключ в Keychain"),
         }
     }
     fn set(&self, service: &str, account: &str, data: &[u8]) -> Result<()> {
@@ -392,10 +442,15 @@ mod tests {
         removes: std::cell::Cell<usize>,
         denied: RefCell<BTreeSet<(String, String)>>,
         fail_set: std::cell::Cell<bool>,
+        fail_get: std::cell::Cell<bool>,
     }
     impl RawItems for Items {
+        fn lock_bundle(&self) -> Result<Option<std::fs::File>> {
+            Ok(None)
+        }
         fn get(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>> {
             self.gets.set(self.gets.get() + 1);
+            anyhow::ensure!(!self.fail_get.get(), "storage error");
             let item = (service.into(), account.into());
             if self.denied.borrow().contains(&item) {
                 return Err(KeychainAccessDenied.into());
@@ -514,12 +569,12 @@ mod tests {
             );
             assert_eq!(
                 store.read("missing").unwrap_err().to_string(),
-                "Ключ не найден в Keychain"
+                CredentialNotFound.to_string()
             );
             assert_eq!(
                 store.raw.gets.get(),
-                3,
-                "bundle and one legacy lookup per id"
+                4,
+                "one fresh bundle and legacy lookup per id"
             );
         }
         store
@@ -566,16 +621,50 @@ mod tests {
     }
 
     #[test]
+    fn transient_keychain_failure_is_neither_missing_nor_denied() {
+        let store = bundled();
+        store.write("key", "saved").unwrap();
+        store.raw.fail_get.set(true);
+        let error = store.write("key", "other").unwrap_err();
+        assert!(!error.is::<CredentialNotFound>() && !error.is::<KeychainAccessDenied>());
+        store.raw.fail_get.set(false);
+        assert_eq!(store.read("key").unwrap(), "saved");
+    }
+
+    #[test]
+    fn mutations_preserve_other_process_updates() {
+        let store = bundled();
+        store.write("old", "one").unwrap();
+        store
+            .raw
+            .set("notetaker", "secrets", br#"{"old":"one","other":"two"}"#)
+            .unwrap();
+        store.write("new", "three").unwrap();
+        assert_eq!(store.read("other").unwrap(), "two");
+        store
+            .raw
+            .set(
+                "notetaker",
+                "secrets",
+                br#"{"old":"one","other":"updated"}"#,
+            )
+            .unwrap();
+        store.delete("old").unwrap();
+        assert_eq!(store.read("other").unwrap(), "updated");
+        assert!(store.read("new").unwrap_err().is::<CredentialNotFound>());
+    }
+
+    #[test]
     fn warm_cache_writes_only_store_once_per_call() {
         let store = bundled();
         store.write("llm", "old").unwrap();
         store.write("llm", "new").unwrap();
-        assert_eq!(store.raw.gets.get(), 1);
+        assert_eq!(store.raw.gets.get(), 2);
         assert_eq!(store.raw.sets.get(), 2);
         store
             .write_many(&[("calendar-1", "one"), ("calendar-2", "two")])
             .unwrap();
-        assert_eq!(store.raw.gets.get(), 1);
+        assert_eq!(store.raw.gets.get(), 3);
         assert_eq!(store.raw.sets.get(), 3);
         assert_eq!(store.read("llm").unwrap(), "new");
         assert_eq!(store.read("calendar-1").unwrap(), "one");
@@ -621,7 +710,7 @@ mod tests {
             cache: Default::default(),
         };
         assert_eq!(later.read("legacy").unwrap(), "old");
-        assert_eq!(later.raw.gets.get(), 3);
+        assert_eq!(later.raw.gets.get(), 5);
     }
 
     #[test]
@@ -631,7 +720,7 @@ mod tests {
         store.raw.fail_set.set(true);
         assert!(store.write("llm", "new").is_err());
         assert_eq!(store.read("llm").unwrap(), "old");
-        assert_eq!(store.raw.gets.get(), 1);
+        assert_eq!(store.raw.gets.get(), 2);
     }
 
     #[test]
@@ -650,7 +739,7 @@ mod tests {
         assert!(store.read("calendar-1").is_err());
         assert!(store.read("calendar-2").is_err());
         assert!(store.read("missing").is_err());
-        assert_eq!(store.raw.gets.get(), 1);
+        assert_eq!(store.raw.gets.get(), 3);
     }
 
     #[test]
@@ -675,7 +764,7 @@ mod tests {
         store.delete("calendar-1").unwrap();
         assert_eq!(
             store.read("calendar-1").unwrap_err().to_string(),
-            "Ключ не найден в Keychain"
+            CredentialNotFound.to_string()
         );
         assert_eq!(store.raw.gets.get(), 2);
         assert_eq!(store.raw.sets.get(), 2);

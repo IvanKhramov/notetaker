@@ -67,12 +67,22 @@ fn pace_requests(
     state: &Mutex<Option<Instant>>,
     now: impl Fn() -> Instant,
     sleep: impl Fn(Duration),
-) {
-    let mut last = state.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(previous) = *last {
-        sleep(REQUEST_GAP.saturating_sub(now().saturating_duration_since(previous)));
+    cancel: &crate::Cancellation,
+) -> Result<()> {
+    loop {
+        ensure!(!cancel.is_cancelled(), "Операция Толка отменена");
+        let mut last = state.lock().unwrap_or_else(|e| e.into_inner());
+        let current = now();
+        let remaining = last.map_or(Duration::ZERO, |previous| {
+            REQUEST_GAP.saturating_sub(current.saturating_duration_since(previous))
+        });
+        if remaining.is_zero() {
+            *last = Some(current);
+            return Ok(());
+        }
+        drop(last);
+        sleep(remaining.min(Duration::from_millis(50)));
     }
-    *last = Some(now());
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -158,11 +168,18 @@ impl Recording {
                 q.status == "complete" && q.file_url.as_ref().is_some_and(|s| !s.is_empty())
             })
             .filter_map(|q| {
-                q.name
-                    .trim_end_matches('p')
-                    .parse::<u32>()
-                    .ok()
-                    .map(|height| (height, q))
+                let name = q.name.trim().to_ascii_lowercase();
+                let height = match name.as_str() {
+                    "audio" | "mp3" => 0,
+                    _ => {
+                        let (height, fps) = name.split_once('p').unwrap_or((&name, ""));
+                        if !fps.bytes().all(|c| c.is_ascii_digit()) {
+                            return None;
+                        }
+                        height.parse::<u32>().ok().filter(|h| *h > 0)?
+                    }
+                };
+                Some((height, q))
             })
             .min_by_key(|(height, _)| *height)
             .map(|(_, q)| q)
@@ -291,6 +308,8 @@ impl Client {
             key,
             http: reqwest::blocking::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
+                // reqwest 0.12 blocking polls Read outside Tokio. Its timeout resets per read.
+                // The streaming loops enforce the separate total body deadlines.
                 .timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -305,15 +324,26 @@ impl Client {
         self
     }
     fn response(&self, url: reqwest::Url) -> Result<reqwest::blocking::Response> {
-        #[cfg(not(test))]
-        pace_requests(&LAST_REQUEST, Instant::now, std::thread::sleep);
-        ensure!(!self.cancel.is_cancelled(), "Операция Толка отменена");
-        let request = self.http.get(url).header("X-Auth-Token", &self.key);
-        let response = self.cancel.wait(move || {
-            request.send().map_err(|_| {
-                NetworkError("Не удалось получить данные Толка: сеть или таймаут".into()).into()
-            })
-        })?;
+        let response = crate::provider::retry_http(
+            &self.cancel,
+            |code| code == 429,
+            || {
+                #[cfg(not(test))]
+                pace_requests(
+                    &LAST_REQUEST,
+                    Instant::now,
+                    std::thread::sleep,
+                    &self.cancel,
+                )?;
+                let request = self.http.get(url.clone()).header("X-Auth-Token", &self.key);
+                self.cancel.wait(move || {
+                    request.send().map_err(|_| {
+                        NetworkError("Не удалось получить данные Толка: сеть или таймаут".into())
+                            .into()
+                    })
+                })
+            },
+        )?;
         let code = response.status().as_u16();
         ensure!(
             code != 429,
@@ -324,8 +354,12 @@ impl Client {
             NetworkError("Толк: ключ не принят (HTTP 401)".into())
         );
         ensure!(
-            response.status().is_success(),
+            !response.status().is_redirection(),
             NetworkError(format!("Толк: HTTP {code}; редиректы запрещены"))
+        );
+        ensure!(
+            response.status().is_success(),
+            NetworkError(format!("Толк: HTTP {code}"))
         );
         Ok(response)
     }

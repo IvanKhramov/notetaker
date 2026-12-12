@@ -19,7 +19,7 @@ fn server(status: u16, body: Vec<u8>) -> (Client, thread::JoinHandle<String>) {
             }
         }
         let header = format!(
-            "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nLocation: http://127.0.0.1:1/secret-query\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nLocation: http://127.0.0.1:1/secret-query\r\nConnection: close\r\nRetry-After: 61\r\n\r\n",
             body.len()
         );
         stream.write_all(header.as_bytes()).unwrap();
@@ -59,6 +59,9 @@ fn rejects_redirect_auth_rate_limit_and_malformed_shapes_without_secrets() {
     for (status, body, expected) in [
         (302, "{}", "302"),
         (401, "test-secret", "401"),
+        (403, "test-secret", "403"),
+        (404, "test-secret", "404"),
+        (500, "test-secret", "500"),
         (429, "test-secret", "50"),
         (200, "{}", "структура"),
         (200, "{\"recordings\":null}", "структура"),
@@ -67,6 +70,7 @@ fn rejects_redirect_auth_rate_limit_and_malformed_shapes_without_secrets() {
         let error = client.recordings("private-query", 0, 100).unwrap_err();
         let error = format!("{error:#}");
         assert!(error.contains(expected), "{error}");
+        assert_eq!(error.contains("редиректы"), status == 302);
         assert!(
             !error.contains("test-secret")
                 && !error.contains("private-query")
@@ -199,7 +203,13 @@ fn process_pacer_allows_at_most_forty_requests_in_a_rolling_minute() {
     let now = Cell::new(Instant::now());
     let mut sent = Vec::new();
     for _ in 0..81 {
-        pace_requests(&state, || now.get(), |delay| now.set(now.get() + delay));
+        pace_requests(
+            &state,
+            || now.get(),
+            |delay| now.set(now.get() + delay),
+            &Default::default(),
+        )
+        .unwrap();
         sent.push(now.get());
     }
     for window in sent.windows(41) {
@@ -379,4 +389,36 @@ fn history_plan_counts_ready_recordings_and_estimates_download_without_media_get
     resumed.finish_recording("one", vec!["identity".into()], false);
     assert!(!resumed.active);
     assert!(resumed.processed.contains("one"));
+}
+
+#[test]
+fn pacing_observes_cancellation_without_reserving_another_slot() {
+    let now = Instant::now();
+    let state = Mutex::new(Some(now));
+    let cancel = crate::Cancellation::default();
+    assert!(
+        pace_requests(
+            &state,
+            || now,
+            |delay| {
+                assert!(delay <= Duration::from_millis(50));
+                cancel.cancel();
+            },
+            &cancel
+        )
+        .is_err()
+    );
+    assert_eq!(*state.lock().unwrap(), Some(now));
+}
+
+#[test]
+fn quality_prefers_audio_and_accepts_fps_suffix() {
+    let mut recording = audio_recording();
+    recording.qualities[0].name = "720p60".into();
+    recording.qualities[1].name = "1080p".into();
+    assert_eq!(recording.smallest_quality().unwrap().name, "720p60");
+    for name in ["audio", "mp3"] {
+        recording.qualities[1].name = name.into();
+        assert_eq!(recording.smallest_quality().unwrap().name, name);
+    }
 }

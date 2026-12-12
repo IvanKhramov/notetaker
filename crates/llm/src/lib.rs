@@ -34,7 +34,7 @@ pub use provider::{CompletionRequest, HttpProvider, OutputLimit, Provider};
 pub use template::Template;
 
 pub use cli::{Cancellation, CliProvider, find_cli, install_cli, login};
-pub use credentials::{CredentialStore, OsCredentialStore, resolve_key};
+pub use credentials::{CredentialNotFound, CredentialStore, OsCredentialStore, resolve_key};
 
 pub fn create_provider(
     config: ProviderConfig,

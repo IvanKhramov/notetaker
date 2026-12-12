@@ -10,10 +10,43 @@ const FINAL: &str = "Produce the final enhanced meeting notes using the template
 const MAP: &str = "Summarize this transcript excerpt compactly for later synthesis. Retain facts relevant to ALL user notes, decisions, actions, owners, deadlines, open questions, and speaker/timestamp references. Use known speaker names in decisions and actions. Do not produce the final notes yet.";
 const REDUCE: &str = "Compress these intermediate meeting summaries for later synthesis. Preserve facts relevant to ALL user notes, decisions, actions, owners, deadlines, open questions, and references. Remove repetition. Do not produce the final notes yet.";
 
-/// Roughly four characters per token, with a 33% safety margin (three instead).
-/// This is a heuristic; provider tokenizers differ, especially for non-Latin text.
+/// 3.5 ASCII or 1.5 non-ASCII characters per token. Use a common
+/// denominator so splitting and estimating mixed text agree without floats.
+pub(crate) const UNITS_PER_TOKEN: usize = 21;
+const NON_ASCII_UNITS: usize = 14;
+pub(crate) fn weight(ch: char) -> usize {
+    if ch.is_ascii() { 6 } else { NON_ASCII_UNITS }
+}
+
+fn units(text: &str) -> usize {
+    text.chars().map(weight).fold(0, usize::saturating_add)
+}
+
 pub fn estimate_tokens(text: &str) -> usize {
-    text.chars().count().div_ceil(3)
+    units(text).div_ceil(UNITS_PER_TOKEN)
+}
+
+struct MeetingProvider<'a> {
+    meeting: &'a Meeting,
+    inner: &'a dyn Provider,
+}
+impl Provider for MeetingProvider<'_> {
+    fn config(&self) -> &crate::ProviderConfig {
+        self.inner.config()
+    }
+    fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+    fn complete(
+        &self,
+        request: &CompletionRequest,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<String> {
+        self.inner.complete_checked(request, on_text, &|| {
+            self.config().validate(self.meeting.read_meta()?.mode)?;
+            Ok(())
+        })
+    }
 }
 
 const TITLE_PREFIX: &str = "NOTETAKER_TITLE: ";
@@ -104,7 +137,10 @@ fn enhance_meeting_with_policy(
         &notes,
         &named,
         &template,
-        provider,
+        &MeetingProvider {
+            meeting,
+            inner: provider,
+        },
         on_text,
         &mut warnings,
     )?;
@@ -205,17 +241,19 @@ fn enhance_with_warnings(
         })
         .max()
         .unwrap_or(0);
+    // Leave room for evidence when the template dominates a small context.
+    let output_tokens = output_tokens.min(config.context_tokens.saturating_sub(fixed) / 2);
     let capacity = config.context_tokens.checked_sub(output_tokens + fixed)
         .filter(|capacity| *capacity > 16)
         .context("Встреча не помещается в контекст модели. Сократите заметки или выберите модель с большим контекстом.")?;
     // Leave one token for rounding at the evidence boundary.
-    let evidence_chars = capacity.saturating_sub(1).saturating_mul(3);
-    let evidence = transcript_text(transcript, evidence_chars)?;
+    let evidence_units = capacity.saturating_sub(1).saturating_mul(UNITS_PER_TOKEN);
+    let evidence = transcript_text(transcript, evidence_units)?;
     let mut evidence = evidence;
     let mut stage = MAP;
     // A bounded hierarchical reduce handles summaries that themselves exceed context.
     for _ in 0..8 {
-        if evidence.chars().count() <= evidence_chars {
+        if units(&evidence) <= evidence_units {
             let request = prompt(meta, notes, template, &evidence, FINAL, output_tokens);
             return complete_final(
                 provider,
@@ -230,7 +268,7 @@ fn enhance_with_warnings(
         // Bound intermediate output well below one evidence window so reduction
         // can converge, leaving the larger output reserve for the final notes.
         let summary_tokens = (capacity / 8).clamp(1, output_tokens);
-        for chunk in split_text(&evidence, evidence_chars) {
+        for chunk in split_text(&evidence, evidence_units) {
             let request = prompt(meta, notes, template, &chunk, stage, summary_tokens);
             summaries.push(complete_with_warnings(
                 provider,
@@ -247,7 +285,7 @@ fn enhance_with_warnings(
         stage = REDUCE;
     }
     ensure!(
-        evidence.chars().count() <= evidence_chars,
+        units(&evidence) <= evidence_units,
         "LLM map-reduce exceeded 8 rounds; increase context_tokens"
     );
     complete_final(
@@ -480,7 +518,7 @@ fn prompt(
     }
 }
 
-fn transcript_text(transcript: &Transcript, max_chars: usize) -> Result<String> {
+fn transcript_text(transcript: &Transcript, max_units: usize) -> Result<String> {
     let mut segments: Vec<_> = transcript.segments.iter().collect();
     segments.sort_by_key(|segment| segment.start_ms);
     let mut text = String::new();
@@ -491,9 +529,9 @@ fn transcript_text(transcript: &Transcript, max_chars: usize) -> Result<String> 
             segment.start_ms / 1000 % 60,
             transcript.speaker_name(&segment.speaker.0)
         );
-        let body_size = max_chars
-            .checked_sub(prefix.chars().count() + 1)
-            .filter(|size| *size > 0)
+        let body_size = max_units
+            .checked_sub(units(&prefix) + weight('\n'))
+            .filter(|size| *size >= NON_ASCII_UNITS)
             .context("LLM context is too small for a transcript timestamp and speaker")?;
         // Repeat speaker and timestamp for oversized segments and multiline text.
         for line in segment.text.lines() {
@@ -530,23 +568,23 @@ fn transcript_text(transcript: &Transcript, max_chars: usize) -> Result<String> 
 
 /// Split at line boundaries when possible, and at Unicode character boundaries
 /// for an oversized line. Never drops evidence, even a single very long segment.
-pub(crate) fn split_text(text: &str, max_chars: usize) -> Vec<String> {
+pub(crate) fn split_text(text: &str, max_units: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut current = String::new();
     let mut size: usize = 0;
     for line in text.split_inclusive('\n') {
-        let line_size = line.chars().count();
-        if size > 0 && size.saturating_add(line_size) > max_chars {
+        let line_size = units(line);
+        if size > 0 && size.saturating_add(line_size) > max_units {
             chunks.push(std::mem::take(&mut current));
             size = 0;
         }
         for ch in line.chars() {
-            if size == max_chars {
+            if size > 0 && size.saturating_add(weight(ch)) > max_units {
                 chunks.push(std::mem::take(&mut current));
                 size = 0;
             }
             current.push(ch);
-            size += 1;
+            size += weight(ch);
         }
     }
     if !current.is_empty() {
@@ -676,9 +714,21 @@ mod tests {
     }
 
     #[test]
+    fn russian_transcripts_trigger_reduction_at_16k() {
+        let input = "Привет".repeat(5000);
+        assert_eq!(estimate_tokens(&input), 20_000);
+        assert_eq!(estimate_tokens("abc"), 1);
+        let chunks = split_text(&input, 12_000 * UNITS_PER_TOKEN);
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks.iter().all(|s| estimate_tokens(s) <= 12_000));
+        assert_eq!(chunks.concat(), input);
+    }
+
+    #[test]
     fn splitting_preserves_unicode_and_all_input() {
         let input = "Первый\nОченьдлиннаястрока🚀abc\nend";
-        let chunks = split_text(input, 7);
+        let chunks = split_text(input, 2 * UNITS_PER_TOKEN);
+        assert!(chunks.iter().all(|chunk| estimate_tokens(chunk) <= 2));
         assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 7));
         assert_eq!(chunks.concat(), input);
     }
@@ -826,6 +876,61 @@ mod auto_title_tests {
         )
         .unwrap();
         assert!(!model.systems.lock().unwrap()[0].contains(TITLE_CONTRACT));
+    }
+    #[test]
+    fn changing_to_local_during_map_stops_all_further_cloud_requests() {
+        struct Switch<'a> {
+            model: Model,
+            meeting: &'a Meeting,
+        }
+        impl Provider for Switch<'_> {
+            fn config(&self) -> &crate::ProviderConfig {
+                &self.model.config
+            }
+            fn complete(
+                &self,
+                request: &CompletionRequest,
+                on_text: &mut dyn FnMut(&str),
+            ) -> Result<String> {
+                assert!(request.system.contains(MAP));
+                self.meeting
+                    .update_meta(|m| m.mode = notetaker_core::Mode::Local)?;
+                self.model.complete(request, on_text)
+            }
+        }
+        let (_dir, meeting) = fixture_meeting();
+        meeting
+            .update_meta(|m| m.mode = notetaker_core::Mode::Hybrid)
+            .unwrap();
+        let mut transcript = meeting.read_transcript().unwrap();
+        transcript.segments.push(notetaker_core::Segment {
+            id: meeting.read_meta().unwrap().id,
+            speaker: notetaker_core::SpeakerId("s1".into()),
+            channel: notetaker_core::Channel::System,
+            start_ms: 0,
+            end_ms: 10_000,
+            text: "Привет".repeat(5000),
+            source: notetaker_core::Source::Final,
+            edited: false,
+            lang: None,
+        });
+        meeting.write_transcript(&transcript).unwrap();
+        let mut model = Model::new("Заголовок");
+        model.config.base_url = "https://remote.invalid/v1".into();
+        let provider = Switch {
+            model,
+            meeting: &meeting,
+        };
+        let result = enhance_meeting(
+            &meeting,
+            "general",
+            &Template::builtin("general").unwrap(),
+            &provider,
+            &mut |_| {},
+        );
+        assert!(result.unwrap_err().to_string().contains("Local"));
+        assert_eq!(provider.model.systems.lock().unwrap().len(), 1);
+        assert!(meeting.read_enhanced().unwrap().is_empty());
     }
     #[test]
     fn local_remote_provider_is_rejected_before_any_summary_or_title_request() {

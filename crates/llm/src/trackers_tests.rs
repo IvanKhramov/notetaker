@@ -80,7 +80,10 @@ struct Store;
 impl CredentialStore for Store {
     fn read(&self, id: &str) -> Result<String> {
         // No saved origin: a key from before the origin binding.
-        anyhow::ensure!(!id.starts_with("tracker-origin/"), "no entry");
+        anyhow::ensure!(
+            !id.starts_with("tracker-origin/"),
+            crate::CredentialNotFound
+        );
         Ok("test-key".into())
     }
     fn write(&self, _: &str, _: &str) -> Result<()> {
@@ -197,6 +200,14 @@ fn providers_send_expected_requests_and_record_receipts() {
             TrackerKind::Jira => {
                 assert!(headers.starts_with("post /v1/rest/api/3/issue "));
                 assert_eq!(body["fields"]["description"]["type"], "doc");
+                assert!(
+                    body["fields"]["description"]["content"]
+                        .as_array()
+                        .unwrap()
+                        .len()
+                        > 1
+                );
+                assert_eq!(body["fields"]["assignee"]["accountId"], "7");
                 assert_eq!(body["fields"]["project"]["key"], "OPS");
                 assert!(headers.contains("authorization: basic "));
             }
@@ -204,6 +215,7 @@ fn providers_send_expected_requests_and_record_receipts() {
                 assert!(headers.starts_with("post /v1/api/issues?fields=idreadable "));
                 assert_eq!(body["project"]["id"], "OPS");
                 assert_eq!(body["summary"], "Deploy");
+                assert_eq!(body["customFields"][0]["value"]["id"], "7");
             }
         }
         let sent = l.list_tasks(None, None, false).unwrap().remove(0);
@@ -350,7 +362,7 @@ impl CredentialStore for MemoryStore {
             .unwrap()
             .get(id)
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("no entry"))
+            .ok_or_else(|| crate::CredentialNotFound.into())
     }
     fn write(&self, id: &str, value: &str) -> Result<()> {
         self.0.lock().unwrap().insert(id.into(), value.into());
@@ -391,6 +403,9 @@ fn shared_tracker_configuration_rejects_url_credentials_and_query_secrets() {
         "https://user:password@tracker.test/hook",
         "https://tracker.test/hook?token=secret",
         "file:///tmp/hook",
+        "http://tracker.test/hook",
+        "https://169.254.169.254/latest",
+        "https://[::ffff:169.254.169.254]/",
     ] {
         assert!(
             validate_config(&TrackerConfig {
@@ -407,4 +422,149 @@ fn shared_tracker_configuration_rejects_url_credentials_and_query_secrets() {
         })
         .is_ok()
     );
+}
+
+#[test]
+fn rejected_creations_remove_only_pending_receipts() {
+    for code in [400, 401, 403, 404, 405, 422, 429, 500] {
+        let mock = Mock::start(&format!("{code} Failure"), "application/json", "{}", "");
+        let (_dir, library, task) = fixture();
+        let meeting = task.meeting(&library).unwrap();
+        let key = task_key(&task);
+        let p = preview(
+            &library,
+            task,
+            TrackerConfig {
+                base_url: mock.base.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(send(&library, &p, false, &Store).is_err());
+        mock.handle.join().unwrap();
+        let path = meeting.path().join(format!(".tracker-{key}.json"));
+        assert_eq!(path.exists(), code == 500);
+        if code == 500 {
+            clear_pending_receipt(&meeting, &key).unwrap();
+            assert!(!path.exists());
+            fs::write(&path, br#"{"url":"https://example.org/1"}"#).unwrap();
+            assert!(clear_pending_receipt(&meeting, &key).is_err());
+            assert!(path.exists());
+        }
+    }
+}
+
+#[test]
+fn hybrid_preview_never_looks_up_local_only_addresses() {
+    use notetaker_core::calendar::{Attendee, EventLink};
+    let (_dir, library, task) = fixture();
+    let meeting = task.meeting(&library).unwrap();
+    meeting
+        .write_enhanced("- [ ] Deploy - Иван Петров - завтра\n")
+        .unwrap();
+    let mut private = notetaker_core::MeetingMeta::new("Private", chrono::Utc::now());
+    private.mode = Mode::Local;
+    private.calendar_event = Some(EventLink {
+        uid: "private".into(),
+        title: "private".into(),
+        call_url: None,
+        attendees: vec![Attendee {
+            name: "Иван Петров".into(),
+            email: "private@example.org".into(),
+        }],
+    });
+    library.create_meeting(private).unwrap();
+    library.reindex_incremental().unwrap();
+    assert!(
+        library
+            .people_in_folder(false, "", "", None)
+            .unwrap()
+            .iter()
+            .any(|p| p.matches("Иван Петров") && p.emails.contains("private@example.org"))
+    );
+    let task = library.list_tasks(None, None, false).unwrap().remove(0);
+    assert_eq!(task.owner, "Иван Петров");
+    let p = preview(
+        &library,
+        task,
+        TrackerConfig {
+            base_url: "https://tracker.test".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(p.context.owner_email.is_none());
+    assert!(!p.body.to_string().contains("private@example.org"));
+}
+
+#[test]
+fn origin_storage_errors_do_not_authorize_rebinding() {
+    struct Broken;
+    impl CredentialStore for Broken {
+        fn read(&self, id: &str) -> Result<String> {
+            anyhow::ensure!(!id.starts_with("tracker-origin/"), "storage failure");
+            Ok("key".into())
+        }
+        fn write(&self, _: &str, _: &str) -> Result<()> {
+            panic!("unexpected rebinding")
+        }
+    }
+    let config = TrackerConfig {
+        base_url: "https://tracker.test".into(),
+        credential_id: "work".into(),
+        ..Default::default()
+    };
+    assert!(secret_for(&config, &Broken).is_err());
+    for url in [
+        "file:///path",
+        "https://tracker.test/(1)",
+        "https://tracker.test/a b",
+        "https://tracker.test/\n",
+    ] {
+        assert!(Webhook.issue_url(&config, &json!({"url":url})).is_err());
+    }
+}
+
+#[test]
+fn kaiten_lists_skip_nulls_and_stop_when_offsets_are_ignored() {
+    let page = json!((0..100).map(|id| json!({"id":id})).collect::<Vec<_>>());
+    for name in ["spaces/1/boards", "boards/2/columns", "boards/2/lanes"] {
+        let list = kaiten_pages(name, &|url| {
+            assert!(url.starts_with(name));
+            if url.ends_with("offset=0") {
+                return Ok(page.clone());
+            }
+            assert!(url.ends_with("offset=100"));
+            Ok(json!([null,{"id":100}]))
+        })
+        .unwrap();
+        assert_eq!(list.len(), 101);
+        assert_eq!(
+            kaiten_pages(name, &|_| Ok(page.clone())).unwrap().len(),
+            100
+        );
+        assert!(kaiten_pages(name, &|_| Ok(Value::Null)).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn youtrack_maps_explicit_email_and_due_date_only() {
+    let (_dir, library, mut task) = fixture();
+    task.due = chrono::NaiveDate::from_ymd_opt(2026, 12, 12);
+    let config = TrackerConfig {
+        kind: TrackerKind::YouTrack,
+        project: "0-1".into(),
+        base_url: "https://example.org".into(),
+        owners: [("IVAN@example.org".into(), 42)].into(),
+        ..Default::default()
+    };
+    let p = preview(&library, task, config).unwrap();
+    assert_eq!(p.body["customFields"][0]["value"]["id"], "42");
+    assert_eq!(p.body["customFields"][1]["value"], task_due_millis());
+    fn task_due_millis() -> i64 {
+        "2026-12-12T12:00:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()
+            .timestamp_millis()
+    }
 }
