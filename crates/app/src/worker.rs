@@ -1,11 +1,15 @@
-//! Blocking storage is serialized here; recording, LLM and downloads have their
-//! own threads. The UI never waits for a worker or owns a RecordingSession.
+//! Storage mutations are serialized here. Search and model probes run separately
+//! so a slow read never queues up recording or document commands.
 use std::{
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command as Process, Stdio},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
     thread,
     time::Duration,
 };
@@ -176,6 +180,15 @@ pub struct VoiceDelete {
     pub id: Option<String>,
     pub name: String,
 }
+pub struct ListRequest {
+    pub cancel: Cancellation,
+    pub root: PathBuf,
+    pub query: String,
+    pub semantic: bool,
+    pub filter: notetaker_core::SearchFilter,
+    pub request: u64,
+}
+
 pub enum Command {
     Ktalk(Box<crate::ktalk::Job>, crate::ktalk::Control),
     RememberRecording(notetaker_core::app_config::RecordingOptions),
@@ -243,14 +256,7 @@ pub enum Command {
         meeting: Meeting,
         text: String,
     },
-    List {
-        cancel: notetaker_llm::Cancellation,
-        root: PathBuf,
-        query: String,
-        semantic: bool,
-        filter: notetaker_core::SearchFilter,
-        request: u64,
-    },
+    List(ListRequest),
     Load(Meeting),
     Save(Box<Save>),
     RecomputeProsody {
@@ -329,10 +335,6 @@ pub enum Event {
         root: PathBuf,
         result: Result<notetaker_core::SemanticProgress, String>,
     },
-    SearchNote {
-        request: u64,
-        note: Option<String>,
-    },
     BookmarkSaved {
         path: PathBuf,
         result: Result<notetaker_core::Versioned<Transcript>, String>,
@@ -386,8 +388,8 @@ pub enum Event {
     },
     Listed {
         request: u64,
-        result: Result<Vec<MeetingRow>, String>,
-        templates: Vec<String>,
+        result: Result<(Vec<MeetingRow>, Option<String>), String>,
+        templates: Vec<(String, String)>,
     },
     Loaded {
         path: PathBuf,
@@ -493,6 +495,81 @@ impl Events {
     }
 }
 
+// Keep at most one search in flight, including its incremental index update.
+// Skip stale requests both before doing any I/O and after a slow retrieval.
+struct Searches {
+    tx: Sender<ListRequest>,
+    latest: Arc<AtomicU64>,
+}
+impl Searches {
+    fn start(events: Events, search: impl Fn(ListRequest) -> Event + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::channel::<ListRequest>();
+        let latest = Arc::new(AtomicU64::new(0));
+        let generation = latest.clone();
+        thread::spawn(move || {
+            for job in rx {
+                let request = job.request;
+                if generation.load(Ordering::Acquire) != request || job.cancel.is_cancelled() {
+                    continue;
+                }
+                let event = search(job);
+                if generation.load(Ordering::Acquire) == request && events.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { tx, latest }
+    }
+
+    fn submit(&self, job: ListRequest) {
+        self.latest.store(job.request, Ordering::Release);
+        let _ = self.tx.send(job);
+    }
+}
+
+fn search(job: ListRequest) -> Event {
+    let templates = templates(&job.root);
+    let result = job
+        .cancel
+        .wait(move || list_mode(&job.root, &job.query, job.semantic, &job.filter))
+        .map_err(error_text);
+    Event::Listed {
+        request: job.request,
+        result,
+        templates,
+    }
+}
+
+// A download or a model directory change supersedes a periodic probe.
+#[derive(Default)]
+struct ModelChecks(Arc<Mutex<bool>>);
+impl ModelChecks {
+    fn start(
+        &self,
+        events: Events,
+        check: impl FnOnce() -> crate::quickstart::Models + Send + 'static,
+    ) {
+        let mut running = self.0.lock().unwrap();
+        if *running {
+            return;
+        }
+        *running = true;
+        let active = self.0.clone();
+        thread::spawn(move || {
+            let models = check();
+            let mut running = active.lock().unwrap();
+            if std::mem::take(&mut *running) {
+                let _ = events.send(Event::Models(models));
+            }
+        });
+    }
+
+    fn invalidate(&mut self) {
+        *self.0.lock().unwrap() = false;
+        *self = Self::default();
+    }
+}
+
 pub fn spawn() -> (Sender<Command>, Receiver<Event>) {
     let (commands, rx) = mpsc::channel();
     let (events, messages) = mpsc::channel();
@@ -544,6 +621,8 @@ pub fn spawn() -> (Sender<Command>, Receiver<Event>) {
         });
         let mut ktalk_thread: Option<std::thread::JoinHandle<()>> = None;
         let mut ktalk_control: Option<crate::ktalk::Control> = None;
+        let searches = Searches::start(events.clone(), search);
+        let mut model_checks = ModelChecks::default();
         for command in rx {
             match command {
                 Command::Ktalk(job, control) => {
@@ -838,28 +917,7 @@ pub fn spawn() -> (Sender<Command>, Receiver<Event>) {
                         meeting.export_summary(&text).map_err(|e| e.to_string()),
                     ));
                 }
-                Command::List {
-                    cancel,
-                    root,
-                    query,
-                    semantic,
-                    filter,
-                    request,
-                } => {
-                    let templates = templates(&root);
-                    let result = cancel
-                        .wait(move || list_mode(&root, &query, semantic, &filter))
-                        .map(|(rows, note)| {
-                            let _ = events.send(Event::SearchNote { request, note });
-                            rows
-                        })
-                        .map_err(error_text);
-                    let _ = events.send(Event::Listed {
-                        request,
-                        result,
-                        templates,
-                    });
-                }
+                Command::List(job) => searches.submit(job),
                 Command::Load(meeting) => {
                     let path = meeting.path().to_owned();
                     let _ = events.send(Event::Loaded {
@@ -1147,9 +1205,10 @@ pub fn spawn() -> (Sender<Command>, Receiver<Event>) {
                     });
                 }
                 Command::CheckModels => {
-                    let _ = events.send(Event::Models(crate::quickstart::check_models()));
+                    model_checks.start(events.clone(), crate::quickstart::check_models)
                 }
                 Command::Download(model, cancel) => {
+                    model_checks.invalidate();
                     let events = events.clone();
                     thread::spawn(move || {
                         let result = download(&model, &events, &cancel).map_err(error_text);
@@ -1167,6 +1226,7 @@ pub fn spawn() -> (Sender<Command>, Receiver<Event>) {
                     calendar_secrets,
                     persist_llm,
                 } => {
+                    let mut models_changed = false;
                     let result = (|| {
                         settings.validate()?;
                         let llm_text = llm.validate()?;
@@ -1196,8 +1256,9 @@ pub fn spawn() -> (Sender<Command>, Receiver<Event>) {
                             .collect();
                         let _ = OsCredentialStore.delete_many(&removed);
                         if previous.models_path() != settings.models_path() {
+                            model_checks.invalidate();
                             notetaker_core::embedding::set_models_dir(settings.models_path());
-                            let _ = events.send(Event::Models(crate::quickstart::check_models()));
+                            models_changed = true;
                         }
                         voice_library_enabled = settings.voice_library;
                         let _ = events.send(Event::Voices(
@@ -1208,7 +1269,17 @@ pub fn spawn() -> (Sender<Command>, Receiver<Event>) {
                         Ok((settings, llm))
                     })()
                     .map_err(error_text);
-                    let _ = events.send(Event::SettingsSaved(result, persist_llm));
+                    let saved = Event::SettingsSaved(result, persist_llm);
+                    if models_changed {
+                        // Keep auto-download paused until the new directory has been probed.
+                        let events = events.clone();
+                        thread::spawn(move || {
+                            let _ = events.send(Event::Models(crate::quickstart::check_models()));
+                            let _ = events.send(saved);
+                        });
+                    } else {
+                        let _ = events.send(saved);
+                    }
                 }
             }
         }
@@ -1372,10 +1443,15 @@ fn list_mode(
     }
     Ok((rows, note))
 }
-pub(crate) fn templates(root: &Path) -> Vec<String> {
-    let mut names: Vec<String> = ["general", "one-on-one", "client-call", "standup"]
+pub(crate) fn templates(root: &Path) -> Vec<(String, String)> {
+    let mut names: Vec<_> = ["general", "one-on-one", "client-call", "standup"]
         .into_iter()
-        .map(str::to_owned)
+        .map(|id| {
+            let name = Template::load(root, id)
+                .map(|t| t.name)
+                .unwrap_or_else(|_| "Ошибка чтения шаблона".into());
+            (id.to_owned(), name)
+        })
         .collect();
     if let Ok(entries) = fs::read_dir(root.join(".templates")) {
         for entry in entries.flatten() {
@@ -1383,10 +1459,10 @@ pub(crate) fn templates(root: &Path) -> Vec<String> {
             if path.extension().is_some_and(|ext| ext == "md")
                 && let Some(name) = path.file_stem().and_then(|name| name.to_str())
                 && !name.starts_with("followup-")
-                && Template::load(root, name).is_ok()
-                && !names.iter().any(|n| n == name)
+                && !names.iter().any(|(id, _)| id == name)
+                && let Ok(template) = Template::load(root, name)
             {
-                names.push(name.into());
+                names.push((name.into(), template.name));
             }
         }
     }
@@ -2001,6 +2077,65 @@ fn open_call(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_periodic_model_probes_are_deduplicated() {
+        let (tx, events) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        let checks = ModelChecks::default();
+        checks.start(Events(tx.clone()), move || {
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            Default::default()
+        });
+        checks.start(Events(tx), Default::default);
+        resume.send(()).unwrap();
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::Models(_))
+        ));
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn searches_skip_queued_and_in_flight_superseded_requests() {
+        let (tx, events) = mpsc::channel();
+        let (started, calls) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        let searches = Searches::start(Events(tx), move |job| {
+            started.send(job.request).unwrap();
+            if job.request == 1 {
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            Event::Listed {
+                request: job.request,
+                result: Ok((vec![], None)),
+                templates: vec![],
+            }
+        });
+        let submit = |request| {
+            searches.submit(ListRequest {
+                request,
+                cancel: Default::default(),
+                root: Default::default(),
+                query: String::new(),
+                semantic: false,
+                filter: Default::default(),
+            })
+        };
+        submit(1);
+        assert_eq!(calls.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        submit(2);
+        submit(3);
+        resume.send(()).unwrap();
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::Listed { request: 3, .. })
+        ));
+        assert_eq!(calls.try_iter().collect::<Vec<_>>(), [3]);
+    }
 
     #[test]
     fn result_channel_releases_its_owner_on_disconnect() {

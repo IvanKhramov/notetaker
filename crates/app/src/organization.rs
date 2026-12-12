@@ -593,7 +593,13 @@ impl Panel {
             });
         }
     }
-    fn folder_settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, can_share: bool) {
+    fn folder_settings(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        can_share: bool,
+        templates: &[(String, String)],
+    ) {
         let names = self
             .snapshot
             .as_ref()
@@ -711,7 +717,7 @@ impl Panel {
             if !self.folder_name.is_empty() {
                 ui.add_space(16.0);
                 theme::section_caption(ui, &self.folder_name);
-                self.folder_advanced(ctx, ui);
+                self.folder_advanced(ctx, ui, templates);
             } else {
                 ui.small("Выберите папку для изменения параметров.");
             }
@@ -786,7 +792,12 @@ impl Panel {
             }
         }
     }
-    fn folder_advanced(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+    fn folder_advanced(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        templates: &[(String, String)],
+    ) {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         if self.receiver.is_some() || self.destinations_rx.is_some() {
             crate::theme::spinner(ui);
@@ -802,14 +813,18 @@ impl Panel {
                         self.edit
                             .template
                             .as_deref()
-                            .map(|id| crate::ui::template_name(&self.root, id))
-                            .unwrap_or_else(|| "Не задан".into()),
+                            .map(|id| crate::ui::template_name(templates, id))
+                            .unwrap_or("Не задан"),
                     )
                     .show_ui(ui, |ui| {
                         theme::select_value(ui, &mut self.edit.template, None, "Не задан");
-                        for id in crate::worker::templates(&self.root) {
-                            let name = crate::ui::template_name(&self.root, &id);
-                            theme::select_value(ui, &mut self.edit.template, Some(id), name);
+                        for (id, name) in templates {
+                            theme::select_value(
+                                ui,
+                                &mut self.edit.template,
+                                Some(id.clone()),
+                                name.as_str(),
+                            );
                         }
                     });
             });
@@ -1000,12 +1015,19 @@ impl Panel {
             ui.small(&self.message);
         });
     }
-    pub fn windows(&mut self, ctx: &egui::Context, can_share: bool) {
+    pub fn windows(
+        &mut self,
+        ctx: &egui::Context,
+        can_share: bool,
+        templates: &[(String, String)],
+    ) {
         let mut settings_open = self.settings_open;
         crate::theme::modal(ctx, "Папки и общая библиотека")
             .open(&mut settings_open)
             .default_width(620.0)
-            .show(ctx, |ui| self.folder_settings(ctx, ui, can_share));
+            .show(ctx, |ui| {
+                self.folder_settings(ctx, ui, can_share, templates)
+            });
         self.settings_open = settings_open;
         self.folder_confirmations(ctx);
         if let Some((m, copy)) = self.compare.clone() {
@@ -1317,7 +1339,11 @@ mod tests {
             ..Default::default()
         };
         panel.apply_snapshot(Snapshot::read(&library).unwrap());
-        crate::test_ui::click(&ctx, &mut |ui| panel.windows(ui.ctx(), false), "Создать");
+        crate::test_ui::click(
+            &ctx,
+            &mut |ui| panel.windows(ui.ctx(), false, &[]),
+            "Создать",
+        );
         wait(&mut panel, &ctx, &mut state);
         assert!(
             library
@@ -1329,17 +1355,21 @@ mod tests {
         assert_eq!(panel.folder_name, "Created");
         crate::test_ui::click(
             &ctx,
-            &mut |ui| panel.windows(ui.ctx(), false),
+            &mut |ui| panel.windows(ui.ctx(), false, &[]),
             theme::icons::PENCIL,
         );
         assert!(panel.rename_dialog.is_some());
         crate::test_ui::replace_text(
             &ctx,
-            &mut |ui| panel.windows(ui.ctx(), false),
+            &mut |ui| panel.windows(ui.ctx(), false, &[]),
             "Created",
             "Renamed",
         );
-        crate::test_ui::click(&ctx, &mut |ui| panel.windows(ui.ctx(), false), "Сохранить");
+        crate::test_ui::click(
+            &ctx,
+            &mut |ui| panel.windows(ui.ctx(), false, &[]),
+            "Сохранить",
+        );
         wait(&mut panel, &ctx, &mut state);
         assert_eq!(panel.folder_name, "Renamed");
         let folders = library.load_folders().unwrap().value;
@@ -1347,7 +1377,7 @@ mod tests {
         assert!(folders.contains_key("Renamed"));
         crate::test_ui::click(
             &ctx,
-            &mut |ui| panel.windows(ui.ctx(), false),
+            &mut |ui| panel.windows(ui.ctx(), false, &[]),
             theme::icons::TRASH_2,
         );
         assert!(panel.delete_dialog.is_some());
@@ -1358,7 +1388,11 @@ mod tests {
                 .value
                 .contains_key("Renamed")
         );
-        crate::test_ui::click(&ctx, &mut |ui| panel.windows(ui.ctx(), false), "Отмена");
+        crate::test_ui::click(
+            &ctx,
+            &mut |ui| panel.windows(ui.ctx(), false, &[]),
+            "Отмена",
+        );
         assert!(
             library
                 .load_folders()
@@ -1368,10 +1402,14 @@ mod tests {
         );
         crate::test_ui::click(
             &ctx,
-            &mut |ui| panel.windows(ui.ctx(), false),
+            &mut |ui| panel.windows(ui.ctx(), false, &[]),
             theme::icons::TRASH_2,
         );
-        crate::test_ui::click(&ctx, &mut |ui| panel.windows(ui.ctx(), false), "Удалить");
+        crate::test_ui::click(
+            &ctx,
+            &mut |ui| panel.windows(ui.ctx(), false, &[]),
+            "Удалить",
+        );
         wait(&mut panel, &ctx, &mut state);
         assert!(library.load_folders().unwrap().value.is_empty());
         assert!(panel.folder_name.is_empty());

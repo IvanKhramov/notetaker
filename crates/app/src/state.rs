@@ -1,5 +1,6 @@
 //! Window-independent state and transitions; rendering lives in ui.rs.
 use std::{
+    cell::OnceCell,
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::mpsc::{Receiver, Sender},
@@ -8,14 +9,16 @@ use std::{
 
 use notetaker_asr_proto::CancellationHandle;
 use notetaker_capture::{CaptureEvent, Inventory};
-use notetaker_core::{Channel, Meeting, Transcript};
+use notetaker_core::{Channel, Meeting, Mode, Transcript};
 use notetaker_pipeline::{PipelineEvent, StopHandle};
 use uuid::Uuid;
 
 use crate::{
     config::{LlmSettings, Settings},
     detection::{CallPrompt, Monitor, proposal},
-    worker::{self, Command, DocumentData, Event, Fields, MeetingRow, RecordRequest, Save},
+    worker::{
+        self, Command, DocumentData, Event, Fields, ListRequest, MeetingRow, RecordRequest, Save,
+    },
 };
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -447,13 +450,52 @@ struct ProsodyJob {
     cancel: CancellationHandle,
 }
 
+// A provider depends only on the applied AI settings and the effective mode.
+// Cache failures too, including invalid or non-loopback configurations.
+#[derive(Default)]
+pub(crate) struct ActiveLlm {
+    settings: LlmSettings,
+    local: OnceCell<Result<notetaker_llm::ProviderConfig, String>>,
+    hybrid: OnceCell<Result<notetaker_llm::ProviderConfig, String>>,
+}
+impl std::ops::Deref for ActiveLlm {
+    type Target = LlmSettings;
+    fn deref(&self) -> &Self::Target {
+        &self.settings
+    }
+}
+impl std::ops::DerefMut for ActiveLlm {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.local.take();
+        self.hybrid.take();
+        &mut self.settings
+    }
+}
+
+#[derive(PartialEq)]
+struct RecordingModeKey {
+    library: PathBuf,
+    request: u64,
+    folder: Option<String>,
+    mode: Mode,
+    edited: bool,
+    event: Option<notetaker_core::calendar::CalendarEvent>,
+    brief_mode: Option<Mode>,
+}
+struct RecordingModeCheck {
+    key: RecordingModeKey,
+    pending: Option<Receiver<Result<Mode, String>>>,
+    result: Option<Result<Mode, String>>,
+}
+
 pub struct AppState {
     pub ktalk: crate::ktalk::State,
     pub view_revision: u64,
     pub settings: Settings,
     pub settings_draft: Settings,
     pub llm_draft: LlmSettings,
-    pub(crate) llm: LlmSettings,
+    pub(crate) llm: ActiveLlm,
+    recording_mode_check: Option<RecordingModeCheck>,
     pub(crate) llm_configured: bool,
     pub connections: crate::ai::Connections,
     pub chat: crate::chat::Panel,
@@ -530,7 +572,7 @@ pub struct AppState {
     pub record_dialog_requested: bool,
     pub record_options_notice: Option<String>,
     pub record_source_missing: bool,
-    pub templates: Vec<String>,
+    pub templates: Vec<(String, String)>,
     pub enhancing: Option<PathBuf>,
     pub voices: notetaker_core::VoiceLibrary,
     pub downloading: bool,
@@ -572,7 +614,8 @@ impl AppState {
             settings: settings.clone(),
             settings_draft: settings.clone(),
             llm_draft: LlmSettings::default(),
-            llm: LlmSettings::default(),
+            llm: ActiveLlm::default(),
+            recording_mode_check: None,
             llm_configured: false,
             connections: crate::ai::Connections::default(),
             chat: Default::default(),
@@ -650,7 +693,7 @@ impl AppState {
             record_dialog_requested: false,
             record_options_notice: None,
             record_source_missing: false,
-            templates: vec!["general".into()],
+            templates: vec![("general".into(), "Общий".into())],
             enhancing: None,
             voices: Default::default(),
             downloading: false,
@@ -712,9 +755,8 @@ impl AppState {
     }
 
     fn stop_asr_calibration(&mut self) {
-        if let Some((cancel, job)) = self.asr_calibration.take() {
+        if let Some((cancel, _job)) = self.asr_calibration.take() {
             cancel.cancel();
-            let _ = job.join();
             self.asr_calibration_checked = None;
         }
     }
@@ -831,7 +873,8 @@ impl AppState {
             return;
         }
         let config =
-            notetaker_llm::Config::parse(&toml::to_string(&self.llm).unwrap_or_default()).ok();
+            notetaker_llm::Config::parse(&toml::to_string(&self.llm.settings).unwrap_or_default())
+                .ok();
         if !self.semantic_running && notetaker_llm::search::configured(config.as_ref()) {
             self.semantic_running = true;
             self.send(Command::SemanticIndex {
@@ -862,7 +905,7 @@ impl AppState {
         self.request += 1;
         self.listing = true;
         self.query_changed = None;
-        self.send(Command::List {
+        self.send(Command::List(ListRequest {
             cancel: self.shutdown.cancel.clone(),
             root: self.settings.library.clone(),
             query: self.query.clone(),
@@ -873,7 +916,7 @@ impl AppState {
                 ..Default::default()
             },
             request: self.request,
-        });
+        }));
     }
     pub fn insert_series_context(&mut self, previous: uuid::Uuid) {
         let Some(path) = self.selected.clone() else {
@@ -910,7 +953,6 @@ impl AppState {
         self.flush();
         let path = meeting.path().to_owned();
         self.tasks_open = false;
-        self.refresh_tasks();
         self.load_error = None;
         self.task_target = None;
         self.search_target = self.search_target.take().filter(|(p, _)| p == &path);
@@ -1922,35 +1964,81 @@ impl AppState {
         &self,
         event: Option<&notetaker_core::calendar::CalendarEvent>,
     ) -> Option<Box<notetaker_llm::Brief>> {
-        self.brief
-            .clone()
-            .filter(|brief| {
-                self.save_brief
-                    && event.is_some_and(|event| {
-                        event.link.uid == brief.event.link.uid && event.start == brief.event.start
-                    })
-            })
-            .map(Box::new)
+        self.matching_brief(event).cloned().map(Box::new)
     }
-    pub fn summary_readiness(&self) -> Result<(), String> {
+    fn matching_brief(
+        &self,
+        event: Option<&notetaker_core::calendar::CalendarEvent>,
+    ) -> Option<&notetaker_llm::Brief> {
+        self.brief.as_ref().filter(|brief| {
+            self.save_brief
+                && event.is_some_and(|event| {
+                    event.link.uid == brief.event.link.uid && event.start == brief.event.start
+                })
+        })
+    }
+    pub fn summary_readiness(&mut self, ctx: &eframe::egui::Context) -> Option<Result<(), String>> {
         if !self.settings.auto_summary {
-            return Err("Автоконспект выключен в настройках записи".into());
+            return Some(Err("Автоконспект выключен в настройках записи".into()));
         }
-        let check = || -> anyhow::Result<()> {
-            let library = notetaker_core::Library::open(&self.settings.library)?;
-            let event = self.recording_event();
-            let brief = self.recording_brief(event.as_ref());
-            let (meta, _) = worker::recording_metadata(
-                &library,
-                &self.recording_settings(),
-                &self.title,
-                event.as_ref(),
-                brief.as_deref(),
-            )?;
-            summary_provider(self.llm_configured, &self.llm, meta.mode)?;
-            Ok(())
+        // Folder rules use the calendar event, never the typed meeting title.
+        // Reuse the lookup while typing. A fresh list invalidates folder/series data.
+        let event = self.recording_event();
+        let key = RecordingModeKey {
+            library: self.settings.library.clone(),
+            request: self.request,
+            folder: self.folder_filter.clone(),
+            mode: self.record_mode,
+            edited: self.record_mode_edited,
+            brief_mode: self.matching_brief(event.as_ref()).map(|brief| brief.mode),
+            event,
         };
-        check().map_err(|e| format!("{e:#}"))
+        if self
+            .recording_mode_check
+            .as_ref()
+            .is_none_or(|check| check.key != key)
+        {
+            let event = key.event.clone();
+            let brief = self.recording_brief(event.as_ref());
+            let settings = self.recording_settings();
+            let title = self.title.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.recording_mode_check = Some(RecordingModeCheck {
+                key,
+                pending: Some(rx),
+                result: None,
+            });
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let result = (|| -> anyhow::Result<Mode> {
+                    let library = notetaker_core::Library::open(&settings.library)?;
+                    let (meta, _) = worker::recording_metadata(
+                        &library,
+                        &settings,
+                        &title,
+                        event.as_ref(),
+                        brief.as_deref(),
+                    )?;
+                    Ok(meta.mode)
+                })()
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            });
+        }
+        let check = self.recording_mode_check.as_mut()?;
+        if check.result.is_none() {
+            check.result = worker::poll_result(ctx, &mut check.pending);
+        }
+        Some(
+            check
+                .result
+                .clone()?
+                .and_then(|mode| self.provider_readiness(mode)),
+        )
+    }
+    pub fn provider_readiness(&self, mode: Mode) -> Result<(), String> {
+        summary_provider(self.llm_configured, &self.llm, mode).map(|_| ())
     }
     fn schedule_summary(&mut self, path: PathBuf) {
         if !self.settings.auto_summary {
@@ -1964,7 +2052,7 @@ impl AppState {
         }
         match summary_provider(self.llm_configured, &self.llm, doc.data.meta.mode) {
             Err(error) => {
-                self.skipped_summaries.insert(path, format!("{error:#}"));
+                self.skipped_summaries.insert(path, error);
             }
             Ok(_) if self.pending_summary.is_some() => {
                 self.skipped_summaries
@@ -2016,9 +2104,9 @@ impl AppState {
         };
         let provider = summary_provider(self.llm_configured, &self.llm, document.data.meta.mode);
         let provider = match provider {
-            Ok(provider) => provider,
+            Ok(provider) => provider.clone(),
             Err(error) => {
-                self.error = Some(format!("{error:#}"));
+                self.error = Some(error);
                 return;
             }
         };
@@ -2314,7 +2402,7 @@ impl AppState {
                     let reason =
                         summary_provider(self.llm_configured, &self.llm, document.data.meta.mode)
                             .expect_err("summary readiness rejected provider");
-                    self.skipped_summaries.insert(path, format!("{reason:#}"));
+                    self.skipped_summaries.insert(path, reason);
                 }
             }
         }
@@ -2373,6 +2461,9 @@ impl AppState {
         self.tick_call_end(Instant::now());
     }
     pub(crate) fn apply(&mut self, event: Event) {
+        if matches!(&event, Event::Listed { request, .. } if *request != self.request) {
+            return;
+        }
         if matches!(
             &event,
             Event::Listed { .. }
@@ -2390,11 +2481,6 @@ impl AppState {
             Event::Ktalk(message) => self.ktalk_result(message),
             Event::KtalkRecorded(task) => {
                 self.ktalk.tasks.insert(task.meeting.path().into(), task);
-            }
-            Event::SearchNote { request, note } => {
-                if request == self.request {
-                    self.semantic_note = note;
-                }
             }
             Event::SemanticProgress { root, progress } => {
                 if root == self.settings.library {
@@ -2644,7 +2730,7 @@ impl AppState {
                 self.settings = settings.clone();
                 self.settings_draft = settings.clone();
                 self.connections.load(&llm);
-                self.llm = llm.clone();
+                *self.llm = llm.clone();
                 self.llm_draft = llm;
                 self.record_model = settings.model;
                 self.record_mode = settings.mode;
@@ -2655,21 +2741,19 @@ impl AppState {
                 self.refresh();
             }
             Event::Listed {
-                request,
-                result,
-                templates,
-            } if request == self.request => {
+                result, templates, ..
+            } => {
                 self.listing = false;
                 self.templates = templates;
                 match result {
-                    Ok(rows) => {
+                    Ok((rows, note)) => {
+                        self.semantic_note = note;
                         self.rows = rows;
                         self.status = format!("Встреч: {}", self.rows.len());
                     }
                     Err(error) => self.error = Some(error),
                 }
             }
-            Event::Listed { .. } => {}
             Event::Loaded { path, result } => {
                 let opening = self
                     .loading
@@ -2938,19 +3022,6 @@ impl AppState {
                 self.recording.path = Some(path.clone());
                 self.recording.stop = Some(stop);
                 self.recording.started = Some(Instant::now());
-                self.recording.assist.provider = self
-                    .llm_configured
-                    .then(|| {
-                        notetaker_llm::Config::parse(&self.llm.validate().ok()?)
-                            .ok()?
-                            .select_scenario(
-                                document.meta.mode,
-                                notetaker_llm::Scenario::Summary,
-                                None,
-                            )
-                            .ok()
-                    })
-                    .flatten();
                 self.recording.importing = importing;
                 self.recording.phase = if importing {
                     Phase::Finalizing
@@ -3080,23 +3151,6 @@ impl AppState {
                         .as_ref()
                         .and_then(|path| self.documents.get_mut(path))
                 {
-                    for segment in &segments {
-                        if !doc
-                            .data
-                            .transcript
-                            .segments
-                            .iter()
-                            .any(|s| s.id == segment.id)
-                            && !segment.text.trim().is_empty()
-                        {
-                            self.recording.assist.pending.push_str(&format!(
-                                "[{}] {}: {}\n",
-                                timestamp(segment.start_ms),
-                                doc.data.transcript.speaker_name(&segment.speaker.0),
-                                segment.text
-                            ));
-                        }
-                    }
                     doc.merge_live(&Transcript {
                         segments,
                         ..Default::default()
@@ -3333,7 +3387,7 @@ impl AppState {
                             settings.semantic_search || !llm.embeddings.provider.is_empty();
                         self.settings = settings;
                         self.connections.load(&llm);
-                        self.llm = llm;
+                        *self.llm = llm;
                         if changed_library {
                             self.chat = Default::default();
                             self.folder_filter = None;
@@ -3345,6 +3399,8 @@ impl AppState {
                             self.selected = None;
                             self.documents.clear();
                             self.rows.clear();
+                            self.templates.clear();
+                            self.recording_mode_check = None;
                             self.semantic_ready = false;
                             self.semantic_progress = None;
                             self.semantic_note = None;
@@ -3372,25 +3428,39 @@ impl AppState {
     }
 }
 
-pub fn summary_provider(
+fn summary_provider(
     configured: bool,
-    llm: &LlmSettings,
-    mode: notetaker_core::Mode,
-) -> anyhow::Result<notetaker_llm::ProviderConfig> {
-    anyhow::ensure!(configured, "AI не подключён (Настройки → AI)");
-    let config = notetaker_llm::Config::parse(&llm.validate()?)?;
-    config
-        .select_scenario(mode, notetaker_llm::Scenario::Summary, None)
-        .map_err(|error| {
-            if mode == notetaker_core::Mode::Local {
-                anyhow::anyhow!("Для конспекта Local нужен loopback-провайдер.")
-            } else {
-                error
-            }
+    llm: &ActiveLlm,
+    mode: Mode,
+) -> Result<&notetaker_llm::ProviderConfig, String> {
+    if !configured {
+        return Err("AI не подключён (Настройки → AI)".into());
+    }
+    let cache = match mode {
+        Mode::Local => &llm.local,
+        Mode::Hybrid => &llm.hybrid,
+    };
+    cache
+        .get_or_init(|| {
+            let config = llm
+                .validate()
+                .and_then(|text| notetaker_llm::Config::parse(&text))
+                .map_err(|error| format!("{error:#}"))?;
+            config
+                .select_scenario(mode, notetaker_llm::Scenario::Summary, None)
+                .map_err(|error| {
+                    if mode == Mode::Local {
+                        "Для конспекта Local нужен loopback-провайдер.".into()
+                    } else {
+                        format!("{error:#}")
+                    }
+                })
         })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
-fn auto_summary_ready(enabled: bool, data: &DocumentData, llm: &LlmSettings) -> bool {
+fn auto_summary_ready(enabled: bool, data: &DocumentData, llm: &ActiveLlm) -> bool {
     enabled
         && worker::summary_can_overwrite(data)
         && summary_provider(true, llm, data.meta.mode).is_ok()
@@ -3516,7 +3586,9 @@ mod tests {
         state.exit();
         let mut seen = 0;
         for command in commands.try_iter() {
-            if let Command::List { cancel, .. } | Command::Calendar { cancel, .. } = command {
+            if let Command::List(ListRequest { cancel, .. }) | Command::Calendar { cancel, .. } =
+                command
+            {
                 assert!(cancel.is_cancelled());
                 seen += 1;
             }
@@ -4065,7 +4137,7 @@ mod tests {
     }
 
     #[test]
-    fn live_transcript_keeps_delta_and_missing_provider_cannot_start_request() {
+    fn live_transcript_retains_deltas_without_buffering_disabled_assistance() {
         let (mut state, _commands, _root, path) = fixture();
         state.recording.path = Some(path);
         state.recording.phase = Phase::Recording;
@@ -4109,17 +4181,9 @@ mod tests {
             panic!("live chat snapshot");
         };
         assert_eq!(notes, "Личная заметка");
-        assert!(transcript.named_text().contains("Новая строка"));
+        assert_eq!(transcript.named_text().matches("Новая строка").count(), 1);
         state.chat.busy = false;
-        assert_eq!(
-            state
-                .recording
-                .assist
-                .pending
-                .matches("Новая строка")
-                .count(),
-            1
-        );
+        assert!(state.recording.assist.pending.is_empty());
         state.request_live(false, true);
         assert!(!state.recording.assist.schedule.busy());
     }
@@ -4855,7 +4919,7 @@ mod tests {
         assert!(state.semantic_ready && !state.semantic_running);
         assert!(matches!(
             commands.try_recv().unwrap(),
-            Command::List { semantic: true, .. }
+            Command::List(ListRequest { semantic: true, .. })
         ));
         assert!(commands.try_recv().is_err());
     }
@@ -5345,6 +5409,62 @@ mod tests {
         assert!(state.error.as_ref().unwrap().contains("Conflict"));
     }
     #[test]
+    fn stopping_calibration_signals_cancellation_without_waiting_for_cleanup() {
+        let (mut state, _commands, _root, _) = fixture();
+        let cancel = CancellationHandle::default();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (finished, result) = std::sync::mpsc::channel();
+        let job = std::thread::spawn(move || {
+            let released = wait.recv_timeout(Duration::from_secs(5)).is_ok();
+            finished.send(released).unwrap();
+        });
+        state.asr_calibration = Some((cancel.clone(), job));
+        state.stop_asr_calibration();
+        assert!(cancel.is_cancelled());
+        assert!(state.asr_calibration.is_none());
+        let _ = release.send(());
+        assert!(result.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+    #[test]
+    fn selecting_a_meeting_loads_only_its_document() {
+        let (mut state, commands, _root, path) = fixture();
+        state.ready = true;
+        let meeting = state.documents.remove(&path).unwrap().data.meeting;
+        state.select(meeting);
+        assert!(matches!(commands.try_recv(), Ok(Command::Load(m)) if m.path() == path));
+        assert!(commands.try_recv().is_err());
+        assert!(!state.tasks_busy);
+    }
+    #[test]
+    fn stale_list_cannot_replace_the_latest_templates_note_or_revision() {
+        let (mut state, _commands, root, _) = fixture();
+        state.refresh_results();
+        state.refresh_results();
+        let listed = |request, label: &str| Event::Listed {
+            request,
+            result: Ok((vec![], Some(label.into()))),
+            templates: vec![("general".into(), label.into())],
+        };
+        state.apply(listed(1, "stale"));
+        assert!(state.listing);
+        state.apply(listed(2, "current"));
+        assert!(!state.listing);
+        let revision = state.view_revision;
+        state.apply(listed(1, "stale"));
+        assert_eq!(state.view_revision, revision);
+        assert_eq!(state.templates[0].1, "current");
+        assert_eq!(state.semantic_note.as_deref(), Some("current"));
+
+        let mut settings = state.settings.clone();
+        settings.library = root.path().into();
+        state.apply(Event::SettingsSaved(
+            Ok((settings, state.llm.clone())),
+            false,
+        ));
+        state.apply(listed(2, "old library"));
+        assert!(state.templates.is_empty());
+    }
+    #[test]
     fn unsaved_notes_block_llm_and_stale_search_is_ignored() {
         let (mut state, commands, _root, path) = fixture();
         state.documents.get_mut(&path).unwrap().dirty.notes = true;
@@ -5414,7 +5534,7 @@ mod tests {
         state.tag_filter = Some("важное".into());
         state.query = "бюджет".into();
         state.refresh_results();
-        let Command::List { filter, .. } = commands.try_recv().unwrap() else {
+        let Command::List(ListRequest { filter, .. }) = commands.try_recv().unwrap() else {
             panic!("expected search");
         };
         assert_eq!(filter.folder.as_deref(), Some("client"));
@@ -5430,7 +5550,7 @@ mod tests {
     fn auto_summary_respects_mode_setting_and_user_edits() {
         let (state, _commands, _root, path) = fixture();
         let mut data = DocumentData::read(state.documents[&path].data.meeting.clone()).unwrap();
-        let mut llm = LlmSettings::default();
+        let mut llm = ActiveLlm::default();
         assert!(auto_summary_ready(true, &data, &llm));
         assert!(!auto_summary_ready(false, &data, &llm));
         llm.providers[0].kind = "claude-cli".into();
@@ -5581,6 +5701,17 @@ mod tests {
     }
     #[test]
     fn readiness_uses_calendar_folder_mode_and_explicit_override() {
+        fn readiness(state: &mut AppState) -> Result<(), String> {
+            let ctx = eframe::egui::Context::default();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(result) = state.summary_readiness(&ctx) {
+                    return result;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         use notetaker_core::{
             Mode,
             calendar::{CalendarEvent, EventLink},
@@ -5621,7 +5752,7 @@ mod tests {
             all_day: false,
             organizer: None,
         });
-        assert!(state.summary_readiness().unwrap_err().contains("loopback"));
+        assert!(readiness(&mut state).unwrap_err().contains("loopback"));
         let event = state.recording_event();
         let (meta, _) = worker::recording_metadata(
             &library,
@@ -5634,7 +5765,7 @@ mod tests {
         assert_eq!(meta.mode, Mode::Local);
         assert_eq!(meta.folder.as_deref(), Some("Private"));
         state.record_mode_edited = true;
-        assert!(state.summary_readiness().is_ok());
+        assert!(readiness(&mut state).is_ok());
         let (meta, _) = worker::recording_metadata(
             &library,
             &state.recording_settings(),
@@ -5647,10 +5778,18 @@ mod tests {
         state.record_mode_edited = false;
         state.calendar_events.clear();
         state.folder_filter = Some("Private".into());
-        assert!(state.summary_readiness().unwrap_err().contains("loopback"));
+        assert!(readiness(&mut state).unwrap_err().contains("loopback"));
         let ctx = eframe::egui::Context::default();
         crate::theme::install(&ctx);
-        let reason = state.summary_readiness().unwrap_err();
+        state
+            .title
+            .push_str("Typing does not change the folder rules");
+        let reason = state
+            .summary_readiness(&ctx)
+            .expect("cached mode")
+            .unwrap_err();
+        state.llm.providers[0].base_url = "http://localhost:11434/v1".into();
+        assert_eq!(state.summary_readiness(&ctx), Some(Ok(())));
         let output = crate::test_ui::frame(&ctx, vec![], &mut |ui| {
             ui.label(&reason);
         });
