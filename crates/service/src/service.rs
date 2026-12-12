@@ -136,6 +136,56 @@ impl NotetakerService {
         Ok(rows.into_iter().map(|(_, row)| row).collect())
     }
 
+    /// Loads every meeting detail in a single directory pass without O(N²) rescans.
+    pub fn list_meeting_entries(&self) -> Result<Vec<MeetingEntry>> {
+        let mut meetings = self.library.list_meetings_with_meta()?;
+        meetings.sort_by_key(|(_, meta)| (std::cmp::Reverse(meta.started_at), meta.id));
+        let mut entries = Vec::with_capacity(meetings.len());
+        let mut notes_revs = self.notes_revisions.borrow_mut();
+        let mut summary_revs = self.summary_revisions.borrow_mut();
+        for (meeting, meta) in meetings {
+            let notes = meeting.load_notes()?;
+            let enhanced = meeting.load_enhanced()?;
+            let mut transcript = meeting.read_transcript()?;
+            transcript.default_self_name(&self.settings.user_name);
+            let conflicts = document::conflicts(&meeting)?;
+            let audio = |path: PathBuf| {
+                let resolved = path.canonicalize().ok()?;
+                (resolved == path && resolved.is_file()).then_some(resolved)
+            };
+            let paths = AudioPaths {
+                mic: audio(meeting.mic_audio_path()),
+                system: audio(meeting.system_audio_path()),
+            };
+            let status = if let Some(active) = self.recording.as_ref().filter(|r| r.id() == meta.id)
+            {
+                active.status()
+            } else if !conflicts.is_empty() {
+                MeetingStatus::Conflict
+            } else if (meta.ended_at.is_none() || meeting.path().join("audio/.work").is_dir())
+                && (paths.mic.is_some() || paths.system.is_some())
+            {
+                MeetingStatus::Unfinished
+            } else {
+                MeetingStatus::Ready
+            };
+            notes_revs.insert(meta.id, notes.revision);
+            summary_revs.insert(meta.id, enhanced.revision);
+            entries.push(MeetingEntry {
+                status,
+                detail: document::detail(
+                    meta,
+                    notes.value,
+                    enhanced.value,
+                    transcript,
+                    paths,
+                    conflicts,
+                ),
+            });
+        }
+        Ok(entries)
+    }
+
     pub fn get_meeting(&self, id: Uuid) -> Result<MeetingDetail> {
         let meeting = self.meeting(id)?;
         let meta = meeting.read_meta()?;

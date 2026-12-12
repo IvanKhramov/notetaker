@@ -337,4 +337,16 @@ describe("Обзор и запись", () => {
     fireEvent.keyDown(window, { key: "ArrowRight", altKey: true });
     await screen.findByLabelText("Название встречи");
   });
+  it("позволяет свернуть и развернуть ближайшие встречи из календаря", async () => {
+    await start();
+    const toggle = button(/Ближайшие встречи/);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getAllByText("Подготовиться").length).toBeGreaterThan(0);
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Подготовиться")).toBeNull();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getAllByText("Подготовиться").length).toBeGreaterThan(0);
+  });
 });

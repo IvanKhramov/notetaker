@@ -5,8 +5,10 @@ import {
   Folder,
   FileText,
   ChevronRight,
+  ChevronDown,
   Plus,
   Clock3,
+  RefreshCw,
 } from "lucide-react";
 import { useWorkspace } from "../context";
 import {
@@ -151,12 +153,32 @@ export function LibraryView() {
     save,
     addFolder,
     recording,
+    calendarBusy,
+    refreshCalendar,
   } = useWorkspace();
   const searching = page === "Поиск";
   const [query, setQuery] = useState("");
   const [all, setAll] = useState(!folder);
   const [ids, select] = useState<string[]>([]);
   const [newFolder, setNew] = useState(false);
+  const [calendarCollapsed, setCalendarCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem("notetaker.calendar.collapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  function toggleCalendar() {
+    setCalendarCollapsed((v) => {
+      const next = !v;
+      try {
+        localStorage.setItem("notetaker.calendar.collapsed", next ? "1" : "0");
+      } catch {
+        // Ignore storage errors.
+      }
+      return next;
+    });
+  }
   const anchor = useRef<number | null>(null);
   const meetings = library.meetings.filter(
     (m) => !folder || m.folder === folder || (all && searching),
@@ -257,35 +279,61 @@ export function LibraryView() {
       {!folder &&
         library.preferences.calendar &&
         library.calendar.length > 0 && (
-          <>
-            <h3 className="line">
-              <CalendarDays />
-              Ближайшие встречи
-            </h3>
-            <div className="upcoming">
-              {library.calendar.map((event) => (
-                <article key={event.time + event.title}>
-                  <small>
-                    {event.time} · {event.folder}
-                  </small>
-                  <h3>{event.title}</h3>
-                  <div className="line wrap">
-                    <button
-                      disabled={!!recording}
-                      className="primary"
-                      onClick={() => create(event)}
-                    >
-                      Войти и записать
-                    </button>
-                    <button onClick={() => prepare(event)}>
-                      Подготовиться
-                      <ChevronRight />
-                    </button>
-                  </div>
-                </article>
-              ))}
+          <div className="calendar-strip">
+            <div className="line calendar-head">
+              <button
+                className="section"
+                aria-expanded={!calendarCollapsed}
+                onClick={toggleCalendar}
+              >
+                {calendarCollapsed ? <ChevronRight /> : <ChevronDown />}
+                <CalendarDays />
+                Ближайшие встречи
+                {calendarCollapsed && (
+                  <span className="badge">{library.calendar.length}</span>
+                )}
+              </button>
+              <span className="grow" />
+              {refreshCalendar && (
+                <button
+                  aria-label="Обновить календарь"
+                  title="Обновить календарь"
+                  disabled={calendarBusy}
+                  onClick={refreshCalendar}
+                >
+                  <RefreshCw className={calendarBusy ? "spin" : ""} />
+                </button>
+              )}
             </div>
-          </>
+            {!calendarCollapsed && (
+              <div className="upcoming">
+                {library.calendar.map((event) => (
+                  <article key={event.time + event.title}>
+                    <div className="upcoming-meta grow">
+                      <small>
+                        {event.time}
+                        {event.folder ? ` · ${event.folder}` : ""}
+                      </small>
+                      <strong className="ellipsis">{event.title}</strong>
+                    </div>
+                    <div className="line">
+                      <button
+                        disabled={!!recording}
+                        className="primary"
+                        onClick={() => create(event)}
+                      >
+                        Войти и записать
+                      </button>
+                      <button onClick={() => prepare(event)}>
+                        Подготовиться
+                        <ChevronRight />
+                      </button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </div>
         )}
       {!!ids.length && (
         <div className="line bulk wrap">

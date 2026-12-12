@@ -21,8 +21,8 @@ use notetaker_llm::{self as llm, Cancellation, Config, OsCredentialStore, ktalk}
 use notetaker_pipeline::{AsrConfig, RecordingConfig, RecordingSession};
 use notetaker_runtime::diagnostics;
 use notetaker_service::{
-    AppSettings, AudioDeviceDto, DigestDto, Library, MeetingDetail, MeetingListItem, Mode,
-    NotetakerService, PrivacySummaryDto, ReadinessItem, RecordingPhase, RecordingStateDto,
+    AppSettings, AudioDeviceDto, DigestDto, Library, MeetingDetail, MeetingEntry, MeetingListItem,
+    Mode, NotetakerService, PrivacySummaryDto, ReadinessItem, RecordingPhase, RecordingStateDto,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -91,6 +91,9 @@ command!(
     list_meetings(query: String, folder: Option<String>) -> Vec<MeetingListItem>,
     |b| { b.service.list_meetings(&query, folder.as_deref(), None) }
 );
+command!(list_meeting_entries() -> Vec<MeetingEntry>, |b| {
+    b.service.list_meeting_entries()
+});
 command!(get_meeting(id: Uuid) -> MeetingDetail, |b| {
     b.service.get_meeting(id)
 });
@@ -527,23 +530,61 @@ async fn ktalk_names(state: State<'_, Shared>, id: Uuid) -> Reply<Vec<String>> {
 #[tauri::command]
 async fn calendar_events(state: State<'_, Shared>) -> Reply<Vec<Value>> {
     let shared = state.inner().clone();
-    blocking(move ||{
-        let settings=shared.lock().map_err(|_|anyhow::anyhow!("Сервис недоступен"))?.settings.clone();
-        let subscriptions=settings.calendars.into_iter().map(|s|s.try_into()).collect::<Result<Vec<llm::calendar::Subscription>,_>>()?;
-        if subscriptions.is_empty(){return Ok(vec![])}
-        let now=Utc::now();
-        let mut events=llm::calendar::refresh(&subscriptions,&settings.calendar_timezone,now,&OsCredentialStore,&Cancellation::default())?.into_iter()
-            .flat_map(|s|s.events).filter(|e|!e.all_day&&e.end>now).collect::<Vec<_>>();
-        events.sort_by_key(|e|e.start);
+    blocking(move || {
+        let settings = shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Сервис недоступен"))?
+            .settings
+            .clone();
+        let subscriptions = settings
+            .calendars
+            .into_iter()
+            .map(|s| s.try_into())
+            .collect::<Result<Vec<llm::calendar::Subscription>, _>>()?;
+        if subscriptions.is_empty() {
+            return Ok(vec![]);
+        }
+        let now = Utc::now();
+        let mut events = llm::calendar::refresh(
+            &subscriptions,
+            &settings.calendar_timezone,
+            now,
+            &OsCredentialStore,
+            &Cancellation::default(),
+        )?
+        .into_iter()
+        .flat_map(|s| s.events)
+        .filter(|e| !e.all_day && e.end > now)
+        .collect::<Vec<_>>();
+        events.sort_by_key(|e| e.start);
         events.truncate(3);
-        let mut b=shared.lock().map_err(|_|anyhow::anyhow!("Сервис недоступен"))?;
-        b.service.set_calendar_events(events.iter().map(|e|e.link.clone()));
-        b.events=events.iter().map(|e|(e.link.uid.clone(),e.link.clone())).collect();
-        events.into_iter().map(|e|{
-            let p=b.service.preflight_recording(&e.link.title,None,Some(&e.link.uid))?;
-            Ok(json!({"title":e.link.title,"time":e.start.with_timezone(&Local).format("%d.%m %H:%M").to_string(),"folder":p.folder.unwrap_or_default(),"series":e.link.uid}))
-        }).collect()
-    }).await
+        let mut b = shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Сервис недоступен"))?;
+        b.service
+            .set_calendar_events(events.iter().map(|e| e.link.clone()));
+        b.events = events
+            .iter()
+            .map(|e| (e.link.uid.clone(), e.link.clone()))
+            .collect();
+        events
+            .into_iter()
+            .map(|e| {
+                let p = b
+                    .service
+                    .preflight_recording(&e.link.title, None, Some(&e.link.uid))?;
+                Ok(json!({
+                    "title":e.link.title,
+                    "time":e.start.with_timezone(&Local).format("%d.%m %H:%M").to_string(),
+                    "folder":p.folder.unwrap_or_default(),
+                    "series":e.link.uid,
+                    "endMs":e.end.timestamp_millis(),
+                    "url":e.link.call_url.filter(|u|is_allowed_call_link(u))
+                }))
+            })
+            .collect()
+    })
+    .await
 }
 
 #[tauri::command]
@@ -632,6 +673,7 @@ pub fn run() -> Result<()> {
             probe::rehearse,
             probe::cancel_rehearsal,
             list_meetings,
+            list_meeting_entries,
             get_meeting,
             demo_meeting,
             save_notes,

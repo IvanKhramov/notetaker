@@ -56,6 +56,13 @@ pub struct MeetingDetail {
     pub template_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MeetingEntry {
+    pub status: MeetingStatus,
+    #[serde(flatten)]
+    pub detail: MeetingDetail,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockOrigin {

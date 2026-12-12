@@ -12,7 +12,7 @@ it("вызывает IPC в Tauri, не подменяет сбой демоби
     const api = bridge();
     expect(api.demo).toBe(false);
     await expect(api.load()).rejects.toThrow("Нет доступа");
-    expect(invoke.mock.calls[0][0]).toBe("list_meetings");
+    expect(invoke.mock.calls[0][0]).toBe("list_meeting_entries");
     invoke.mockResolvedValue(undefined);
     await api.pause(true);
     await api.pause(false);
