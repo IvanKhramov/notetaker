@@ -47,17 +47,20 @@ async fn blocking<T: Send + 'static>(
 
 // Service revision snapshots and the recording session are owned by one instance.
 macro_rules! command {
-    ($name:ident($($arg:ident:$ty:ty),* $(,)?) -> $output:ty, |$b:ident| $body:block) => {
+    ($name:ident($($arg:ident:$ty:ty),* $(,)?) -> $output:ty, |$b:ident| { $($body:tt)* }) => {
         #[tauri::command]
-        async fn $name(state:State<'_,Shared>, $($arg:$ty),*)->Reply<$output>{
-            let shared=state.inner().clone();
-            blocking(move ||{
-                let mut guard=shared.lock().map_err(|_| anyhow::anyhow!("Сервис недоступен"))?;
-                let $b=&mut *guard;
-                $body
-            }).await
+        async fn $name(state: State<'_, Shared>, $($arg: $ty),*) -> Reply<$output> {
+            let shared = state.inner().clone();
+            blocking(move || {
+                let mut guard = shared
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Сервис недоступен"))?;
+                let $b = &mut *guard;
+                $($body)*
+            })
+            .await
         }
-    }
+    };
 }
 
 fn lookup(library: &Library, id: Uuid) -> Result<Meeting> {
