@@ -555,7 +555,7 @@ async fn check_updates() -> Reply<updates::UpdateCheck> {
 async fn install_update(app: tauri::AppHandle, state: State<'_, Shared>) -> Reply<String> {
     let idle = state
         .lock()
-        .map(|b| b.service.recording_status().phase == RecordingPhase::Idle)
+        .map(|mut b| b.service.recording_status().phase == RecordingPhase::Idle)
         .map_err(|_| "Сервис недоступен".to_owned())?;
     if !idle {
         return Err("Завершите запись и обработку перед установкой обновления.".into());
@@ -601,7 +601,7 @@ pub fn run() -> Result<()> {
                     if quit {
                         let busy = state
                             .lock()
-                            .is_ok_and(|b| b.service.recording_status().phase != RecordingPhase::Idle);
+                            .is_ok_and(|mut b| b.service.recording_status().phase != RecordingPhase::Idle);
                         if busy {
                             notetaker_runtime::platform::Instance::refuse_quit();
                             if let Some(window) = handle.get_webview_window("main") {
