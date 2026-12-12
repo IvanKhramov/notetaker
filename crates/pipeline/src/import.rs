@@ -1,4 +1,4 @@
-use std::{fs, path::Path, sync::mpsc::Sender, time::Duration};
+use std::{path::Path, sync::mpsc::Sender, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{TimeDelta, Utc};
@@ -16,7 +16,7 @@ pub(crate) fn run(
     stop: StopHandle,
     events: &Sender<PipelineEvent>,
 ) -> Result<()> {
-    let work = tempfile::tempdir_in(meeting.path().join("audio"))?;
+    let work = crate::work::AudioWork::create(meeting)?;
     let wav = work.path().join("import.wav");
     let mut last_progress = usize::MAX;
     let mut progress = |completed| {
@@ -64,7 +64,7 @@ pub(crate) fn run(
         .transpose()?;
     meeting.update_meta(|current| {
         current.ended_at = meta.ended_at;
-        current.audio_expires_at = meta.audio_expires_at;
+        current.audio_expires_at = None;
     })?;
     progress(100);
     // The default request deadline is five minutes, too short for hour-long
@@ -73,21 +73,15 @@ pub(crate) fn run(
         Duration::from_secs(300)
             .saturating_add(Duration::from_millis(count / 16).saturating_mul(4)),
     );
-    asr.start()?;
+    stop.start_asr(&mut asr)?;
     if let Some(notice) = asr.take_notice() {
         let _ = events.send(PipelineEvent::Warning(notice));
     }
-    let cancel = asr.cancellation_handle();
     let segments = asr.transcribe_with_progress(
         AudioInput::WavPath(wav.clone()),
         Channel::System,
         0,
         &mut |fraction| {
-            if stop.is_stopped()
-                && let Some(cancel) = &cancel
-            {
-                cancel.cancel();
-            }
             progress(100 + (fraction.clamp(0.0, 1.0) * 100.0) as usize);
         },
     );
@@ -115,8 +109,11 @@ pub(crate) fn run(
         diarization.as_ref().map_or(&[], |d| d.turns.as_slice()),
         events,
     );
+    ensure!(!stop.is_stopped(), "Импорт отменён");
+    drop(work);
+    meeting.update_meta(|current| current.audio_expires_at = meta.audio_expires_at)?;
     if config.retention == Some(Duration::ZERO) {
-        fs::remove_file(meeting.system_audio_path())?;
+        crate::session::remove_expired(&meeting.system_audio_path())?;
     }
     progress(200);
     Ok(())

@@ -3,6 +3,7 @@ mod asr;
 mod asr_calibration;
 mod diarization;
 mod voices;
+mod work;
 pub use diarization::{DiarizationConfig, rediarize};
 pub use voices::{
     HistoricalEnrollment, LearningSpaceError, cleanup_learning_temp, learn_recording,
@@ -24,4 +25,4 @@ mod session;
 pub use asr::{Asr, AsrConfig, WorkerAsr};
 pub use asr_calibration::AsrCalibration;
 pub use audio::ChunkConfig;
-pub use session::{PipelineEvent, RecordingConfig, RecordingSession, StopHandle};
+pub use session::{PauseHandle, PipelineEvent, RecordingConfig, RecordingSession, StopHandle};

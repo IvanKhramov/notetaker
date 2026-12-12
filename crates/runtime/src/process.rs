@@ -43,8 +43,13 @@ impl State {
         if self.child.try_wait()?.is_some() {
             return Ok(());
         }
+        #[cfg(unix)]
         signal(self.child.id())?;
+        #[cfg(windows)]
+        let killed = signal(self.child.id()).or_else(|_| self.child.kill());
         self.child.wait()?;
+        #[cfg(windows)]
+        killed?;
         Ok(())
     }
 }
@@ -284,6 +289,27 @@ impl Job {
             Ok(job)
         }
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn failed_taskkill_falls_back_to_child_and_reaps_it() {
+    let mut state = State {
+        child: Command::new("cmd.exe")
+            .args(["/D", "/C", "set /p input="])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    };
+    let mut attempted = false;
+    state
+        .terminate_with(|_| {
+            attempted = true;
+            Err(io::Error::other("taskkill unavailable"))
+        })
+        .unwrap();
+    assert!(attempted);
+    assert!(state.child.try_wait().unwrap().is_some());
 }
 
 #[cfg(all(test, unix))]

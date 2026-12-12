@@ -57,13 +57,9 @@ impl Normalizer {
             interleaved.len().is_multiple_of(self.channels),
             "incomplete interleaved frame"
         );
-        ensure!(
-            interleaved.iter().all(|s| s.is_finite()),
-            "non-finite audio sample"
-        );
         let mono: Vec<f32> = interleaved
             .chunks_exact(self.channels)
-            .map(|frame| frame.iter().sum::<f32>() / self.channels as f32)
+            .map(|frame| frame.iter().filter(|s| s.is_finite()).sum::<f32>() / self.channels as f32)
             .collect();
         self.input_frames += mono.len();
         if self.resampler.is_none() {
@@ -112,6 +108,17 @@ impl Normalizer {
 mod tests {
     use super::*;
     use crate::LevelMeter;
+
+    #[test]
+    fn invalid_samples_are_silence_without_losing_other_channels() {
+        let mut normalizer = Normalizer::new(SAMPLE_RATE, 2).unwrap();
+        assert_eq!(
+            normalizer
+                .push(&[f32::NAN, 1.0, f32::INFINITY, f32::NEG_INFINITY])
+                .unwrap(),
+            [0.5, 0.0]
+        );
+    }
 
     #[test]
     fn stereo_48k_to_mono_16k_preserves_length_level_and_chunk_state() {

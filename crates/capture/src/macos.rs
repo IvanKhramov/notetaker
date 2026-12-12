@@ -7,7 +7,7 @@ use std::{
     ptr::{self, NonNull},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
     },
     time::{Duration, Instant},
@@ -33,6 +33,11 @@ const INPUT: u32 = kAudioObjectPropertyScopeInput;
 const PERMISSION: &str = "Проверьте доступ notetaker в Системных настройках → Конфиденциальность и безопасность: «Микрофон» и «Запись экрана и системного звука», затем перезапустите приложение";
 
 fn status(code: i32, operation: &str) -> Result<()> {
+    if code == kAudioDevicePermissionsError {
+        return Err(
+            anyhow::anyhow!("{operation}: {PERMISSION}").context(crate::source::PermissionDenied)
+        );
+    }
     ensure!(
         code == 0,
         "{operation}: ошибка Core Audio {code}. {PERMISSION}"
@@ -115,6 +120,13 @@ fn string_property(object: u32, selector: u32) -> Result<String> {
     };
     Ok(value.to_string())
 }
+fn device_id(device: u32) -> String {
+    string_property(device, kAudioDevicePropertyDeviceUID)
+        .ok()
+        .filter(|uid| !uid.is_empty())
+        .unwrap_or_else(|| device.to_string())
+}
+
 fn default_device(channel: Channel) -> Result<u32> {
     let selector = match channel {
         Channel::Mic => kAudioHardwarePropertyDefaultInputDevice,
@@ -215,7 +227,7 @@ pub fn inventory() -> Result<Inventory> {
             }
             match string_property(id, kAudioObjectPropertyName) {
                 Ok(name) => result.devices.push(DeviceInfo {
-                    id: id.to_string(),
+                    id: device_id(id),
                     name,
                     channel,
                     is_default: default_device(channel).ok() == Some(id),
@@ -242,6 +254,10 @@ pub fn live_sources(options: LiveOptions) -> Result<[LiveSource; 2]> {
     }))
 }
 impl AudioSource for LiveSource {
+    fn origin(&self) -> Option<Instant> {
+        Some(self.options.origin)
+    }
+
     fn start(&mut self, sender: SyncSender<CaptureMessage>) -> Result<()> {
         let channel = self.channel;
         let options = self.options.clone();
@@ -256,7 +272,7 @@ impl AudioSource for LiveSource {
             // process id only matches the meeting and never narrows capture.
             recover_default(
                 stop,
-                channel == Channel::Mic,
+                true,
                 |use_default, healthy| {
                     capture(channel, &options, use_default, stop, sender, healthy)
                 },
@@ -335,9 +351,11 @@ struct Packet {
     samples: [f32; MAX_SAMPLES],
     count: usize,
     host: u64,
+    dropped: u64,
 }
 struct Callback {
     producer: Producer<Packet>,
+    dropped: AtomicU64,
     failed: Arc<AtomicBool>,
 }
 unsafe extern "C-unwind" fn input(
@@ -385,6 +403,7 @@ unsafe extern "C-unwind" fn input(
         let mut packet = Packet {
             samples: [0.0; MAX_SAMPLES],
             count: frames,
+            dropped: state.dropped.load(Ordering::Relaxed),
             host: if time
                 .as_ref()
                 .mFlags
@@ -402,12 +421,12 @@ unsafe extern "C-unwind" fn input(
                 .iter_mut()
                 .zip(samples.chunks_exact(width))
             {
-                *mono += frame.iter().sum::<f32>() / channels as f32;
+                *mono += frame.iter().filter(|s| s.is_finite()).sum::<f32>() / channels as f32;
             }
         }
         // rtrb only moves into preallocated storage and updates atomic indices.
         if state.producer.push(packet).is_err() {
-            state.failed.store(true, Ordering::Relaxed);
+            state.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
     0
@@ -427,7 +446,11 @@ impl Stream {
             tap: 0,
             aggregate: false,
             proc: None,
-            callback: Box::new(Callback { producer, failed }),
+            callback: Box::new(Callback {
+                producer,
+                failed,
+                dropped: AtomicU64::new(0),
+            }),
         }
     }
     fn tap(&mut self) -> Result<AudioStreamBasicDescription> {
@@ -443,8 +466,8 @@ impl Stream {
                     property::<u32>(p, kAudioProcessPropertyPID, GLOBAL).ok()
                         == Some(std::process::id())
                 })
-                .context("Не найден Core Audio process object notetaker")?;
-            let excluded = NSArray::from_retained_slice(&[NSNumber::new_u32(own)]);
+                .map(NSNumber::new_u32);
+            let excluded = NSArray::from_retained_slice(own.as_slice());
             let description = CATapDescription::initStereoGlobalTapButExcludeProcesses(
                 CATapDescription::alloc(),
                 &excluded,
@@ -551,25 +574,30 @@ fn capture(
 ) -> Result<()> {
     if channel == Channel::Mic {
         unsafe {
-            ensure!(
-                AVCaptureDevice::authorizationStatusForMediaType(
-                    AVMediaTypeAudio.context("Нет AVMediaTypeAudio")?
-                ) == AVAuthorizationStatus::Authorized,
-                "Нет доступа к микрофону. {PERMISSION}"
-            );
+            if AVCaptureDevice::authorizationStatusForMediaType(
+                AVMediaTypeAudio.context("Нет AVMediaTypeAudio")?,
+            ) != AVAuthorizationStatus::Authorized
+            {
+                return Err(anyhow::anyhow!("Нет доступа к микрофону. {PERMISSION}")
+                    .context(crate::source::PermissionDenied));
+            }
         }
     }
-    let default = default_device(channel)?;
-    let device = if channel == Channel::Mic && !use_default {
-        options
-            .microphone_id
-            .as_deref()
-            .map(str::parse)
-            .transpose()
-            .context("Неверный ID микрофона")?
-            .unwrap_or(default)
+    let selected = options
+        .microphone_id
+        .as_deref()
+        .filter(|_| channel == Channel::Mic && !use_default);
+    let device = if let Some(uid) = selected {
+        objects(
+            kAudioObjectSystemObject as u32,
+            kAudioHardwarePropertyDevices,
+            GLOBAL,
+        )?
+        .into_iter()
+        .find(|&device| device_id(device) == uid)
+        .context("Выбранный микрофон недоступен")?
     } else {
-        default
+        default_device(channel)?
     };
     let (tx, mut rx) = RingBuffer::new(64);
     let failed = Arc::new(AtomicBool::new(false));
@@ -591,6 +619,7 @@ fn capture(
     let mut input_end: Option<Duration> = None;
     let mut checked = Instant::now();
     let mut received = Instant::now();
+    let mut dropped = 0;
     let mut warned_timestamp = false;
     while !stop.load(Ordering::Relaxed) {
         ensure!(
@@ -622,7 +651,12 @@ fn capture(
                     }
                     options.origin.elapsed().saturating_sub(length)
                 };
-                if input_end.is_some_and(|end| end.abs_diff(at) > Duration::from_millis(50)) {
+                // The generation travels with each packet, so queued pre-gap packets
+                // are drained before resetting the clock and resampler.
+                if packet.dropped != dropped
+                    || input_end.is_some_and(|end| end.abs_diff(at) > Duration::from_millis(50))
+                {
+                    dropped = packet.dropped;
                     send(
                         sender,
                         stop,
@@ -659,7 +693,7 @@ fn capture(
         );
         if checked.elapsed() >= Duration::from_secs(1) {
             ensure!(
-                default_device(channel)? == default,
+                selected.is_some() || default_device(channel)? == device,
                 "Сменилось устройство по умолчанию"
             );
             ensure!(
@@ -674,12 +708,13 @@ fn capture(
             ensure!(current == formats, "Изменился формат устройства");
             if channel == Channel::Mic {
                 unsafe {
-                    ensure!(
-                        AVCaptureDevice::authorizationStatusForMediaType(
-                            AVMediaTypeAudio.context("Нет AVMediaTypeAudio")?
-                        ) == AVAuthorizationStatus::Authorized,
-                        "Отозван доступ к микрофону. {PERMISSION}"
-                    );
+                    if AVCaptureDevice::authorizationStatusForMediaType(
+                        AVMediaTypeAudio.context("Нет AVMediaTypeAudio")?,
+                    ) != AVAuthorizationStatus::Authorized
+                    {
+                        return Err(anyhow::anyhow!("Отозван доступ к микрофону. {PERMISSION}")
+                            .context(crate::source::PermissionDenied));
+                    }
                 }
             }
             checked = Instant::now();
@@ -707,6 +742,20 @@ fn capture(
 mod tests {
     use super::*;
 
+    #[test]
+    fn permission_status_is_terminal_but_device_errors_can_retry() {
+        assert!(
+            status(kAudioDevicePermissionsError, "tap")
+                .unwrap_err()
+                .is::<crate::source::PermissionDenied>()
+        );
+        assert!(
+            !status(kAudioHardwareBadDeviceError, "tap")
+                .unwrap_err()
+                .is::<crate::source::PermissionDenied>()
+        );
+    }
+
     #[repr(C)]
     struct Planes<const N: usize> {
         count: u32,
@@ -729,6 +778,7 @@ mod tests {
         let failed = Arc::new(AtomicBool::new(false));
         let mut callback = Callback {
             producer,
+            dropped: AtomicU64::new(0),
             failed: Arc::clone(&failed),
         };
         // AudioTimeStamp contains only numeric fields; all-zero means no flags.
@@ -765,7 +815,8 @@ mod tests {
                 );
             }
         }
-        assert!(failed.load(Ordering::Relaxed));
+        assert!(!failed.load(Ordering::Relaxed));
+        assert_eq!(callback.dropped.load(Ordering::Relaxed), 1);
     }
 
     fn run_callback<const N: usize>(buffers: [AudioBuffer; N]) -> (Option<Packet>, bool) {
@@ -777,6 +828,7 @@ mod tests {
         let failed = Arc::new(AtomicBool::new(false));
         let mut callback = Callback {
             producer,
+            dropped: AtomicU64::new(0),
             failed: Arc::clone(&failed),
         };
         // SAFETY: a zero timestamp has no valid fields, which input handles.

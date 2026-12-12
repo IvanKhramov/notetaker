@@ -8,7 +8,7 @@ use std::{
 use sha2::{Digest, Sha256};
 
 use anyhow::{Context, Result, ensure};
-use notetaker_asr_proto::{AsrClient, AudioInput, Provider, Segment};
+use notetaker_asr_proto::{AsrClient, AudioInput, CancellationHandle, Provider, Segment};
 use notetaker_capture::Channel;
 
 use crate::AsrCalibration;
@@ -24,6 +24,8 @@ pub trait Asr: Send + 'static {
     fn take_notice(&mut self) -> Option<String> {
         None
     }
+    /// Bind before startup so even a worker blocked before Ready can be cancelled.
+    fn set_cancellation_handle(&mut self, _cancel: CancellationHandle) {}
     fn cancellation_handle(&self) -> Option<notetaker_asr_proto::CancellationHandle> {
         None
     }
@@ -124,9 +126,17 @@ impl AsrConfig {
         &self,
         command: impl FnMut(&std::path::Path) -> Command,
     ) -> Result<(AsrClient, Option<String>)> {
+        self.start_client_cancellable(command, CancellationHandle::default())
+    }
+
+    pub fn start_client_cancellable(
+        &self,
+        command: impl FnMut(&Path) -> Command,
+        cancel: CancellationHandle,
+    ) -> Result<(AsrClient, Option<String>)> {
         let gpu = self.gpu_binary();
         let calibration = self.calibration_with_gpu(gpu.clone());
-        self.start_client_with_gpu(gpu, calibration.as_ref(), command)
+        self.start_client_with_gpu(gpu, calibration.as_ref(), command, cancel)
     }
 
     pub fn calibration(&self) -> Option<AsrCalibration> {
@@ -158,18 +168,21 @@ impl AsrConfig {
         gpu: Option<PathBuf>,
         calibration: Option<&AsrCalibration>,
         mut command: impl FnMut(&std::path::Path) -> Command,
+        cancel: CancellationHandle,
     ) -> Result<(AsrClient, Option<String>)> {
         let load = |path: &std::path::Path,
                     provider,
                     command: &mut dyn FnMut(&std::path::Path) -> Command|
          -> Result<AsrClient> {
+            ensure!(!cancel.is_cancelled(), "Распознавание отменено");
             let mut process = command(path);
             process.env(
                 "NOTETAKER_MODELS_DIR",
                 notetaker_core::app_config::AppSettings::load()?.models_path(),
             );
-            let mut client = AsrClient::spawn_command(process, self.timeout)
-                .with_context(|| format!("launch {}", path.display()))?;
+            let mut client =
+                AsrClient::spawn_command_cancellable(process, self.timeout, cancel.clone())
+                    .with_context(|| format!("launch {}", path.display()))?;
             let actual = client.load_model_with_options(
                 &self.model,
                 provider,
@@ -291,6 +304,7 @@ fn gpu_binary_uses_override_or_synchronizes_the_bundled_worker() {
 pub struct WorkerAsr {
     config: AsrConfig,
     client: Option<AsrClient>,
+    cancel: CancellationHandle,
     request: u64,
     notice: Option<String>,
 }
@@ -300,6 +314,7 @@ impl WorkerAsr {
         Self {
             config,
             client: None,
+            cancel: CancellationHandle::default(),
             request: 0,
             notice: None,
         }
@@ -319,12 +334,17 @@ impl Asr for WorkerAsr {
             client.set_timeout(self.config.timeout);
         }
     }
+    fn set_cancellation_handle(&mut self, cancel: CancellationHandle) {
+        self.cancel = cancel;
+    }
     fn cancellation_handle(&self) -> Option<notetaker_asr_proto::CancellationHandle> {
         self.client.as_ref().map(AsrClient::cancellation_handle)
     }
     fn start(&mut self) -> Result<()> {
         self.client.take(); // Reap the old process before spawning another.
-        let (client, notice) = self.config.start_client(|path| Command::new(path))?;
+        let (client, notice) = self
+            .config
+            .start_client_cancellable(|path| Command::new(path), self.cancel.clone())?;
         self.notice = notice;
         self.client = Some(client);
         Ok(())
@@ -445,21 +465,32 @@ while read -r request; do :; done
                 worker(&gpu, "cuda", "cpu");
             }
             let (client, notice) = config
-                .start_client_with_gpu(Some(gpu.clone()), Some(&calibration), shell)
+                .start_client_with_gpu(
+                    Some(gpu.clone()),
+                    Some(&calibration),
+                    shell,
+                    CancellationHandle::default(),
+                )
                 .unwrap();
             assert!(notice.unwrap().contains("CPU"));
             drop(client);
         }
-        let (client, notice) = config.start_client_with_gpu(None, None, shell).unwrap();
+        let (client, notice) = config
+            .start_client_with_gpu(None, None, shell, CancellationHandle::default())
+            .unwrap();
         assert!(notice.is_none());
         drop(client);
         config.provider = Provider::Cuda;
         assert!(
             config
-                .start_client_with_gpu(Some(gpu), None, shell)
+                .start_client_with_gpu(Some(gpu), None, shell, CancellationHandle::default())
                 .is_err()
         );
-        assert!(config.start_client_with_gpu(None, None, shell).is_err());
+        assert!(
+            config
+                .start_client_with_gpu(None, None, shell, CancellationHandle::default())
+                .is_err()
+        );
     }
 
     #[test]
@@ -473,7 +504,12 @@ while read -r request; do :; done
         let no_result = AsrCalibration::new(directory.path(), "auto", gpu.clone(), Provider::Cuda);
         assert!(
             config
-                .start_client_with_gpu(Some(gpu.clone()), Some(&no_result), shell)
+                .start_client_with_gpu(
+                    Some(gpu.clone()),
+                    Some(&no_result),
+                    shell,
+                    CancellationHandle::default()
+                )
                 .unwrap()
                 .1
                 .is_none()
@@ -481,7 +517,12 @@ while read -r request; do :; done
         no_result.seed(None);
         assert!(
             config
-                .start_client_with_gpu(Some(gpu.clone()), Some(&no_result), shell)
+                .start_client_with_gpu(
+                    Some(gpu.clone()),
+                    Some(&no_result),
+                    shell,
+                    CancellationHandle::default()
+                )
                 .unwrap()
                 .1
                 .is_none()
@@ -490,20 +531,35 @@ while read -r request; do :; done
         worker(&gpu, "cuda", "cuda");
         let calibration = calibrated_gpu(directory.path(), &gpu);
         let (client, notice) = config
-            .start_client_with_gpu(Some(gpu.clone()), Some(&calibration), shell)
+            .start_client_with_gpu(
+                Some(gpu.clone()),
+                Some(&calibration),
+                shell,
+                CancellationHandle::default(),
+            )
             .unwrap();
         assert!(notice.is_none());
         drop(client);
         config.provider = Provider::Cuda;
         let (client, notice) = config
-            .start_client_with_gpu(Some(gpu.clone()), None, shell)
+            .start_client_with_gpu(
+                Some(gpu.clone()),
+                None,
+                shell,
+                CancellationHandle::default(),
+            )
             .unwrap();
         assert!(notice.is_none());
         drop(client);
         config.provider = Provider::Cpu;
         assert!(
             config
-                .start_client_with_gpu(Some(gpu), Some(&calibration), shell)
+                .start_client_with_gpu(
+                    Some(gpu),
+                    Some(&calibration),
+                    shell,
+                    CancellationHandle::default()
+                )
                 .is_err()
         );
     }

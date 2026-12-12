@@ -60,7 +60,7 @@ pub fn rediarize(
     client: &mut AsrClient,
     speakers: Option<u32>,
 ) -> Result<PathBuf> {
-    let work = tempfile::tempdir_in(meeting.path().join("audio"))?;
+    let work = crate::work::AudioWork::create(meeting)?;
     let wav = work.path().join("system.wav");
     let count = crate::decode::decode(&meeting.system_audio_path(), &wav, |_| Ok(()))?;
     client.set_timeout(
@@ -91,8 +91,21 @@ fn apply_rediarization(meeting: &Meeting, result: &Diarization) -> Result<PathBu
         destination.sync_all()?;
     }
     let mut transcript = loaded.value;
-    let mic_ids = microphone_ids(&transcript);
     let mut result = result.clone();
+    renumber_system(&transcript, &mut result);
+    reset_system_speakers(&mut transcript);
+    assign(&mut transcript, &result);
+    // Old sN embeddings refer to the previous clustering. Never reuse them for
+    // enrollment after IDs have changed. No new biometric data is collected.
+    let library = Library::open(meeting.path().parent().context("meeting has no library")?)?;
+    meeting.save_transcript(&transcript, loaded.revision)?;
+    library.write_meeting_voices(meeting, BTreeMap::new())?;
+    library.reindex_incremental()?;
+    Ok(backup)
+}
+
+fn renumber_system(transcript: &Transcript, result: &mut Diarization) {
+    let mic_ids = microphone_ids(transcript);
     let mut names = BTreeMap::new();
     let mut next = 1;
     for turn in &mut result.turns {
@@ -108,15 +121,10 @@ fn apply_rediarization(meeting: &Meeting, result: &Diarization) -> Result<PathBu
             })
             .clone();
     }
-    reset_system_speakers(&mut transcript);
-    assign(&mut transcript, &result);
-    // Old sN embeddings refer to the previous clustering. Never reuse them for
-    // enrollment after IDs have changed. No new biometric data is collected.
-    let library = Library::open(meeting.path().parent().context("meeting has no library")?)?;
-    library.write_meeting_voices(meeting, BTreeMap::new())?;
-    meeting.save_transcript(&transcript, loaded.revision)?;
-    library.reindex_incremental()?;
-    Ok(backup)
+    result.embeddings = std::mem::take(&mut result.embeddings)
+        .into_iter()
+        .filter_map(|(id, embedding)| Some((names.get(&id)?.clone(), embedding)))
+        .collect();
 }
 
 fn microphone_ids(transcript: &Transcript) -> BTreeSet<String> {
@@ -126,6 +134,20 @@ fn microphone_ids(transcript: &Transcript) -> BTreeSet<String> {
         .filter(|s| s.channel == Channel::Mic)
         .map(|s| s.speaker.0.clone())
         .collect()
+}
+
+fn microphone_ranges(transcript: &Transcript) -> Vec<TimeRange> {
+    let mut ranges: Vec<_> = transcript
+        .segments
+        .iter()
+        .filter(|s| s.channel == Channel::Mic)
+        .map(|s| TimeRange {
+            start_ms: s.start_ms,
+            end_ms: s.end_ms,
+        })
+        .collect();
+    ranges.sort_by_key(|r| std::cmp::Reverse(r.end_ms.saturating_sub(r.start_ms)));
+    ranges
 }
 
 fn reset_system_speakers(transcript: &mut Transcript) {
@@ -152,6 +174,10 @@ fn reset_system_speakers(transcript: &mut Transcript) {
         .retain(|id, _| mic_ids.contains(id));
     transcript
         .speaker_voice_ids
+        .retain(|id, _| mic_ids.contains(id));
+    transcript.voice_rejected.retain(|id| mic_ids.contains(id));
+    transcript
+        .ktalk_sources
         .retain(|id, _| mic_ids.contains(id));
     if transcript
         .self_speaker
@@ -196,6 +222,17 @@ pub(crate) fn final_pass(
             return None;
         }
     };
+    // Recovered clusters have no connection to the old cluster numbers.
+    // Reserve IDs belonging to a retained or manually reassigned microphone.
+    if live.is_none() {
+        match meeting.read_transcript() {
+            Ok(transcript) => renumber_system(&transcript, &mut result),
+            Err(error) => {
+                warning(error.into());
+                return None;
+            }
+        }
+    }
     let mut suggestions = BTreeMap::<String, String>::new();
     let mut recognition_bank = None;
     let mut voice_ids = BTreeMap::<String, String>::new();
@@ -206,15 +243,7 @@ pub(crate) fn final_pass(
             let voices = library.prepare_voices()?;
             if let Some(mic) = mic {
                 let transcript = meeting.read_transcript()?;
-                let ranges = transcript
-                    .segments
-                    .iter()
-                    .filter(|s| s.channel == Channel::Mic)
-                    .map(|s| TimeRange {
-                        start_ms: s.start_ms,
-                        end_ms: s.end_ms,
-                    })
-                    .collect();
+                let ranges = microphone_ranges(&transcript);
                 match asr.embed(mic, ranges) {
                     Ok(embedding) => {
                         if let Some((voice, _)) = voices.suggest(&embedding)
@@ -230,7 +259,6 @@ pub(crate) fn final_pass(
                     Err(error) => warning(error),
                 }
             }
-            library.write_meeting_voices(meeting, result.embeddings.clone())?;
             recognition_bank = Some(voices);
             Ok(())
         })();
@@ -239,6 +267,9 @@ pub(crate) fn final_pass(
         }
     }
     if let Err(error) = meeting.update_transcript(|transcript| {
+        if live.is_none() {
+            reset_system_speakers(transcript);
+        }
         assign(transcript, &result);
         if let Some((clusters, before)) = live {
             for id in clusters.rejected_matches(before, &result.embeddings) {
@@ -265,6 +296,24 @@ pub(crate) fn final_pass(
         }
     }) {
         warning(error.into());
+        return None;
+    }
+    let save_voices = (|| -> Result<()> {
+        let library = Library::open(meeting.path().parent().context("meeting has no library")?)?;
+        if recognition_bank.is_some() {
+            library.write_meeting_voices(meeting, result.embeddings.clone())?;
+        } else if live.is_none()
+            && library
+                .private_state_dir()
+                .join("speaker-embeddings")
+                .is_dir()
+        {
+            library.write_meeting_voices(meeting, BTreeMap::new())?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = save_voices {
+        warning(error);
     }
     if let Some((clusters, before)) = live {
         let transfer = (|| -> Result<()> {
@@ -307,6 +356,44 @@ mod tests {
     use super::*;
     use notetaker_asr_proto::SpeakerTurn;
     use notetaker_core::{Segment, Source, SpeakerId};
+    #[test]
+    fn embedding_prefers_long_mic_ranges_and_renumbering_reserves_the_mic() {
+        let mut transcript = Transcript::default();
+        for (channel, start_ms, end_ms) in [
+            (Channel::Mic, 0, 200),
+            (Channel::System, 200, 6000),
+            (Channel::Mic, 6000, 7600),
+        ] {
+            transcript.segments.push(Segment {
+                id: uuid::Uuid::now_v7(),
+                speaker: SpeakerId("s1".into()),
+                channel,
+                start_ms,
+                end_ms,
+                text: "Evidence".into(),
+                source: Source::Final,
+                edited: false,
+                lang: None,
+            });
+        }
+        let ranges = microphone_ranges(&transcript);
+        assert_eq!(
+            ranges.iter().map(|r| r.start_ms).collect::<Vec<_>>(),
+            [6000, 0]
+        );
+        let mut regenerated = Diarization {
+            turns: vec![SpeakerTurn {
+                start_ms: 0,
+                end_ms: 1000,
+                speaker: "s1".into(),
+            }],
+            embeddings: BTreeMap::from([("s1".into(), vec![1., 0.])]),
+        };
+        renumber_system(&transcript, &mut regenerated);
+        assert_eq!(regenerated.turns[0].speaker, "s2");
+        assert_eq!(regenerated.embeddings["s2"], [1., 0.]);
+    }
+
     #[test]
     fn repeat_assignment_keeps_exact_backups_edits_mic_and_other_meeting_files() {
         for mic_id in ["me", "s1", "them"] {
@@ -607,6 +694,22 @@ mod tests {
         );
         assert_eq!(meeting.read_transcript().unwrap(), transcript);
         assert!(matches!(rx.try_recv().unwrap(), PipelineEvent::Warning(_)));
+        meeting
+            .update_transcript(|transcript| {
+                transcript.rename_speaker("s1", "Old name");
+                transcript
+                    .speaker_voice_ids
+                    .insert("s1".into(), "old".into());
+                transcript.voice_recognitions.insert(
+                    "s2".into(),
+                    notetaker_core::VoiceRecognition {
+                        name: "Old voice".into(),
+                        voice_id: "old".into(),
+                        similarity_milli: 900,
+                    },
+                );
+            })
+            .unwrap();
         final_pass(
             &meeting,
             &mut Fake { fail: false },
@@ -620,6 +723,10 @@ mod tests {
             meeting.read_transcript().unwrap().segments[0].speaker.0,
             "s1"
         );
+        let regenerated = meeting.read_transcript().unwrap();
+        assert!(regenerated.speaker_names.is_empty());
+        assert!(regenerated.speaker_voice_ids.is_empty());
+        assert!(regenerated.voice_recognitions.is_empty());
         assert!(!dir.path().join(".notetaker").exists());
     }
     #[test]

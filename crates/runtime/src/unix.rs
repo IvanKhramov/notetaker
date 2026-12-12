@@ -227,16 +227,37 @@ impl Drop for Instance {
 }
 
 pub fn open_url(url: &str) -> Result<()> {
+    crate::validate_url(url)?;
     open(Path::new(url))
 }
+
+pub fn open_os_settings(uri: &str) -> Result<()> {
+    ensure!(
+        matches!(
+            uri,
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+                | "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        ),
+        "Недопустимая ссылка на настройки"
+    );
+    open(Path::new(uri))
+}
 pub fn open(path: &Path) -> Result<()> {
-    let status = std::process::Command::new(if cfg!(target_os = "macos") {
-        "open"
+    let status = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+            .arg("--")
+            .arg(path)
+            .status()?
     } else {
-        "xdg-open"
-    })
-    .arg(path)
-    .status()?;
+        // xdg-open rejects even "--". A relative prefix protects option-like paths.
+        let mut command = std::process::Command::new("xdg-open");
+        if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+            command.arg(Path::new(".").join(path));
+        } else {
+            command.arg(path);
+        }
+        command.status()?
+    };
     ensure!(status.success(), "Не удалось открыть файл или ссылку");
     Ok(())
 }

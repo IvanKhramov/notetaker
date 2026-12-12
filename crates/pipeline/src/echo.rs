@@ -53,7 +53,7 @@ fn duplicate(mic: &[String], system: &[String]) -> bool {
 }
 
 /// Drop only unedited mic evidence supported by overlapping system text.
-/// The 300 ms tolerance covers speaker-to-microphone acoustic/ASR lag.
+/// The 500 ms tolerance covers speaker-to-microphone acoustic/ASR lag.
 pub fn suppress_echo(segments: &mut Vec<Segment>) {
     let mut system: Vec<_> = segments
         .iter()
@@ -69,11 +69,27 @@ pub fn suppress_echo(segments: &mut Vec<Segment>) {
         let overlap: Vec<_> = system
             .iter()
             .filter(|(start, end, _)| {
-                *start < mic.end_ms.saturating_add(300) && mic.start_ms < end.saturating_add(300)
+                *start < mic.end_ms.saturating_add(500) && mic.start_ms < end.saturating_add(500)
             })
             .collect();
-        let joined: Vec<_> = overlap.iter().flat_map(|s| s.2.iter().cloned()).collect();
-        !duplicate(&words, &joined) && !overlap.iter().any(|s| duplicate(&words, &s.2))
+        // Compare contiguous spans. A negation or number in a neighboring
+        // sentence must neither veto a match nor compensate for a missing word.
+        if words.len() < 3 {
+            return true;
+        }
+        for first in 0..overlap.len() {
+            let mut span = Vec::new();
+            for segment in &overlap[first..] {
+                span.extend_from_slice(&segment.2);
+                if span.len() * 85 > words.len() * 100 {
+                    break;
+                }
+                if span.len() >= words.len() && duplicate(&words, &span) {
+                    return false;
+                }
+            }
+        }
+        true
     });
 }
 
@@ -141,6 +157,36 @@ mod tests {
         suppress_echo(&mut segments);
         assert_eq!(segments.len(), 4);
         assert!(!segments.iter().any(|s| s.start_ms == 200));
+    }
+
+    #[test]
+    fn protected_neighbors_do_not_mask_split_echo_or_change_its_meaning() {
+        let mut segments = vec![
+            segment(Channel::System, 0, 900, "Нет 12"),
+            segment(Channel::System, 900, 1200, "Мы будем"),
+            segment(Channel::System, 1200, 1500, "переносить релиз"),
+            segment(Channel::System, 1500, 1800, "не сегодня"),
+            segment(Channel::Mic, 1100, 1600, "Мы будем переносить релиз"),
+            segment(Channel::Mic, 1100, 1600, "Мы не будем переносить релиз"),
+        ];
+        suppress_echo(&mut segments);
+        assert_eq!(segments.len(), 5);
+        assert_eq!(
+            segments.last().unwrap().text,
+            "Мы не будем переносить релиз"
+        );
+    }
+
+    #[test]
+    fn echo_tolerance_covers_450_ms_but_not_550_ms() {
+        let mut segments = vec![
+            segment(Channel::System, 0, 1000, "one two three"),
+            segment(Channel::Mic, 1450, 1600, "one two three"),
+            segment(Channel::Mic, 1550, 1700, "one two three"),
+        ];
+        suppress_echo(&mut segments);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[1].start_ms, 1550);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Runs the final pass again from the saved audio of an existing meeting. This is
 //! the way back after a crash, a power loss or a failed final pass: the opus tracks
 //! are written continuously, so they outlive the process that recorded them.
-use std::{fs, sync::mpsc::Sender, time::Duration};
+use std::{sync::mpsc::Sender, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{TimeDelta, Utc};
@@ -18,7 +18,7 @@ pub(crate) fn run(
     stop: StopHandle,
     events: &Sender<PipelineEvent>,
 ) -> Result<()> {
-    let work = tempfile::tempdir_in(meeting.path().join("audio"))?;
+    let work = crate::work::AudioWork::create(meeting)?;
     let tracks = [
         (meeting.mic_audio_path(), Channel::Mic, "mic.wav"),
         (meeting.system_audio_path(), Channel::System, "system.wav"),
@@ -31,7 +31,7 @@ pub(crate) fn run(
     progress(0);
     let mut wavs = Vec::new();
     let mut longest = 0;
-    for (audio, channel, name) in tracks {
+    for (audio, channel, name) in tracks.clone() {
         if audio.is_file() {
             let wav = work.path().join(name);
             let count = decode::decode_recording(&audio, &wav, |_| {
@@ -50,7 +50,7 @@ pub(crate) fn run(
         Duration::from_secs(300)
             .saturating_add(Duration::from_millis(longest / 16).saturating_mul(4)),
     );
-    asr.start()?;
+    stop.start_asr(&mut asr)?;
     if let Some(notice) = asr.take_notice() {
         let _ = events.send(PipelineEvent::Warning(notice));
     }
@@ -66,12 +66,22 @@ pub(crate) fn run(
         progress(completed);
     }
     ensure!(!stop.is_stopped(), "Распознавание отменено");
+    let recovered = |channel| wavs.iter().any(|(_, c)| *c == channel);
     meeting.update_transcript(|transcript| {
-        transcript.segments = crate::session::replace_final(
-            std::mem::take(&mut transcript.segments),
-            segments.clone(),
-        );
-        crate::echo::suppress_echo(&mut transcript.segments);
+        let (replace, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut transcript.segments)
+            .into_iter()
+            .partition(|segment| {
+                recovered(match segment.channel {
+                    notetaker_core::Channel::Mic => Channel::Mic,
+                    notetaker_core::Channel::System => Channel::System,
+                })
+            });
+        transcript.segments = crate::session::replace_final(replace, segments.clone());
+        transcript.segments.extend(keep);
+        crate::session::sort(&mut transcript.segments);
+        if recovered(Channel::Mic) {
+            crate::echo::suppress_echo(&mut transcript.segments);
+        }
     })?;
     let wav_of = |wanted: Channel| {
         wavs.iter()
@@ -96,6 +106,8 @@ pub(crate) fn run(
         diarization.as_ref().map_or(&[], |d| d.turns.as_slice()),
         events,
     );
+    ensure!(!stop.is_stopped(), "Распознавание отменено");
+    drop(work);
     let mut meta = meeting.read_meta()?;
     if meta.ended_at.is_none() {
         // An interrupted recording never got its end; the audio length is the best estimate.
@@ -116,9 +128,12 @@ pub(crate) fn run(
             current.ended_at = meta.ended_at;
             current.audio_expires_at = meta.audio_expires_at;
         })?;
+        if config.retention == Some(Duration::ZERO) {
+            for (audio, _, _) in tracks {
+                crate::session::remove_expired(&audio)?;
+            }
+        }
     }
-    // Leftovers of the interrupted recording; the transcript no longer needs them.
-    let _ = fs::remove_dir_all(meeting.path().join("audio/.work"));
     progress(total);
     Ok(())
 }

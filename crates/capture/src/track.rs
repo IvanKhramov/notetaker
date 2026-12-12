@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use ogg::writing::{PacketWriteEndInfo, PacketWriter};
 use opus_rs::{Application, OpusEncoder};
 
@@ -61,13 +61,14 @@ impl TrackWriter {
     }
 
     pub fn write_samples(&mut self, samples: &[f32]) -> Result<()> {
-        ensure!(
-            samples.iter().all(|s| s.is_finite()),
-            "non-finite audio sample"
-        );
         self.samples += samples.len() as u64;
-        self.pending
-            .extend(samples.iter().map(|s| s.clamp(-1.0, 1.0)));
+        self.pending.extend(samples.iter().map(|s| {
+            if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        }));
         while self.pending.len() >= FRAME_SAMPLES {
             self.encode_packet(false)?;
         }
@@ -102,11 +103,11 @@ impl TrackWriter {
 
     pub fn finish_at(mut self, duration: Duration) -> Result<()> {
         let end = sample_position(duration);
-        ensure!(
-            self.samples <= end,
-            "audio exceeds requested track duration"
-        );
-        self.pad_to(end)?;
+        // Already muxed packets cannot be shortened when the device clock runs fast.
+        if self.samples > end {
+            eprintln!("audio clock ahead by {} samples", self.samples - end);
+        }
+        self.pad_to(end.max(self.samples))?;
         self.finish()
     }
 
@@ -159,6 +160,30 @@ mod tests {
     use crate::{Channel, LevelMeter, sample_offset};
     use ogg::reading::PacketReader;
     use opus_rs::OpusDecoder;
+
+    #[test]
+    fn invalid_samples_and_positive_clock_drift_still_produce_an_eos() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("track.opus");
+        let mut writer = TrackWriter::create(&path).unwrap();
+        writer
+            .write_samples(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5])
+            .unwrap();
+        assert_eq!(writer.pending, [0.0, 0.0, 0.0, 0.5]);
+        writer.write_samples(&[0.0; FRAME_SAMPLES]).unwrap();
+        writer
+            .finish_at(sample_offset(FRAME_SAMPLES as u64))
+            .unwrap();
+        let mut reader = PacketReader::new(File::open(path).unwrap());
+        let last = std::iter::from_fn(|| reader.read_packet().unwrap())
+            .last()
+            .unwrap();
+        assert!(last.last_in_stream());
+        assert_eq!(
+            last.absgp_page(),
+            ((FRAME_SAMPLES + 4 + PRE_SKIP) * 3) as u64
+        );
+    }
 
     #[test]
     fn recording_syncs_at_five_second_intervals() {

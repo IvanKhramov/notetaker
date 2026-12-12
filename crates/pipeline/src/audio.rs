@@ -148,10 +148,6 @@ impl Track {
         live: bool,
         mut emit: impl FnMut(Chunk),
     ) -> Result<()> {
-        ensure!(
-            frame.samples.iter().all(|s| s.is_finite()),
-            "non-finite audio sample"
-        );
         let start = sample_position(frame.captured_at);
         self.pad_to(start, live, &mut emit)?;
         let overlap = self
@@ -160,7 +156,13 @@ impl Track {
             .min(frame.samples.len() as u64) as usize;
         let samples: Vec<_> = frame.samples[overlap..]
             .iter()
-            .map(|s| s.clamp(-1.0, 1.0))
+            .map(|s| {
+                if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
             .collect();
         self.append(&samples, live, emit)
     }
@@ -188,8 +190,15 @@ impl Track {
     }
 
     pub fn finish(self) -> Result<()> {
-        self.wav.finalize()?;
-        self.opus.finish()
+        let opus = self.opus.finish();
+        let wav = self.wav.finalize();
+        match (opus, wav) {
+            (Err(opus), Err(wav)) => {
+                Err(opus.context(format!("WAV finalization also failed: {wav}")))
+            }
+            (Err(error), _) => Err(error),
+            (_, result) => Ok(result?),
+        }
     }
 }
 
@@ -227,6 +236,29 @@ mod tests {
 mod timeline_tests {
     use super::*;
     use notetaker_capture::sample_offset;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn failed_wav_finalize_still_leaves_a_complete_opus() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("track.opus");
+        let mut track = Track::create(
+            &path,
+            Path::new("/dev/full"),
+            Channel::Mic,
+            ChunkConfig::default(),
+        )
+        .unwrap();
+        track.pad_to(320, false, |_| unreachable!()).unwrap();
+        assert!(track.finish().is_err());
+        let mut packets = ogg::reading::PacketReader::new(File::open(path).unwrap());
+        assert!(
+            std::iter::from_fn(|| packets.read_packet().unwrap())
+                .last()
+                .unwrap()
+                .last_in_stream()
+        );
+    }
 
     #[test]
     fn wav_and_live_use_the_same_padding_overlap_trimming_and_clamping() {
