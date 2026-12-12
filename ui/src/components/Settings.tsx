@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { Check, Circle, Volume2 } from "lucide-react";
+import { Check, Circle, Volume2, X } from "lucide-react";
 import type { AppInfo } from "../api/bridge";
 import { useWorkspace } from "../context";
 import { providers } from "../model";
@@ -24,6 +24,19 @@ export function Settings({
   const p = library.preferences;
   const [group, set] = useState("Основные");
   const [view, browse] = useState(p.provider);
+  const [ignoreInput, setIgnoreInput] = useState("");
+  const ignoredRules = p.calendarIgnored ?? [];
+  function addIgnoreRule() {
+    const trimmed = ignoreInput.trim();
+    if (!trimmed) return;
+    settings({ calendarIgnored: [...ignoredRules, trimmed] });
+    setIgnoreInput("");
+  }
+  function removeIgnoreRule(rule: string) {
+    settings({
+      calendarIgnored: ignoredRules.filter((item) => item !== rule),
+    });
+  }
   const privacy = library.privacy ?? [
     "На этом устройстве",
     "Локально",
@@ -99,6 +112,48 @@ export function Settings({
             />
             Календарь
           </label>
+          <div className="calendar-ignore">
+            <div className="line">
+              <strong>Не записывать из календаря</strong>
+            </div>
+            <p className="muted">
+              События, в названии которых есть правило, скрываются из ближайших
+              встреч и не привязываются к записям.
+            </p>
+            <form
+              className="line"
+              onSubmit={(e) => {
+                e.preventDefault();
+                addIgnoreRule();
+              }}
+            >
+              <input
+                className="grow"
+                aria-label="Исключить встречу из календаря"
+                placeholder="Например: Duty или Обед"
+                value={ignoreInput}
+                onChange={(e) => setIgnoreInput(e.target.value)}
+              />
+              <button disabled={!ignoreInput.trim()}>Добавить</button>
+            </form>
+            {ignoredRules.length > 0 && (
+              <div className="line wrap ignore-tags">
+                {ignoredRules.map((rule) => (
+                  <span key={rule} className="tag ignore-tag">
+                    <span>{rule}</span>
+                    <button
+                      type="button"
+                      className="chip-remove"
+                      aria-label={`Удалить исключение «${rule}»`}
+                      onClick={() => removeIgnoreRule(rule)}
+                    >
+                      <X />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
           <div className="item wrap">
             <span>Провайдер AI</span>
             <Choices

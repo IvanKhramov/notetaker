@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useMemo } from "react";
-import { PanelLeft, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, PanelLeft, X } from "lucide-react";
 import {
   bridge,
   type AppInfo,
@@ -8,6 +8,8 @@ import {
 } from "./api/bridge";
 import { Modal } from "./components/Common";
 import {
+  isIgnoredEvent,
+  normalizeIgnoredPatterns,
   tasksOf,
   type Library,
   type Meeting,
@@ -365,9 +367,43 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     };
   }, [api, library.preferences.calendar]);
   function settings(changes: Partial<Preferences>) {
-    const preferences = { ...library.preferences, ...changes };
-    set((old) => ({ ...old, preferences }));
-    enqueue(() => api.preferences(preferences));
+    const normalized =
+      changes.calendarIgnored !== undefined
+        ? normalizeIgnoredPatterns(changes.calendarIgnored)
+        : undefined;
+    const preferences = {
+      ...library.preferences,
+      ...changes,
+      ...(normalized !== undefined ? { calendarIgnored: normalized } : {}),
+    };
+    set((old) => ({
+      ...old,
+      preferences,
+      calendar:
+        normalized !== undefined
+          ? old.calendar.filter((e) => !isIgnoredEvent(e.title, normalized))
+          : old.calendar,
+    }));
+    enqueue(() => api.preferences(preferences)).then(() => {
+      if (normalized !== undefined && preferences.calendar && api.calendar) {
+        loadCalendar(false);
+      }
+    });
+  }
+  function ignoreCalendarEvent(title: string) {
+    const pattern = title.trim();
+    if (!pattern) return;
+    const previous = library.preferences.calendarIgnored ?? [];
+    const next = normalizeIgnoredPatterns([...previous, pattern]);
+    const previousCalendar = library.calendar;
+    settings({ calendarIgnored: next });
+    message({
+      text: `«${pattern}» скрыта из календаря и не будет записываться`,
+      undo: () => {
+        set((old) => ({ ...old, calendar: previousCalendar }));
+        settings({ calendarIgnored: previous });
+      },
+    });
   }
   function replace(m: Meeting) {
     set((old) => ({
@@ -701,6 +737,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         forward,
         calendarBusy,
         refreshCalendar: api.calendar ? () => loadCalendar(true) : undefined,
+        ignoreCalendarEvent,
         go,
         open,
         showExample,
@@ -721,18 +758,45 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         className="app"
         data-theme={library.preferences.dark ? "dark" : "light"}
       >
-        {hidden ? (
-          <button
-            className="reveal"
-            aria-label="Показать меню"
-            onClick={() => hide(false)}
-          >
-            <PanelLeft />
-          </button>
-        ) : (
-          <Sidebar collapse={() => hide(true)} />
-        )}
+        {!hidden && <Sidebar collapse={() => hide(true)} />}
         <main>
+          <div className="topbar line">
+            {hidden && (
+              <button
+                className="icon"
+                aria-label="Показать меню"
+                onClick={() => hide(false)}
+              >
+                <PanelLeft />
+              </button>
+            )}
+            <button
+              className="icon"
+              aria-label="Назад по истории"
+              title={
+                navigator.platform.includes("Mac")
+                  ? "Назад (⌘[)"
+                  : "Назад (Alt+←)"
+              }
+              disabled={!canBack}
+              onClick={back}
+            >
+              <ArrowLeft />
+            </button>
+            <button
+              className="icon"
+              aria-label="Вперёд по истории"
+              title={
+                navigator.platform.includes("Mac")
+                  ? "Вперёд (⌘])"
+                  : "Вперёд (Alt+→)"
+              }
+              disabled={!canForward}
+              onClick={forward}
+            >
+              <ArrowRight />
+            </button>
+          </div>
           <div className="view" key={page + folder + id}>
             {(page === "Встречи" || page === "Поиск") && <LibraryView />}
             {page === "Встреча" &&

@@ -24,6 +24,7 @@ export interface Workspace {
   forward: () => void;
   calendarBusy?: boolean;
   refreshCalendar?: () => void;
+  ignoreCalendarEvent: (title: string) => void;
   go: (p: Page, folder?: string) => void;
   open: (id: string, segment?: string) => void;
   showExample: () => void;

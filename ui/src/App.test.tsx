@@ -349,4 +349,38 @@ describe("Обзор и запись", () => {
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(screen.getAllByText("Подготовиться").length).toBeGreaterThan(0);
   });
+  it("скрывает встречу из календаря по кнопке «Не записывать» с отменой и настройкой правил", async () => {
+    await start();
+    const ignoreBtn = screen.getByRole("button", {
+      name: /Не записывать «Планирование спринта»/,
+    });
+    fireEvent.click(ignoreBtn);
+    expect(
+      screen.queryByRole("button", {
+        name: /Не записывать «Планирование спринта»/,
+      }),
+    ).toBeNull();
+    fireEvent.click(button("Отменить"));
+    expect(
+      screen.getByRole("button", {
+        name: /Не записывать «Планирование спринта»/,
+      }),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /Не записывать «Планирование спринта»/,
+      }),
+    );
+    fireEvent.click(button("Настройки"));
+    fireEvent.click(button("Подключения"));
+    expect(screen.getByText("Планирование спринта")).toBeInTheDocument();
+    const input = screen.getByLabelText("Исключить встречу из календаря");
+    fireEvent.change(input, { target: { value: "Duty" } });
+    fireEvent.click(button("Добавить"));
+    expect(screen.getByText("Duty")).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Удалить исключение «Duty»" }),
+    );
+    expect(screen.queryByText("Duty")).toBeNull();
+  });
 });

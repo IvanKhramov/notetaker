@@ -278,10 +278,27 @@ nav .section[aria-expanded="true"] svg {
   padding-left: 10px;
   font-size: 17px;
   letter-spacing: -0.03em;
+  gap: 6px;
 }
 .brand > svg {
   width: 23px;
   height: 23px;
+}
+.brand > button {
+  padding: 5px;
+}
+button.icon {
+  padding: 6px;
+  justify-content: center;
+}
+button.icon:disabled {
+  background: transparent;
+  opacity: 0.35;
+}
+.topbar {
+  flex: none;
+  padding: 8px 16px 0;
+  gap: 2px;
 }
 kbd,
 .badge {
@@ -328,13 +345,38 @@ main,
 .column {
   width: min(100% - 56px, 740px);
   margin: auto;
-  padding: 40px 0;
+  padding: 12px 0 40px;
 }
 .calendar-strip {
   margin: 10px 0 6px;
 }
 .calendar-head {
   margin-bottom: 6px;
+}
+.calendar-ignore {
+  padding: 14px 4px;
+  border-bottom: 1px solid var(--line);
+}
+.calendar-ignore > p {
+  margin: 4px 0 10px;
+  font-size: 13px;
+}
+.ignore-tags {
+  margin-top: 10px;
+  gap: 6px;
+}
+.ignore-tag {
+  gap: 4px;
+  padding-right: 4px;
+}
+.chip-remove {
+  padding: 2px;
+  border-radius: 50%;
+  line-height: 1;
+}
+.chip-remove svg {
+  width: 13px;
+  height: 13px;
 }
 .upcoming {
   display: flex;
@@ -515,7 +557,7 @@ mark,
 .document {
   overflow: auto;
   display: block;
-  padding: 20px max(24px, calc((100% - 740px) / 2)) 60px;
+  padding: 8px max(24px, calc((100% - 740px) / 2)) 60px;
 }
 .workspace:has(.transcript) .document {
   padding-inline: 22px;

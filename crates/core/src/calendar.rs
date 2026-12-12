@@ -65,6 +65,34 @@ pub fn link_meeting(meta: &mut crate::MeetingMeta, event: &CalendarEvent, typed_
     meta.calendar_event = Some(event.link.clone());
 }
 
+/// Returns `true` when an event title matches any non-empty ignore pattern
+/// (case-insensitive substring match). Used to hide non-meeting calendar items
+/// such as duty shifts or focus blocks from upcoming meetings and auto-linking.
+pub fn is_ignored_event(title: &str, patterns: &[String]) -> bool {
+    let title = title.to_lowercase();
+    patterns.iter().any(|raw| {
+        let pattern = raw.trim();
+        !pattern.is_empty() && title.contains(&pattern.to_lowercase())
+    })
+}
+
+/// Normalizes calendar ignore patterns: trims whitespace, drops empty entries,
+/// and deduplicates case-insensitively while preserving order.
+pub fn normalize_ignored_patterns(patterns: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("Некорректный или неподдерживаемый календарь ICS: {0}")]
 pub struct CalendarError(&'static str);
@@ -1156,6 +1184,23 @@ mod tests {
             call_url("https://us02web.zoom.us/j/1"),
             Some("https://us02web.zoom.us/j/1".into())
         );
+    }
+
+    #[test]
+    fn ignored_event_matching_is_case_insensitive_and_normalized() {
+        let patterns = normalize_ignored_patterns([
+            "  Duty: ".into(),
+            "".into(),
+            "   ".into(),
+            "duty:".into(),
+            "Обед".into(),
+        ]);
+        assert_eq!(patterns, vec!["Duty:", "Обед"]);
+        assert!(is_ignored_event("Duty: Ivan Khramov", &patterns));
+        assert!(is_ignored_event("duty: weekend", &patterns));
+        assert!(is_ignored_event("Большой ОБЕД с командой", &patterns));
+        assert!(!is_ignored_event("Juliett pre meet", &patterns));
+        assert!(!is_ignored_event("Any meeting", &["".into(), "   ".into()]));
     }
 }
 

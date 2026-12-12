@@ -198,14 +198,23 @@ command!(preferences()->Value,|b|{
             || !b.library.list_meetings().unwrap_or_default().is_empty()
     });
     Ok(json!({"name":s.user_name,"dark":s.theme.as_str()==Some("dark"),"onboarded":onboarded,
-        "calendar":!s.calendars.is_empty(),"provider":"По умолчанию","providers":providers,"hybrid":s.mode==Mode::Hybrid}))
+        "calendar":!s.calendars.is_empty(),"calendarIgnored":s.calendar_ignored,"provider":"По умолчанию","providers":providers,"hybrid":s.mode==Mode::Hybrid}))
 });
 command!(
-    save_preferences(name: String, dark: bool, onboarded: bool) -> (),
+    save_preferences(
+        name: String,
+        dark: bool,
+        onboarded: bool,
+        calendar_ignored: Option<Vec<String>>
+    ) -> (),
     |b| {
         b.settings.user_name = name;
         b.settings.theme = toml::Value::String(if dark { "dark" } else { "light" }.into());
         b.settings.onboarding_complete = Some(onboarded);
+        if let Some(patterns) = calendar_ignored {
+            b.settings.calendar_ignored =
+                notetaker_core::calendar::normalize_ignored_patterns(patterns);
+        }
         b.settings.save()?;
         Ok(())
     }
@@ -554,7 +563,14 @@ async fn calendar_events(state: State<'_, Shared>) -> Reply<Vec<Value>> {
         )?
         .into_iter()
         .flat_map(|s| s.events)
-        .filter(|e| !e.all_day && e.end > now)
+        .filter(|e| {
+            !e.all_day
+                && e.end > now
+                && !notetaker_core::calendar::is_ignored_event(
+                    &e.link.title,
+                    &settings.calendar_ignored,
+                )
+        })
         .collect::<Vec<_>>();
         events.sort_by_key(|e| e.start);
         events.truncate(3);
