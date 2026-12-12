@@ -52,6 +52,18 @@ impl Library {
             &serde_json::to_string_pretty(&LibrarySettings { shared })?,
             loaded.revision,
         )?;
+        if shared {
+            // New openers now use machine-local state. Retire all disposable
+            // private search data, including journals left by previous runs.
+            let state = self.root().join(".notetaker");
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                match fs::remove_file(state.join(format!("index.sqlite{suffix}"))) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
         if loaded.value.shared != shared {
             // A previous stay in this mode may have left semantic sources here.
             // Do not reuse them: the background semantic job rebuilds from files.
@@ -134,12 +146,7 @@ fn move_legacy_file(from: &Path, to: &Path) -> Result<()> {
     } else {
         to.to_owned()
     };
-    fs::copy(from, &destination)?;
-    // Windows FlushFileBuffers needs write access; a read-only handle fails.
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&destination)?
-        .sync_all()?;
+    crate::storage::atomic_write(&destination, &fs::read(from)?)?;
     fs::remove_file(from)?;
     Ok(())
 }
@@ -175,6 +182,9 @@ impl Meeting {
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             let lower = name.to_lowercase();
+            if lower.ends_with(".summary.md") || lower.ends_with(".transcript.md") {
+                continue;
+            }
             for stem in ["notes", "enhanced"] {
                 if lower.ends_with(".md")
                     && [

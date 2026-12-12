@@ -3,7 +3,7 @@ use crate::{Library, MeetingMeta, Mode, Person, Result, Task, Transcript, people
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
 };
 
@@ -36,7 +36,7 @@ impl MeetingSummary {
                 if a.email.trim().is_empty() {
                     person.matches(&a.name)
                 } else {
-                    person.emails.contains(&a.email.trim().to_lowercase())
+                    person.emails.contains(&crate::people::email(&a.email))
                 }
             })
         }) || self.transcript.speaker_identities().any(|(_, identity)| {
@@ -44,11 +44,7 @@ impl MeetingSummary {
                 || identity
                     .voice_id
                     .is_some_and(|id| person.voice_ids.iter().any(|v| v == id))
-        }) || self
-            .transcript
-            .speaker_voice_ids
-            .values()
-            .any(|id| person.voice_ids.contains(id))
+        })
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,23 +127,28 @@ pub fn decisions(summary: &str) -> String {
 impl Library {
     pub fn meeting_summaries(&self, exclude_local: bool) -> Result<Vec<MeetingSummary>> {
         self.reindex_incremental()?;
-        let tasks = self.list_tasks(Some(false), None, exclude_local)?;
+        let mut open_tasks = HashMap::<uuid::Uuid, usize>::new();
+        for task in self.list_tasks(Some(false), None, exclude_local)? {
+            *open_tasks.entry(task.meeting_id).or_default() += 1;
+        }
+        let user_name = (!exclude_local)
+            .then(crate::configured_user_name)
+            .transpose()?;
         let mut summaries = Vec::new();
-        for meeting in self.list_meetings()? {
+        for (meeting, meta) in self.list_meetings_with_meta()? {
             if meeting.validate_source_paths().is_err() {
                 continue;
             }
-            let meta = meeting.read_meta()?;
             if exclude_local && meta.mode == Mode::Local {
                 continue;
             }
             let mut transcript = meeting.read_transcript()?;
-            if !exclude_local
+            if let Some(name) = &user_name
                 && transcript
                     .speaker_ids()
                     .contains(transcript.self_speaker.as_deref().unwrap_or("me"))
             {
-                transcript.default_self_name(&crate::configured_user_name()?);
+                transcript.default_self_name(name);
             }
             let participants: BTreeSet<_> = if let Some(event) = &meta.calendar_event {
                 event
@@ -180,7 +181,7 @@ impl Library {
                 None
             };
             summaries.push(MeetingSummary {
-                open_tasks: tasks.iter().filter(|t| t.meeting_id == meta.id).count(),
+                open_tasks: open_tasks.get(&meta.id).copied().unwrap_or_default(),
                 meta,
                 path: meeting.path().to_owned(),
                 summary: meeting.read_enhanced()?,
@@ -235,22 +236,22 @@ impl Library {
                             || identity
                                 .voice_id
                                 .is_some_and(|id| page.person.voice_ids.iter().any(|v| v == id))
-                    }) || transcript
-                        .speaker_voice_ids
-                        .get(s)
-                        .is_some_and(|v| page.person.voice_ids.contains(v))
+                    })
                 })
                 .collect();
+            let Some(group) = speakers.first() else {
+                continue;
+            };
             for segment in &mut transcript.segments {
                 if speakers.contains(&segment.speaker.0) {
-                    segment.speaker.0 = "person".into();
+                    segment.speaker.0.clone_from(group);
                 }
             }
             if let Some(stats) = transcript
                 .speaker_timeline()
                 .speakers
                 .iter()
-                .find(|s| s.id == "person")
+                .find(|s| &s.id == group)
             {
                 page.talk_ms += stats.total_ms;
                 page.segment_count += stats.segment_count;

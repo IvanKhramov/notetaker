@@ -351,3 +351,22 @@ fn correcting_a_wrong_suggestion_does_not_reuse_the_guessed_identity() {
         "Иван"
     );
 }
+
+#[test]
+fn merge_moves_tolk_source_and_undo_protects_intervening_edits() {
+    let mut text = transcript();
+    text.ktalk_sources.insert("s2".into(), "from".into());
+    let original = text.clone();
+    let undo = text.merge_speakers("s2", "s1").unwrap();
+    assert_eq!(
+        text.ktalk_sources,
+        BTreeMap::from([("s1".into(), "from".into())])
+    );
+    text.undo_merge(&undo).unwrap();
+    assert_eq!(text, original);
+    text.ktalk_sources.insert("s1".into(), "into".into());
+    let undo = text.merge_speakers("s2", "s1").unwrap();
+    assert_eq!(text.ktalk_sources["s1"], "into");
+    text.ktalk_sources.clear();
+    assert!(text.undo_merge(&undo).is_err());
+}

@@ -2,7 +2,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
     path::Path,
 };
 
@@ -93,7 +92,10 @@ pub struct VoiceSample {
 pub const VOICE_NAME_TAKEN: &str =
     "Голос не сохранён: имя уже занято другим голосом. Если это другой человек, уточните имя.";
 fn same_name(a: &str, b: &str) -> bool {
-    a.trim().to_lowercase() == b.trim().to_lowercase()
+    let normalize = |word: &str| word.to_lowercase().replace('ё', "е");
+    a.split_whitespace()
+        .map(normalize)
+        .eq(b.split_whitespace().map(normalize))
 }
 fn add_sample(voice: &mut Voice, embedding: &Vec<f32>) {
     learning::add_diverse_sample(voice, embedding, None);
@@ -315,11 +317,7 @@ impl VoiceLibrary {
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let parent = path.parent().expect("local state parent");
     fs::create_dir_all(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(&serde_json::to_vec_pretty(value)?)?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    crate::storage::atomic_write(path, &serde_json::to_vec_pretty(value)?)
 }
 
 impl Library {
@@ -563,6 +561,12 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equivalent_voice_names_ignore_yo_and_extra_spaces() {
+        assert!(same_name("  ПЁТР   Сидоров ", "петр\tсидоров"));
+        assert!(!same_name("Пётр Сидоров", "Пётр Иванов"));
+    }
     #[test]
     fn matching_rejects_bad_vectors_and_ambiguous_identities() {
         assert_eq!(cosine(&[1.0, 0.0], &[2.0, 0.0]), Some(1.0));

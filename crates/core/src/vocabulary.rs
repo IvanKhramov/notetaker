@@ -3,7 +3,14 @@ use std::{fs, io, path::Path};
 
 #[derive(Clone, Debug, Default)]
 pub struct Vocabulary {
-    entries: Vec<(String, Vec<String>)>,
+    entries: Vec<Entry>,
+}
+
+#[derive(Clone, Debug)]
+struct Entry {
+    term: String,
+    lower: String,
+    aliases: Vec<String>,
 }
 
 impl Vocabulary {
@@ -45,28 +52,32 @@ impl Vocabulary {
             {
                 continue;
             }
-            self.entries
-                .retain(|(name, _)| name.to_lowercase() != term.to_lowercase());
-            self.entries.push((
-                term.into(),
-                aliases
+            let lower = term.to_lowercase();
+            self.entries.retain(|entry| entry.lower != lower);
+            self.entries.push(Entry {
+                term: term.into(),
+                lower,
+                aliases: aliases
                     .split(',')
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_lowercase)
                     .collect(),
-            ));
+            });
         }
     }
 
     pub fn terms(&self) -> Vec<String> {
-        self.entries.iter().map(|(term, _)| term.clone()).collect()
+        self.entries
+            .iter()
+            .map(|entry| entry.term.clone())
+            .collect()
     }
 
     pub fn hotwords(&self) -> Vec<String> {
         self.entries
             .iter()
-            .flat_map(|(term, aliases)| {
+            .flat_map(|Entry { term, aliases, .. }| {
                 std::iter::once(term.clone()).chain(aliases.iter().cloned())
             })
             .filter(|term| {
@@ -84,7 +95,7 @@ impl Vocabulary {
             "\n\nПравильное написание терминов: {}",
             self.entries
                 .iter()
-                .map(|(term, aliases)| {
+                .map(|Entry { term, aliases, .. }| {
                     if aliases.is_empty() {
                         term.clone()
                     } else {
@@ -106,22 +117,24 @@ impl Vocabulary {
                     .unwrap_or(part.len());
                 let (word, suffix) = part.split_at(end);
                 let lower = word.to_lowercase();
-                let exact = self.entries.iter().rev().find(|(term, aliases)| {
-                    term.to_lowercase() == lower || aliases.contains(&lower)
-                });
-                let replacement = if let Some((term, _)) = exact {
-                    Some(term)
+                let exact = self
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.lower == lower || entry.aliases.contains(&lower));
+                let replacement = if let Some(entry) = exact {
+                    Some(&entry.term)
                 } else if lower.chars().count() >= 5 {
-                    let mut candidates = self.entries.iter().filter(|(term, _)| {
-                        let target = term.to_lowercase();
+                    let mut candidates = self.entries.iter().filter(|entry| {
+                        let target = &entry.lower;
                         target.chars().count() >= 5
                             && target.chars().all(char::is_alphabetic)
-                            && same_script(&lower, &target)
-                            && edit_one(&lower, &target)
+                            && same_script(&lower, target)
+                            && edit_one(&lower, target)
                     });
                     let first = candidates.next();
                     if candidates.next().is_none() {
-                        first.map(|(term, _)| term)
+                        first.map(|entry| &entry.term)
                     } else {
                         None
                     }

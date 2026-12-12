@@ -113,7 +113,7 @@ impl Library {
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name == ".notetaker" || name == ".trash" || !entry.file_type()?.is_dir() {
+            if name.as_encoded_bytes().starts_with(b".") || !entry.file_type()?.is_dir() {
                 continue;
             }
             let meeting = Meeting { path: entry.path() };
@@ -179,22 +179,31 @@ impl Library {
 
     /// Skip incomplete/corrupt meeting directories, warning with their path.
     pub fn list_meetings(&self) -> Result<Vec<Meeting>> {
+        Ok(self
+            .list_meetings_with_meta()?
+            .into_iter()
+            .map(|(meeting, _)| meeting)
+            .collect())
+    }
+
+    /// Return the metadata already read while validating each meeting.
+    pub fn list_meetings_with_meta(&self) -> Result<Vec<(Meeting, MeetingMeta)>> {
         let mut meetings = Vec::new();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name == ".notetaker" || name == ".trash" || !entry.file_type()?.is_dir() {
+            if name.as_encoded_bytes().starts_with(b".") || !entry.file_type()?.is_dir() {
                 continue;
             }
             let meeting = Meeting { path: entry.path() };
             match meeting.read_meta() {
-                Ok(_) => meetings.push(meeting),
+                Ok(meta) => meetings.push((meeting, meta)),
                 Err(error) => {
                     tracing::warn!(path = %meeting.path.display(), %error, "skipping invalid meeting")
                 }
             }
         }
-        meetings.sort_by(|a, b| a.path.cmp(&b.path));
+        meetings.sort_by(|(a, _), (b, _)| a.path.cmp(&b.path));
         Ok(meetings)
     }
 

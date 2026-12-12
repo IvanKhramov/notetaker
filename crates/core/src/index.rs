@@ -6,6 +6,7 @@ use std::{
 };
 
 use rusqlite::{Connection, params};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{Error, Library, Meeting, Result};
@@ -47,7 +48,7 @@ impl Library {
         self.reindex(true)
     }
 
-    /// Compare each source file's mtime/length, also detecting missing/new files.
+    /// Compare content hashes, also detecting missing/new files.
     /// A missing SQLite file is created and populated just like a full rebuild.
     pub fn reindex_incremental(&self) -> Result<()> {
         self.reindex(false)
@@ -116,7 +117,12 @@ impl Library {
         limit: usize,
         filter: &SearchFilter,
     ) -> Result<Vec<Hit>> {
-        self.retrieve_query(retrieval_query(question), limit, filter)
+        self.retrieve_query(
+            &self.open_index()?,
+            retrieval_query(question),
+            limit,
+            filter,
+        )
     }
 
     pub(crate) fn retrieve_titles(&self, title: &str, limit: usize) -> Result<Vec<Hit>> {
@@ -126,11 +132,12 @@ impl Library {
         } else {
             format!("title : ({query})")
         };
-        self.retrieve_query(query, limit, &SearchFilter::default())
+        self.retrieve_query(&self.open_index()?, query, limit, &SearchFilter::default())
     }
 
-    fn retrieve_query(
+    pub(crate) fn retrieve_query(
         &self,
+        connection: &Connection,
         query: String,
         limit: usize,
         filter: &SearchFilter,
@@ -138,7 +145,6 @@ impl Library {
         if query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let connection = self.open_index()?;
         let mut statement = connection.prepare(
             "SELECT meeting_id, path, title, snippet(meetings, -1, '[', ']', ' … ', 48)
              FROM meetings WHERE meetings MATCH ?1
@@ -184,6 +190,16 @@ impl Library {
         owner: Option<&str>,
         exclude_local: bool,
     ) -> Result<Vec<crate::Task>> {
+        self.list_tasks_filtered(completed, owner, exclude_local, None)
+    }
+
+    pub(crate) fn list_tasks_filtered(
+        &self,
+        completed: Option<bool>,
+        owner: Option<&str>,
+        exclude_local: bool,
+        folder: Option<&str>,
+    ) -> Result<Vec<crate::Task>> {
         let connection = self.open_index()?;
         let mut statement =
             connection.prepare("SELECT path, item FROM tasks ORDER BY path, line")?;
@@ -192,28 +208,24 @@ impl Library {
         let mut loaded = HashMap::new();
         while let Some(row) = rows.next()? {
             let path = PathBuf::from(row.get::<_, String>(0)?);
-            if path.parent() != Some(self.root())
-                || path.canonicalize().ok().as_deref().and_then(Path::parent) != Some(self.root())
-            {
-                continue;
-            }
-            if !loaded.contains_key(&path) {
+            let source = loaded.entry(path.clone()).or_insert_with(|| {
+                if path.parent() != Some(self.root())
+                    || path.canonicalize().ok().as_deref().and_then(Path::parent)
+                        != Some(self.root())
+                {
+                    return None;
+                }
                 let meeting = Meeting { path: path.clone() };
-                if meeting.validate_source_paths().is_err() {
-                    continue;
+                meeting.validate_source_paths().ok()?;
+                let meta = meeting.read_meta().ok()?;
+                if (exclude_local && meta.mode == crate::Mode::Local)
+                    || !crate::folders::matches_folder(&meta, folder)
+                {
+                    return None;
                 }
-                let Ok(meta) = meeting.read_meta() else {
-                    continue;
-                };
-                if exclude_local && meta.mode == crate::Mode::Local {
-                    continue;
-                }
-                let Ok(text) = meeting.load_enhanced() else {
-                    continue;
-                };
-                loaded.insert(path.clone(), (meta, text));
-            }
-            let (meta, text) = &loaded[&path];
+                Some((meta, meeting.load_enhanced().ok()?))
+            });
+            let Some((meta, text)) = source else { continue };
             let mut task: crate::Task = serde_json::from_str(&row.get::<_, String>(1)?)?;
             if text.value.lines().nth(task.line.saturating_sub(1)) != Some(task.source.as_str()) {
                 continue;
@@ -253,7 +265,7 @@ impl Library {
             if exclude_local && meta.mode == crate::Mode::Local {
                 continue;
             }
-            if source_stamp(&meeting)? != row.get::<_, String>(1)? {
+            if source_stamp(&meeting, &meta)? != row.get::<_, String>(1)? {
                 continue;
             }
             result.extend(serde_json::from_str::<Vec<crate::Person>>(
@@ -279,115 +291,147 @@ impl Library {
 
     fn reindex(&self, full: bool) -> Result<()> {
         let mut connection = self.open_index()?;
-        let transaction =
-            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if full {
-            transaction.execute("DELETE FROM meetings", [])?;
-            transaction.execute("DELETE FROM tasks", [])?;
-            transaction.execute("DELETE FROM people_sources", [])?;
-        }
         let mut existing: HashMap<String, String> = {
-            let mut statement = transaction.prepare("SELECT path, stamp FROM meetings")?;
+            let mut statement = connection.prepare("SELECT path, stamp FROM meetings")?;
             statement
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<std::result::Result<_, _>>()?
+                .collect::<rusqlite::Result<_>>()?
         };
-        for meeting in self.list_meetings()? {
+        // Keep file reads, transcript parsing and task serialization outside the write lock.
+        let mut updates = Vec::new();
+        for (meeting, meta) in self.list_meetings_with_meta()? {
             let Some(path) = meeting.path.to_str() else {
                 tracing::warn!(path = %meeting.path.display(), "skipping non-UTF8 meeting path");
                 continue;
             };
-            let previous = existing.remove(path);
             let contents = (|| -> Result<_> {
-                // Capture before reading: edits during indexing are seen next time.
-                let stamp = source_stamp(&meeting)?;
-                if previous.as_deref() == Some(stamp.as_str()) {
+                let stamp = source_stamp(&meeting, &meta)?;
+                if !full && existing.get(path) == Some(&stamp) {
                     return Ok(None);
                 }
-                let meta = meeting.read_meta()?;
                 let notes = meeting.read_notes()?;
                 let enhanced = meeting.read_enhanced()?;
                 let transcript = meeting.read_transcript()?;
-                let people = crate::people::meeting_people(&meta, &transcript);
-                Ok(Some((
+                let people =
+                    serde_json::to_string(&crate::people::meeting_people(&meta, &transcript))?;
+                let mut tasks = Vec::new();
+                for mut task in crate::parse_tasks(
+                    &enhanced,
+                    meta.started_at.with_timezone(&chrono::Local).date_naive(),
+                ) {
+                    task.meeting_id = meta.id;
+                    task.path = meeting.path.clone();
+                    task.meeting_title = meta.title.clone();
+                    tasks.push((task.line as i64, serde_json::to_string(&task)?));
+                }
+                Ok(Some(IndexUpdate {
+                    path: path.to_owned(),
                     stamp,
-                    meta,
+                    id: meta.id.to_string(),
+                    title: meta.title,
                     notes,
                     enhanced,
-                    transcript.named_text(),
+                    transcript: transcript.named_text(),
                     people,
-                )))
+                    tasks,
+                }))
             })();
-            let (stamp, meta, notes, enhanced, transcript, people) = match contents {
-                Ok(Some(contents)) => contents,
-                Ok(None) => continue,
+            match contents {
+                Ok(Some(update)) => {
+                    existing.remove(path);
+                    updates.push(update);
+                }
+                Ok(None) => {
+                    existing.remove(path);
+                }
                 Err(error) => {
                     tracing::warn!(%path, %error, "skipping invalid meeting during indexing");
-                    transaction.execute("DELETE FROM meetings WHERE path = ?1", [path])?;
-                    transaction.execute("DELETE FROM tasks WHERE path = ?1", [path])?;
-                    transaction.execute("DELETE FROM people_sources WHERE path = ?1", [path])?;
-                    continue;
                 }
-            };
-            transaction.execute("DELETE FROM meetings WHERE path = ?1", [path])?;
-            transaction.execute("DELETE FROM tasks WHERE path = ?1", [path])?;
-            transaction.execute("DELETE FROM people_sources WHERE path = ?1", [path])?;
-            for mut task in crate::parse_tasks(
-                &enhanced,
-                meta.started_at.with_timezone(&chrono::Local).date_naive(),
-            ) {
-                task.meeting_id = meta.id;
-                task.path = meeting.path.clone();
-                task.meeting_title = meta.title.clone();
+            }
+        }
+        if !full && updates.is_empty() && existing.is_empty() {
+            return Ok(());
+        }
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if full {
+            transaction.execute_batch(
+                "DELETE FROM meetings; DELETE FROM tasks; DELETE FROM people_sources;",
+            )?;
+        } else {
+            // Include new paths too: a concurrent first pass may have inserted them.
+            for path in existing.keys().chain(updates.iter().map(|u| &u.path)) {
+                transaction.execute("DELETE FROM meetings WHERE path = ?1", [path])?;
+                transaction.execute("DELETE FROM tasks WHERE path = ?1", [path])?;
+                transaction.execute("DELETE FROM people_sources WHERE path = ?1", [path])?;
+            }
+        }
+        for update in updates {
+            for (line, item) in update.tasks {
                 transaction.execute(
                     "INSERT INTO tasks (path, line, item) VALUES (?1, ?2, ?3)",
-                    params![path, task.line as i64, serde_json::to_string(&task)?],
+                    params![update.path, line, item],
                 )?;
             }
             transaction.execute(
                 "INSERT INTO people_sources (path, stamp, item) VALUES (?1, ?2, ?3)",
-                params![path, stamp, serde_json::to_string(&people)?],
+                params![update.path, update.stamp, update.people],
             )?;
             transaction.execute(
                 "INSERT INTO meetings (meeting_id, path, stamp, title, notes, enhanced, transcript)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
-                    meta.id.to_string(),
-                    path,
-                    stamp,
-                    meta.title,
-                    notes,
-                    enhanced,
-                    transcript
+                    update.id,
+                    update.path,
+                    update.stamp,
+                    update.title,
+                    update.notes,
+                    update.enhanced,
+                    update.transcript
                 ],
             )?;
-        }
-        for path in existing.keys() {
-            transaction.execute("DELETE FROM meetings WHERE path = ?1", [path])?;
-            transaction.execute("DELETE FROM tasks WHERE path = ?1", [path])?;
-            transaction.execute("DELETE FROM people_sources WHERE path = ?1", [path])?;
         }
         transaction.commit()?;
         Ok(())
     }
 }
 
-pub(crate) fn source_stamp(meeting: &Meeting) -> Result<String> {
-    let mut stamps = Vec::new();
-    for name in ["meta.yaml", "notes.md", "enhanced.md", "transcript.json"] {
-        let stamp = match fs::metadata(meeting.source_path(name)?) {
-            Ok(metadata) => Some((metadata.modified()?, metadata.len())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+struct IndexUpdate {
+    path: String,
+    stamp: String,
+    id: String,
+    title: String,
+    notes: String,
+    enhanced: String,
+    transcript: String,
+    people: String,
+    tasks: Vec<(i64, String)>,
+}
+
+/// Hash the same metadata snapshot used for indexing. Sync tools can preserve
+/// both mtime and length across edits, including a single checkbox change.
+pub(crate) fn source_stamp(meeting: &Meeting, meta: &crate::MeetingMeta) -> Result<String> {
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(meta)?);
+    for name in ["notes.md", "enhanced.md", "transcript.json"] {
+        match fs::File::open(meeting.source_path(name)?) {
+            Ok(mut file) => {
+                let mut contents = Sha256::new();
+                std::io::copy(&mut file, &mut contents)?;
+                hash.update([1]);
+                hash.update(contents.finalize());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => hash.update([0]),
             Err(error) => return Err(error.into()),
-        };
-        stamps.push(stamp);
+        }
     }
-    Ok(serde_json::to_string(&stamps)?)
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 fn connect_index(path: &Path) -> Result<Connection> {
     let connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_secs(5))?;
+    connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let initializing = version != 4;
     if initializing {
@@ -432,9 +476,12 @@ fn connect_index(path: &Path) -> Result<Connection> {
     if !schema.to_ascii_lowercase().contains("using fts5(") {
         return Err(Error::InvalidIndex("meetings is not an FTS5 table".into()));
     }
-    let integrity: String = connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
-    if integrity != "ok" {
-        return Err(Error::InvalidIndex(integrity));
+    if initializing {
+        let integrity: String =
+            connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        if integrity != "ok" {
+            return Err(Error::InvalidIndex(integrity));
+        }
     }
     Ok(connection)
 }
@@ -454,7 +501,7 @@ fn disposable_index_error(error: &Error) -> bool {
 }
 
 /// Never interpolate FTS operators. A small bilingual stop list is enough for v0.6.
-fn retrieval_query(question: &str) -> String {
+pub(crate) fn retrieval_query(question: &str) -> String {
     const STOP: &[&str] = &[
         "и",
         "а",
@@ -589,6 +636,48 @@ mod retrieval_tests {
         library.reindex_incremental().unwrap();
         assert!(library.list_tasks(None, None, false).unwrap().is_empty());
     }
+    #[test]
+    fn wal_connections_and_same_mtime_checkbox_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let meeting = library
+            .create_meeting(MeetingMeta::new("Tasks", chrono::Utc::now()))
+            .unwrap();
+        meeting.write_enhanced("- [ ] Ship").unwrap();
+        library.reindex_incremental().unwrap();
+        let connection = library.open_index().unwrap();
+        assert_eq!(
+            connection
+                .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "wal"
+        );
+        assert_eq!(
+            connection
+                .query_row("PRAGMA synchronous", [], |row| row.get::<_, i32>(0))
+                .unwrap(),
+            1
+        );
+        let path = meeting.path().join("enhanced.md");
+        let modified = path.metadata().unwrap().modified().unwrap();
+        meeting.write_enhanced("- [x] Ship").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
+        library.reindex_incremental().unwrap();
+        assert_eq!(
+            library.list_tasks(Some(true), None, false).unwrap().len(),
+            1
+        );
+        // An unchanged scan does not need a writer, even with another write in flight.
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        library.reindex_incremental().unwrap();
+    }
+
     #[test]
     fn natural_question_bm25_ranking_and_source_privacy() {
         let root = tempfile::tempdir().unwrap();

@@ -242,14 +242,25 @@ pub fn resolve_due(value: &str, date: NaiveDate) -> Option<NaiveDate> {
 
 impl Meeting {
     pub fn link_task_issue(&self, task: &Task, url: &str) -> Result<Revision> {
+        if task.line == 0 || task.path != self.path {
+            return Err(crate::Error::TaskEdit(
+                "Задача относится к другой встрече".into(),
+            ));
+        }
         if !(url.starts_with("https://") || url.starts_with("http://"))
-            || url.contains(['\n', '\r', ')', '('])
+            || url.contains(['(', ')', '"', '\'', '\\', '<', '>'])
+            || url.chars().any(|c| c.is_whitespace() || c.is_control())
+            || !url::Url::parse(url).is_ok_and(|parsed| parsed.has_host())
         {
             return Err(crate::Error::TaskEdit("Некорректная ссылка трекера".into()));
         }
+        let lock = crate::storage::meeting_lock(&self.path);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _file_guard = crate::storage::lock_meeting_files(&self.path)?;
         let loaded = self.load_enhanced()?;
         if loaded.revision != task.revision
-            || loaded.value.lines().nth(task.line.saturating_sub(1)) != Some(task.source.as_str())
+            || self.read_meta()?.id != task.meeting_id
+            || loaded.value.lines().nth(task.line - 1) != Some(task.source.as_str())
         {
             return Err(crate::Error::TaskEdit(
                 "Задача изменилась; обновите список".into(),
@@ -275,7 +286,13 @@ impl Meeting {
             "{} [Трекер]({url}){ending}",
             line.trim_end_matches(['\r', '\n'])
         );
-        self.save_enhanced(&lines.concat(), task.revision)
+        let revision = crate::storage::checked_write(
+            &self.path.join("enhanced.md"),
+            lines.concat().as_bytes(),
+            task.revision,
+        )?;
+        self.clean_attachments_after_save();
+        Ok(revision)
     }
 
     pub fn toggle_task(&self, task: &Task, completed: bool) -> Result<Revision> {

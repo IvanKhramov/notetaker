@@ -1,7 +1,7 @@
 //! Rebuildable semantic index. Source files and current privacy always win.
-use crate::index::source_stamp;
+use crate::index::{retrieval_query, source_stamp};
 use crate::{Error, Hit, Library, Meeting, Mode, Result};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::PathBuf};
 use uuid::Uuid;
@@ -138,7 +138,7 @@ fn normalize(mut vector: Vec<f32>) -> Result<Vec<f32>> {
 }
 impl Library {
     /// Commit one meeting at a time; inference never holds a SQLite write lock.
-    /// mtime/length includes meta, so privacy and deletions invalidate old vectors.
+    /// The content stamp includes metadata, so privacy changes invalidate old vectors.
     pub fn reindex_semantic(
         &self,
         embedder: &mut dyn Embedder,
@@ -157,7 +157,7 @@ impl Library {
                 [embedder.model_id()],
             )?;
         }
-        let meetings = self.list_meetings()?;
+        let meetings = self.list_meetings_with_meta()?;
         let mut state = SemanticProgress {
             total: meetings.len(),
             ..Default::default()
@@ -171,25 +171,30 @@ impl Library {
             [],
         )?;
         progress(state.clone());
-        for meeting in meetings {
-            meeting.validate_source_paths()?;
-            let stamp = source_stamp(&meeting)?;
-            let meta = meeting.read_meta()?;
+        for (meeting, meta) in meetings {
             let path = meeting.path().to_string_lossy();
-            // Remove obsolete remote material even when currently using a local model.
-            if meta.mode == Mode::Local {
-                connection.execute(
-                    "DELETE FROM semantic_chunks WHERE path=?1 AND local=0",
-                    [path.as_ref()],
-                )?;
-                connection.execute(
-                    "DELETE FROM semantic_sources WHERE path=?1 AND local=0",
-                    [path.as_ref()],
-                )?;
-            }
-            if meta.mode == Mode::Local && !embedder.is_local() {
-                state.excluded_local += 1;
-            } else {
+            let warn = |error: &Error| {
+                tracing::warn!(%path, %error, "skipping unreadable meeting during semantic indexing");
+            };
+            'source: {
+                // Remove obsolete remote material even when currently using a local model.
+                if meta.mode == Mode::Local {
+                    connection.execute(
+                        "DELETE FROM semantic_chunks WHERE path=?1 AND local=0",
+                        [path.as_ref()],
+                    )?;
+                    connection.execute(
+                        "DELETE FROM semantic_sources WHERE path=?1 AND local=0",
+                        [path.as_ref()],
+                    )?;
+                    if !embedder.is_local() {
+                        state.excluded_local += 1;
+                        break 'source;
+                    }
+                }
+                let Ok(stamp) = source_stamp(&meeting, &meta).inspect_err(warn) else {
+                    break 'source;
+                };
                 let previous: Option<String> = connection
                     .query_row(
                         "SELECT stamp FROM semantic_sources WHERE path=?1 AND model=?2",
@@ -197,41 +202,70 @@ impl Library {
                         |r| r.get(0),
                     )
                     .optional()?;
-                if previous.as_deref() != Some(&stamp) {
-                    let chunks = meeting_chunks(&meeting)?;
-                    let mut vectors = Vec::with_capacity(chunks.len());
-                    for chunk in &chunks {
-                        // Recheck before every remote call if privacy changes mid-pass.
-                        if !embedder.is_local() && meeting.read_meta()?.mode == Mode::Local {
+                if previous.as_deref() == Some(&stamp) {
+                    break 'source;
+                }
+                let Ok(chunks) = meeting_chunks(&meeting).inspect_err(warn) else {
+                    break 'source;
+                };
+                let mut vectors = Vec::with_capacity(chunks.len());
+                for chunk in &chunks {
+                    // Recheck before every remote call if privacy changes mid-pass.
+                    if !embedder.is_local() {
+                        let Ok(current) = meeting.read_meta().inspect_err(warn) else {
+                            break 'source;
+                        };
+                        if current.mode == Mode::Local {
                             return Err(Error::Embedding(
                                 "Режим встречи изменён: повторите индексацию".into(),
                             ));
                         }
-                        let vector = normalize(embedder.embed(&chunk.text, false)?)?;
-                        if vectors
-                            .first()
-                            .is_some_and(|v: &Vec<f32>| v.len() != vector.len())
-                        {
-                            return Err(Error::Embedding("Размерность модели изменилась".into()));
-                        }
-                        vectors.push(vector);
                     }
-                    if source_stamp(&meeting)? == stamp {
-                        let tx = connection.transaction()?;
-                        tx.execute(
-                            "DELETE FROM semantic_chunks WHERE path=?1 AND model=?2",
-                            params![path, embedder.model_id()],
-                        )?;
-                        for (chunk, vector) in chunks.iter().zip(vectors) {
-                            let bytes: Vec<u8> =
-                                vector.iter().flat_map(|v| v.to_le_bytes()).collect();
-                            tx.execute("INSERT INTO semantic_chunks(path,model,stamp,local,chunk,vector) VALUES(?1,?2,?3,?4,?5,?6)",params![path,embedder.model_id(),stamp,embedder.is_local(),serde_json::to_string(chunk)?,bytes])?;
-                        }
-                        tx.execute("INSERT OR REPLACE INTO semantic_sources(path,model,stamp,local) VALUES(?1,?2,?3,?4)",params![path,embedder.model_id(),stamp,embedder.is_local()])?;
-                        tx.commit()?;
-                        state.chunks += chunks.len();
+                    let vector = normalize(embedder.embed(&chunk.text, false)?)?;
+                    if vectors
+                        .first()
+                        .is_some_and(|v: &Vec<f32>| v.len() != vector.len())
+                    {
+                        return Err(Error::Embedding("Размерность модели изменилась".into()));
                     }
+                    vectors.push(vector);
                 }
+                let current = meeting
+                    .read_meta()
+                    .and_then(|meta| source_stamp(&meeting, &meta));
+                if !current
+                    .inspect_err(warn)
+                    .is_ok_and(|current| current == stamp)
+                {
+                    break 'source;
+                }
+                let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "DELETE FROM semantic_chunks WHERE path=?1 AND model=?2",
+                    params![path, embedder.model_id()],
+                )?;
+                for (chunk, vector) in chunks.iter().zip(vectors) {
+                    let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    tx.execute(
+                        "INSERT INTO semantic_chunks(path,model,stamp,local,chunk,vector)
+                         VALUES(?1,?2,?3,?4,?5,?6)",
+                        params![
+                            path,
+                            embedder.model_id(),
+                            stamp,
+                            embedder.is_local(),
+                            serde_json::to_string(chunk)?,
+                            bytes
+                        ],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO semantic_sources(path,model,stamp,local)
+                     VALUES(?1,?2,?3,?4)",
+                    params![path, embedder.model_id(), stamp, embedder.is_local()],
+                )?;
+                tx.commit()?;
+                state.chunks += chunks.len();
             }
             state.completed += 1;
             progress(state.clone());
@@ -239,7 +273,10 @@ impl Library {
         Ok(state)
     }
     pub fn semantic_ready(&self, model: &str) -> Result<bool> {
-        Ok(self.open_index()?.query_row(
+        Self::semantic_ready_in(&self.open_index()?, model)
+    }
+    fn semantic_ready_in(connection: &Connection, model: &str) -> Result<bool> {
+        Ok(connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM semantic_chunks WHERE model=?1)",
             [model],
             |r| r.get(0),
@@ -277,21 +314,24 @@ impl Library {
         if query.trim().is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let lexical = self.retrieve_filtered(query, 100, filter)?;
-        if mode == SearchMode::Keyword {
-            return Ok(lexical.into_iter().take(limit).collect());
-        }
-        let Some(embedder) = embedder.as_mut() else {
-            return Ok(lexical.into_iter().take(limit).collect());
+        let connection = self.open_index()?;
+        let lexical = || self.retrieve_query(&connection, retrieval_query(query), 100, filter);
+        let Some(embedder) = embedder.as_mut().filter(|_| mode != SearchMode::Keyword) else {
+            return Ok(lexical()?.into_iter().take(limit).collect());
         };
-        if !self.semantic_ready(embedder.model_id())? {
-            return Ok(lexical.into_iter().take(limit).collect());
+        let semantic_only = mode == SearchMode::Semantic && embedder.is_local();
+        if !Self::semantic_ready_in(&connection, embedder.model_id())? {
+            return if semantic_only {
+                Ok(Vec::new())
+            } else {
+                Ok(lexical()?.into_iter().take(limit).collect())
+            };
         }
         let vector = normalize(embedder.embed(query, true)?)?;
-        let mut semantic = self.semantic_hits(&vector, embedder.model_id(), filter)?;
+        let mut semantic = self.semantic_hits(&connection, &vector, embedder.model_id(), filter)?;
         if mode == SearchMode::Semantic {
             if !embedder.is_local() {
-                let local_keyword = lexical
+                let local_keyword = lexical()?
                     .into_iter()
                     .filter(|hit| {
                         Meeting {
@@ -306,15 +346,15 @@ impl Library {
             semantic.truncate(limit.min(100));
             return Ok(semantic);
         }
-        Ok(fuse(lexical, semantic, limit.min(100)))
+        Ok(fuse(lexical()?, semantic, limit.min(100)))
     }
     fn semantic_hits(
         &self,
+        connection: &Connection,
         query: &[f32],
         model: &str,
         filter: &crate::SearchFilter,
     ) -> Result<Vec<Hit>> {
-        let connection = self.open_index()?;
         let mut stmt = connection.prepare(
             "SELECT path,stamp,local,chunk,vector FROM semantic_chunks WHERE model=?1 ORDER BY id",
         )?;
@@ -335,7 +375,8 @@ impl Library {
                 if !filter.matches(&meta) {
                     return None;
                 }
-                Some((meta, source_stamp(&meeting).ok()?))
+                let stamp = source_stamp(&meeting, &meta).ok()?;
+                Some((meta, stamp))
             });
             let Some((meta, current)) = meta else {
                 continue;
@@ -365,9 +406,10 @@ impl Library {
         ranked.sort_by(|a, b| b.1[0].0.total_cmp(&a.1[0].0).then_with(|| a.0.cmp(&b.0)));
         ranked.retain(|(path, _)| {
             let meeting = Meeting { path: path.clone() };
-            meeting.validate_source_paths().is_ok()
-                && source_stamp(&meeting)
-                    .is_ok_and(|stamp| stamp == sources[path].as_ref().expect("validated source").1)
+            meeting
+                .read_meta()
+                .and_then(|meta| source_stamp(&meeting, &meta))
+                .is_ok_and(|stamp| stamp == sources[path].as_ref().expect("validated source").1)
         });
         ranked
             .into_iter()
@@ -478,6 +520,34 @@ mod tests {
             thread.join().unwrap();
         }
     }
+    #[test]
+    fn bad_transcript_does_not_abort_semantic_indexing_or_hide_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path()).unwrap();
+        let broken = meeting(&lib, "A", "broken", Mode::Hybrid);
+        let valid = meeting(&lib, "B", "budget", Mode::Hybrid);
+        std::fs::write(broken.path().join("transcript.json"), "{").unwrap();
+        lib.reindex_incremental().unwrap();
+        assert_eq!(lib.search("budget", 10).unwrap().len(), 1);
+        let mut fake = Fake {
+            local: true,
+            calls: 0,
+        };
+        assert!(
+            lib.search_with("budget", 10, SearchMode::Semantic, false, Some(&mut fake))
+                .unwrap()
+                .is_empty()
+        );
+        let state = lib.reindex_semantic(&mut fake, false, &mut |_| {}).unwrap();
+        assert_eq!((state.total, state.completed, state.chunks), (2, 2, 1));
+        assert_eq!(fake.calls, 1);
+        let hits = lib
+            .search_with("budget", 10, SearchMode::Semantic, false, Some(&mut fake))
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, valid.path());
+    }
+
     #[test]
     fn chunking_covers_long_unicode_lines_and_transcript_anchors() {
         let dir = tempfile::tempdir().unwrap();
@@ -754,19 +824,25 @@ mod tests {
             calls: 0,
         };
         lib.reindex_semantic(&mut fake, false, &mut |_| {}).unwrap();
-        let old_index = lib.index_path();
         assert!(lib.semantic_ready(fake.model_id()).unwrap());
+        let old_index = lib.index_path();
+        let sidecars = ["-wal", "-shm", "-journal"]
+            .map(|suffix| old_index.with_file_name(format!("index.sqlite{suffix}")));
+        for path in &sidecars {
+            std::fs::write(path, b"private").unwrap();
+        }
         lib.set_shared(true).unwrap();
+        assert!(sidecars.iter().all(|path| !path.exists()));
         assert_eq!(
             lib.index_path(),
             lib.private_state_dir().join("index.sqlite")
         );
         assert!(!lib.index_path().starts_with(lib.root()));
         assert!(!lib.semantic_ready(fake.model_id()).unwrap());
-        let old_bytes = std::fs::read(&old_index).unwrap();
+        assert!(!old_index.exists());
         lib.reindex_semantic(&mut fake, false, &mut |_| {}).unwrap();
         assert_eq!(fake.calls, 2);
-        assert_eq!(std::fs::read(&old_index).unwrap(), old_bytes);
+        assert!(!old_index.exists());
         assert!(lib.semantic_ready(fake.model_id()).unwrap());
         let reopened = Library::open(dir.path()).unwrap();
         assert_eq!(reopened.index_path(), lib.index_path());
@@ -847,7 +923,7 @@ mod tests {
         lib.reindex_incremental().unwrap();
         let query = vec![1f32 / 384f32.sqrt(); 384];
         let blob: Vec<u8> = query.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let stamp = source_stamp(&meeting).unwrap();
+        let stamp = source_stamp(&meeting, &meeting.read_meta().unwrap()).unwrap();
         let chunk = serde_json::to_string(&Chunk {
             text: "Решили обсудить расходы команды".into(),
             anchor: Anchor::Notes { line: 1 },
@@ -873,7 +949,12 @@ mod tests {
         for _ in 0..3 {
             let start = std::time::Instant::now();
             let hits = lib
-                .semantic_hits(&query, "bench", &crate::SearchFilter::default())
+                .semantic_hits(
+                    &lib.open_index().unwrap(),
+                    &query,
+                    "bench",
+                    &crate::SearchFilter::default(),
+                )
                 .unwrap();
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].chunks.len(), 3);

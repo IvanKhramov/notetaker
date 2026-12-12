@@ -13,8 +13,12 @@ pub(crate) fn normalized(value: &str) -> String {
         .to_lowercase()
         .replace('ё', "е")
 }
-fn email(value: &str) -> String {
-    value.trim().trim_start_matches("mailto:").to_lowercase()
+pub(crate) fn email(value: &str) -> String {
+    value
+        .trim()
+        .to_lowercase()
+        .trim_start_matches("mailto:")
+        .to_owned()
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -157,14 +161,30 @@ pub fn resolve_people(observations: Vec<Person>, edits: &PeopleEdits) -> Vec<Per
                 .map(|key| (key.clone(), person.id.clone()))
         })
         .collect();
+    // Follow edits through both explicit links and automatically grouped aliases.
+    let mut links = BTreeMap::new();
+    for (from, to) in &edits.merges {
+        let source = canonical.get(from).unwrap_or(from);
+        let target = canonical.get(to).unwrap_or(to);
+        if source != target {
+            links.entry(source).or_insert(target);
+        }
+    }
     let mut merged: BTreeMap<String, Person> = BTreeMap::new();
     for person in result {
-        let target = person
-            .identities
-            .iter()
-            .find_map(|key| edits.merges.get(key))
-            .map(|target| canonical.get(target).unwrap_or(target).clone())
-            .unwrap_or_else(|| person.id.clone());
+        let mut target = &person.id;
+        let mut seen = BTreeMap::new();
+        let mut path = Vec::new();
+        while let Some(&next) = links.get(target) {
+            if let Some(start) = seen.insert(target, path.len()) {
+                // All paths entering a cycle choose the same stable member.
+                target = *path[start..].iter().min().expect("nonempty cycle");
+                break;
+            }
+            path.push(target);
+            target = next;
+        }
+        let target = target.clone();
         let entry = merged.entry(target.clone()).or_insert_with(|| Person {
             id: target,
             ..Person::default()
@@ -245,11 +265,6 @@ pub(crate) fn meeting_people(
     }
     for (_, identity) in transcript.speaker_identities() {
         people.extend(observation(identity.name, "", identity.voice_id));
-    }
-    for (speaker, voice) in &transcript.speaker_voice_ids {
-        if transcript.speaker_identity(speaker).is_none() {
-            people.extend(observation("", "", Some(voice)));
-        }
     }
     people
 }
@@ -343,6 +358,28 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chained_merges_are_transitive_and_cycles_are_stable() {
+        let observations = vec![
+            observation("A", "MailTo:A@EXAMPLE.ORG", None).unwrap(),
+            observation("B", "b@x", None).unwrap(),
+            observation("C", "c@x", None).unwrap(),
+        ];
+        let mut edits = PeopleEdits::default();
+        edits
+            .merges
+            .insert("email:a@example.org".into(), "email:b@x".into());
+        edits.merges.insert("email:b@x".into(), "email:c@x".into());
+        let merged = resolve_people(observations.clone(), &edits);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, "email:c@x");
+        assert!(merged[0].matches("MAILTO:a@example.org"));
+        edits.merges.insert("email:c@x".into(), "email:b@x".into());
+        let cycle = resolve_people(observations, &edits);
+        assert_eq!(cycle.len(), 1);
+        assert_eq!(cycle[0].id, "email:b@x");
+    }
+
     #[test]
     fn exact_names_email_precedence_and_explicit_nickname_merge() {
         let observations = vec![
