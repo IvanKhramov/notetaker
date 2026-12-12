@@ -43,6 +43,7 @@ export type Appointment = {
   time: string;
   folder: string;
   series: string;
+  endMs?: number;
   url?: string;
 };
 export type Preferences = {

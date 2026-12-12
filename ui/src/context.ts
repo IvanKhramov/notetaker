@@ -22,6 +22,8 @@ export interface Workspace {
   canForward: boolean;
   back: () => void;
   forward: () => void;
+  calendarBusy?: boolean;
+  refreshCalendar?: () => void;
   go: (p: Page, folder?: string) => void;
   open: (id: string, segment?: string) => void;
   showExample: () => void;

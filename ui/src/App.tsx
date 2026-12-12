@@ -88,6 +88,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   const [update, setUpdate] = useState<UpdateAvailable>();
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [calendarBusy, setCalendarBusy] = useState(false);
   const [hidden, hide] = useState(false);
   const [toast, message] = useState<{ text: string; undo?: () => void }>();
   const [saved, status] = useState("Сохранено");
@@ -301,16 +302,66 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
       .finally(() => setInstallingUpdate(false));
   }
   useEffect(() => {
-    if (!library.preferences.calendar || !api.calendar) return;
+    if (!api.diagnostics) return;
     let cancelled = false;
+    api
+      .diagnostics()
+      .then(({ privacy, ready }) => {
+        if (!cancelled) set((old) => ({ ...old, privacy, ready }));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+  function loadCalendar(manual: boolean) {
+    if (!api.calendar) return;
+    setCalendarBusy(true);
     api
       .calendar()
       .then((calendar) => {
-        if (!cancelled) set((old) => ({ ...old, calendar }));
+        set((old) =>
+          JSON.stringify(old.calendar) === JSON.stringify(calendar)
+            ? old
+            : { ...old, calendar },
+        );
       })
-      .catch(error);
+      .catch((e) => {
+        if (manual) error(e);
+      })
+      .finally(() => setCalendarBusy(false));
+  }
+  useEffect(() => {
+    if (!library.preferences.calendar || !api.calendar) return;
+    let cancelled = false;
+    const refresh = () => {
+      api
+        .calendar!()
+        .then((calendar) => {
+          if (cancelled) return;
+          set((old) =>
+            JSON.stringify(old.calendar) === JSON.stringify(calendar)
+              ? old
+              : { ...old, calendar },
+          );
+        })
+        .catch(() => undefined);
+    };
+    refresh();
+    const poll = setInterval(refresh, 5 * 60 * 1000);
+    const prune = setInterval(() => {
+      const now = Date.now();
+      set((old) => {
+        const active = old.calendar.filter((e) => !e.endMs || e.endMs > now);
+        return active.length === old.calendar.length
+          ? old
+          : { ...old, calendar: active };
+      });
+    }, 60 * 1000);
     return () => {
       cancelled = true;
+      clearInterval(poll);
+      clearInterval(prune);
     };
   }, [api, library.preferences.calendar]);
   function settings(changes: Partial<Preferences>) {
@@ -648,6 +699,8 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         canForward,
         back,
         forward,
+        calendarBusy,
+        refreshCalendar: api.calendar ? () => loadCalendar(true) : undefined,
         go,
         open,
         showExample,

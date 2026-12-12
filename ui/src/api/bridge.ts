@@ -37,6 +37,10 @@ export interface Bridge {
   rehearse?: (update: (levels: number[]) => void) => Promise<boolean[]>;
   cancelRehearsal?: () => Promise<void>;
   calendar?: () => Promise<Library["calendar"]>;
+  diagnostics?: () => Promise<{
+    privacy: string[];
+    ready: [string, boolean][];
+  }>;
   example?: () => Promise<Meeting>;
   processing?: () => Promise<Partial<Meeting>>;
   digest?: (start: string, end: string, folder: string) => Promise<string>;

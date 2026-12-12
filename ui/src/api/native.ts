@@ -1,8 +1,9 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { AppInfo, Bridge, UpdateCheck } from "./bridge";
-import { day, type Meeting, type Preferences } from "../model";
+import { day, type Appointment, type Meeting, type Preferences } from "../model";
 
 interface Detail {
+  status?: string;
   meta: {
     id: string;
     title: string;
@@ -80,6 +81,35 @@ function meeting(d: Detail): Meeting {
 const get = async (id: string) =>
   meeting(await invoke<Detail>("get_meeting", { id }));
 const preferenceKey = "notetaker.preferences";
+const calendarCacheKey = "notetaker.calendar.cache";
+
+function readCachedCalendar(): Appointment[] {
+  try {
+    const raw = localStorage.getItem(calendarCacheKey);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const now = Date.now();
+    return parsed.filter(
+      (item): item is Appointment =>
+        item &&
+        typeof item.title === "string" &&
+        typeof item.time === "string" &&
+        (!item.endMs || item.endMs > now),
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeCachedCalendar(events: Appointment[]) {
+  try {
+    localStorage.setItem(calendarCacheKey, JSON.stringify(events));
+  } catch {
+    // Ignore quota or storage errors.
+  }
+}
+
 export function nativeBridge(): Bridge {
   let devices: Device[] = [];
   let active = "";
@@ -94,7 +124,27 @@ export function nativeBridge(): Bridge {
       return invoke<boolean[]>("rehearse", { levels });
     },
     cancelRehearsal: () => invoke("cancel_rehearsal"),
-    calendar: () => invoke("calendar_events"),
+    async calendar() {
+      const events = await invoke<Appointment[]>("calendar_events");
+      writeCachedCalendar(events);
+      return events;
+    },
+    async diagnostics() {
+      const [privacy, checks] = await Promise.all([
+        invoke<Record<string, string>>("privacy_summary"),
+        invoke<{ label: string; ready: boolean }[]>("readiness_checklist"),
+      ]);
+      return {
+        privacy: [
+          privacy.audio_storage,
+          privacy.transcription,
+          privacy.ai_processing,
+          privacy.library_sync,
+          privacy.ktalk_access,
+        ],
+        ready: checks.map((item) => [item.label, item.ready]),
+      };
+    },
     appInfo: () => invoke<AppInfo>("app_info"),
     setAutostart: (enabled) => invoke<boolean>("set_autostart", { enabled }),
     openLogs: () => invoke("open_logs_folder"),
@@ -102,16 +152,12 @@ export function nativeBridge(): Bridge {
     checkUpdates: () => invoke<UpdateCheck>("check_updates"),
     installUpdate: () => invoke<string>("install_update"),
     async load() {
-      const rows = await invoke<{ id: string; status: string }[]>(
-        "list_meetings",
-        { query: "", folder: null },
-      );
-      const meetings: Meeting[] = [];
-      for (const row of rows) {
-        const m = await get(row.id);
-        m.unfinished = row.status === "unfinished";
-        meetings.push(m);
-      }
+      const entries = await invoke<Detail[]>("list_meeting_entries");
+      const meetings: Meeting[] = entries.map((entry) => {
+        const m = meeting(entry);
+        m.unfinished = entry.status === "unfinished";
+        return m;
+      });
       const folders = await invoke<string[]>("list_folders");
       const prefs = await invoke<
         Preferences & { providers: string[]; hybrid: boolean }
@@ -120,13 +166,10 @@ export function nativeBridge(): Bridge {
       const stored = JSON.parse(localStorage.getItem(preferenceKey) ?? "{}");
       if (!prefs.providers.includes(stored.provider)) delete stored.provider;
       provider = stored.provider;
-      const privacy = await invoke<Record<string, string>>("privacy_summary");
-      const checks = await invoke<{ label: string; ready: boolean }[]>(
-        "readiness_checklist",
-      );
       devices = (await invoke<Device[]>("list_audio_devices"))
         .filter((d) => d.channel === "mic")
         .sort((a, b) => Number(b.is_default) - Number(a.is_default));
+      const preferences = { ...prefs, ...stored };
       return {
         meetings,
         providers: prefs.providers,
@@ -138,16 +181,8 @@ export function nativeBridge(): Bridge {
             ...meetings.map((m) => m.folder).filter(Boolean),
           ]),
         ],
-        calendar: [],
-        preferences: { ...prefs, ...stored },
-        privacy: [
-          privacy.audio_storage,
-          privacy.transcription,
-          privacy.ai_processing,
-          privacy.library_sync,
-          privacy.ktalk_access,
-        ],
-        ready: checks.map((item) => [item.label, item.ready]),
+        calendar: preferences.calendar ? readCachedCalendar() : [],
+        preferences,
         microphones: devices.map((d) => d.name),
       };
     },
