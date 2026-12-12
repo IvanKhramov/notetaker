@@ -18,6 +18,10 @@ export interface Workspace {
   folder: string;
   current?: Meeting;
   recording?: Recording;
+  canBack: boolean;
+  canForward: boolean;
+  back: () => void;
+  forward: () => void;
   go: (p: Page, folder?: string) => void;
   open: (id: string, segment?: string) => void;
   showExample: () => void;
