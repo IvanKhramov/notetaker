@@ -3552,11 +3552,20 @@ fn take_urls(ctx: &egui::Context) -> Vec<String> {
 }
 fn open_url(url: String) {
     // The system opener may block for a moment; keep the frame responsive.
+    let is_os_settings = crate::permissions::SETTINGS_URLS.contains(&url.as_str());
     std::thread::spawn(move || {
         #[cfg(windows)]
-        let _ = notetaker_runtime::windows::open_url(&url);
+        let _ = if is_os_settings {
+            notetaker_runtime::windows::open_os_settings(&url)
+        } else {
+            notetaker_runtime::windows::open_url(&url)
+        };
         #[cfg(unix)]
-        let _ = notetaker_runtime::unix::open_url(&url);
+        let _ = if is_os_settings {
+            notetaker_runtime::unix::open_os_settings(&url)
+        } else {
+            notetaker_runtime::unix::open_url(&url)
+        };
     });
 }
 fn next_state_wake(state: &AppState, now: Instant) -> Option<Duration> {
