@@ -1,11 +1,11 @@
 [package]
 name = "notetaker-desktop"
-version = "0.41.0"
+version = "0.42.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
 
-# Standalone until the platform build jobs have WebView prerequisites.
+# Standalone until the Linux packaging job has WebKitGTK prerequisites.
 [workspace]
 resolver = "3"
 
@@ -23,14 +23,16 @@ notetaker-capture = { path = "../capture" }
 notetaker-core = { path = "../core" }
 notetaker-llm = { path = "../llm" }
 notetaker-pipeline = { path = "../pipeline" }
+notetaker-runtime = { path = "../runtime", features = ["distribution"] }
 notetaker-service = { path = "../service" }
 ogg = "0.9"
-open = "5"
 opus-rs = "=0.1.40"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
+tempfile = "3"
+toml = "1"
 uuid = { version = "1", features = ["serde"] }
 
-[dev-dependencies]
-tempfile = "3"
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }

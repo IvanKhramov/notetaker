@@ -4,6 +4,7 @@ param(
     [string]$Version,
     [string]$BinaryDir = 'target/release',
     [string]$OutputDir = 'target/package',
+    [string]$GuiBinary = 'crates/desktop-tauri/target/release/notetaker-desktop.exe',
     [string]$GpuBinary = 'target/cuda-worker/release/notetaker-asr.exe'
 )
 $ErrorActionPreference = 'Stop'
@@ -29,7 +30,14 @@ try {
     if ($LASTEXITCODE -ne 0 -or -not $dumpbin) { throw 'dumpbin is required to verify static CRT linkage' }
     $mlDll = '^(?:onnxruntime.*|DirectML|sherpa-onnx.*|cu(?:dart|blas|fft|dnn).*|nvrtc.*)\.dll$'
     foreach ($exe in 'notetaker-app.exe', 'notetaker.exe', 'notetaker-asr.exe', 'notetaker-embed.exe', 'notetaker-asr-gpu.exe') {
-        $source = if ($exe -eq 'notetaker-asr-gpu.exe') { $GpuBinary } else { Join-Path $BinaryDir $exe }
+        $source = if ($exe -eq 'notetaker-asr-gpu.exe') {
+            $GpuBinary
+        } elseif ($exe -eq 'notetaker-app.exe') {
+            $GuiBinary
+        } else {
+            Join-Path $BinaryDir $exe
+        }
+        if (-not (Test-Path $source)) { throw "Missing binary for $exe at $source" }
         $dependencies = & $dumpbin /nologo /dependents $source 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $exe" }
         if ($dependencies -match '(?im)^\s*(?:vcruntime[^\s]*|msvcp[^\s]*|ucrtbase|api-ms-win-crt-[^\s]*)\.dll\s*$') {

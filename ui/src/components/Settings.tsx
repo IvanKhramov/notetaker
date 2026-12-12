@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { Check, Circle, Volume2 } from "lucide-react";
+import type { AppInfo } from "../api/bridge";
 import { useWorkspace } from "../context";
 import { providers } from "../model";
 import { Choices, Modal, Meter } from "./Common";
@@ -7,11 +8,19 @@ import { Choices, Modal, Meter } from "./Common";
 export function Settings({
   start,
   saved,
+  appInfo,
+  checkingUpdates,
+  onCheckUpdates,
+  onToggleAutostart,
 }: {
   start: () => void;
   saved: string;
+  appInfo?: AppInfo;
+  checkingUpdates?: boolean;
+  onCheckUpdates?: () => void;
+  onToggleAutostart?: (enabled: boolean) => void;
 }) {
-  const { library, settings } = useWorkspace();
+  const { api, library, settings, error } = useWorkspace();
   const p = library.preferences;
   const [group, set] = useState("Основные");
   const [view, browse] = useState(p.provider);
@@ -44,9 +53,41 @@ export function Settings({
               onChange={(e) => settings({ name: e.target.value })}
             />
           </label>
-          <button className="item" onClick={start}>
-            Быстрый старт
-          </button>
+          {appInfo?.can_autostart && onToggleAutostart && (
+            <label className="item">
+              <input
+                checked={appInfo.autostart}
+                onChange={(e) => onToggleAutostart(e.target.checked)}
+                type="checkbox"
+              />
+              Запускать при входе в систему
+            </label>
+          )}
+          <div className="line wrap">
+            <button className="item" onClick={start}>
+              Быстрый старт
+            </button>
+            {onCheckUpdates && (
+              <button
+                className="item"
+                disabled={checkingUpdates}
+                onClick={onCheckUpdates}
+              >
+                {checkingUpdates ? "Проверяю…" : "Проверить обновления"}
+              </button>
+            )}
+            {api.openLogs && (
+              <button
+                className="item"
+                onClick={() => void api.openLogs?.().catch(error)}
+              >
+                Открыть папку логов
+              </button>
+            )}
+          </div>
+          {appInfo?.version && (
+            <p className="muted">Версия notetaker {appInfo.version}</p>
+          )}
         </>
       ) : group === "Подключения" ? (
         <>

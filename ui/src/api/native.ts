@@ -1,5 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import type { Bridge } from "./bridge";
+import type { AppInfo, Bridge, UpdateCheck } from "./bridge";
 import { day, type Meeting, type Preferences } from "../model";
 
 interface Detail {
@@ -95,6 +95,12 @@ export function nativeBridge(): Bridge {
     },
     cancelRehearsal: () => invoke("cancel_rehearsal"),
     calendar: () => invoke("calendar_events"),
+    appInfo: () => invoke<AppInfo>("app_info"),
+    setAutostart: (enabled) => invoke<boolean>("set_autostart", { enabled }),
+    openLogs: () => invoke("open_logs_folder"),
+    openUrl: (url) => invoke("open_external_url", { url }),
+    checkUpdates: () => invoke<UpdateCheck>("check_updates"),
+    installUpdate: () => invoke<string>("install_update"),
     async load() {
       const rows = await invoke<{ id: string; status: string }[]>(
         "list_meetings",
@@ -203,6 +209,11 @@ export function nativeBridge(): Bridge {
           onboarded: p.onboarded,
         }),
       );
+      await invoke("save_preferences", {
+        name: p.name,
+        dark: p.dark,
+        onboarded: p.onboarded,
+      });
     },
     async folder(name) {
       await invoke("create_folder", { name });

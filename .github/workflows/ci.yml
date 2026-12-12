@@ -52,9 +52,33 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked --workspace
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Build UI bundle
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        with:
+          prefix-key: tauri-v2
+          workspaces: crates/desktop-tauri -> target
+      - name: Check Tauri desktop shell
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        run: |
+          cargo clippy --manifest-path crates/desktop-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path crates/desktop-tauri/Cargo.toml
       - name: Build Windows applications
         if: runner.os == 'Windows'
-        run: cargo build --locked --release -p notetaker-cli -p notetaker-asr-worker -p notetaker-embed-worker -p notetaker-app -j 2
+        run: |
+          cargo build --locked --release -p notetaker-cli -p notetaker-asr-worker -p notetaker-embed-worker -j 2
+          cargo build --manifest-path crates/desktop-tauri/Cargo.toml --release --features custom-protocol -j 2
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: runner.os == 'Windows'
         with:
@@ -133,7 +157,9 @@ jobs:
         if: runner.os == 'macOS'
         env:
           MACOSX_DEPLOYMENT_TARGET: '14.4'
-        run: cargo build --locked --release --target aarch64-apple-darwin -p notetaker-app -p notetaker-cli -p notetaker-asr-worker -p notetaker-embed-worker -j 2
+        run: |
+          cargo build --locked --release --target aarch64-apple-darwin -p notetaker-cli -p notetaker-asr-worker -p notetaker-embed-worker -j 2
+          cargo build --manifest-path crates/desktop-tauri/Cargo.toml --release --features custom-protocol --target aarch64-apple-darwin -j 2
       - name: Smoke-test macOS bundle, signature and DMG
         if: runner.os == 'macOS'
         run: ./scripts/package-macos.sh --skip-build
@@ -178,41 +204,3 @@ jobs:
       - name: Run UI tests
         working-directory: ui
         run: npm test
-
-  desktop-tauri:
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-15]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-      - name: Build UI bundle
-        working-directory: ui
-        run: |
-          npm ci
-          npm run build
-      - name: Install the pinned Rust toolchain
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          prefix-key: tauri-v1
-          workspaces: crates/desktop-tauri -> target
-      - name: Check Tauri desktop shell with Clippy
-        run: cargo clippy --manifest-path crates/desktop-tauri/Cargo.toml --all-targets -- -D warnings
-      - name: Build Tauri desktop shell
-        run: cargo build --manifest-path crates/desktop-tauri/Cargo.toml --release --features custom-protocol -j 2
-      - name: Upload Tauri desktop binary
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: notetaker-desktop-tauri-${{ runner.os }}
-          path: |
-            crates/desktop-tauri/target/release/notetaker-desktop
-            crates/desktop-tauri/target/release/notetaker-desktop.exe
-          if-no-files-found: error
