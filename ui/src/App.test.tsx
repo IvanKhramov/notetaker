@@ -320,4 +320,21 @@ describe("Обзор и запись", () => {
     shortcut("\\");
     expect(screen.queryByRole("navigation")).toBeNull();
   });
+  it("поддерживает кнопки Назад/Вперёд, боковые кнопки мыши и Alt+стрелки", async () => {
+    await start();
+    fireEvent.click(screen.getByText("Ретроспектива"));
+    await screen.findByLabelText("Название встречи");
+    click("Назад");
+    await screen.findByText("Встречи", { selector: "h1" });
+    click("Вперёд по истории");
+    await screen.findByLabelText("Название встречи");
+    fireEvent.mouseUp(window, { button: 3 });
+    await screen.findByText("Встречи", { selector: "h1" });
+    fireEvent.mouseUp(window, { button: 4 });
+    await screen.findByLabelText("Название встречи");
+    fireEvent.keyDown(window, { key: "ArrowLeft", altKey: true });
+    await screen.findByText("Встречи", { selector: "h1" });
+    fireEvent.keyDown(window, { key: "ArrowRight", altKey: true });
+    await screen.findByLabelText("Название встречи");
+  });
 });

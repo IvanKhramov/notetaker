@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  ArrowLeft,
+  ArrowRight,
   ChevronDown,
   Ellipsis,
   PanelRight,
@@ -74,8 +76,21 @@ const modes = [
   "Править конспект",
 ];
 export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
-  const { api, library, save, person, copy, trash, merge, recording } =
-    useWorkspace();
+  const {
+    api,
+    library,
+    save,
+    person,
+    copy,
+    trash,
+    merge,
+    recording,
+    canBack,
+    canForward,
+    back,
+    forward,
+    go,
+  } = useWorkspace();
   const [mode, setMode] = useState(m.summary ? 0 : 1);
   const [menu, setMenu] = useState("");
   const [target, setTarget] = useState(segment);
@@ -117,6 +132,30 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
       <div className="document">
         <header>
           <div className="line wrap actions">
+            <button
+              title={
+                navigator.platform.includes("Mac")
+                  ? "Назад (⌘[)"
+                  : "Назад (Alt+←)"
+              }
+              onClick={() => (canBack ? back() : go("Встречи", m.folder))}
+            >
+              <ArrowLeft />
+              Назад
+            </button>
+            {canForward && (
+              <button
+                aria-label="Вперёд"
+                title={
+                  navigator.platform.includes("Mac")
+                    ? "Вперёд (⌘])"
+                    : "Вперёд (Alt+→)"
+                }
+                onClick={forward}
+              >
+                <ArrowRight />
+              </button>
+            )}
             <Choices
               label="Папка встречи"
               options={["", ...library.folders]}

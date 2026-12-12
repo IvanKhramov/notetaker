@@ -46,13 +46,41 @@ export function App({ backend }: { backend?: Bridge }) {
   );
 }
 
+type Route = {
+  page: Page;
+  folder: string;
+  id: string;
+  segment?: string;
+  name: string;
+};
+
+function sameRoute(a: Route, b: Route) {
+  return (
+    a.page === b.page &&
+    a.folder === b.folder &&
+    a.id === b.id &&
+    a.segment === b.segment &&
+    a.name === b.name
+  );
+}
+
 function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   const [library, set] = useState(initial);
-  const [page, navigate] = useState<Page>("Встречи");
-  const [folder, setFolder] = useState("");
-  const [name, selectPerson] = useState("");
-  const [id, select] = useState("");
-  const [segment, anchor] = useState<string>();
+  const initialRoute: Route = { page: "Встречи", folder: "", id: "", name: "" };
+  const [nav, setNav] = useState<{ entries: Route[]; index: number }>({
+    entries: [initialRoute],
+    index: 0,
+  });
+  const navRef = useRef(nav);
+  const navId = useRef(
+    typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID()
+      : String(Math.random()),
+  );
+  const route = nav.entries[nav.index];
+  const { page, folder, id, segment, name } = route;
+  const canBack = nav.index > 0;
+  const canForward = nav.index < nav.entries.length - 1;
   const [brief, prepare] = useState<Appointment>();
   const [conflict, merge] = useState<Meeting>();
   const [onboarding, welcome] = useState(!initial.preferences.onboarded);
@@ -88,17 +116,87 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   function error(e: unknown) {
     notify(String(e));
   }
-  function go(p: Page, f = "") {
-    navigate(p);
-    setFolder(f);
-    select("");
-    anchor(undefined);
-    selectPerson("");
+  function visit(next: Route) {
+    const cur = navRef.current;
+    if (sameRoute(cur.entries[cur.index], next)) return;
+    const entries = [...cur.entries.slice(0, cur.index + 1), next];
+    const index = entries.length - 1;
+    navRef.current = { entries, index };
+    setNav(navRef.current);
+    try {
+      window.history.pushState({ navId: navId.current, idx: index }, "");
+    } catch {
+      // Non-history environments keep using the in-memory stack.
+    }
   }
-  function open(id: string, s?: string) {
-    select(id);
-    anchor(s);
-    navigate("Встреча");
+  function step(delta: -1 | 1) {
+    const cur = navRef.current;
+    const index = cur.index + delta;
+    if (index < 0 || index >= cur.entries.length) return;
+    navRef.current = { ...cur, index };
+    setNav(navRef.current);
+    try {
+      window.history.go(delta);
+    } catch {
+      // Ignore if browser history is unavailable.
+    }
+  }
+  const back = () => step(-1);
+  const forward = () => step(1);
+  useEffect(() => {
+    try {
+      window.history.replaceState({ navId: navId.current, idx: 0 }, "");
+    } catch {
+      // Ignore if browser history is unavailable.
+    }
+    function onPopState(e: PopStateEvent) {
+      const state = e.state as { navId?: string; idx?: number } | null;
+      if (state?.navId !== navId.current || typeof state.idx !== "number") {
+        return;
+      }
+      const cur = navRef.current;
+      if (
+        state.idx >= 0 &&
+        state.idx < cur.entries.length &&
+        state.idx !== cur.index
+      ) {
+        navRef.current = { ...cur, index: state.idx };
+        setNav(navRef.current);
+      }
+    }
+    function onMouseDown(e: MouseEvent) {
+      if (e.button === 3 || e.button === 4) e.preventDefault();
+    }
+    function onMouseUp(e: MouseEvent) {
+      if (document.querySelector("dialog[open]")) return;
+      if (e.button === 3) {
+        e.preventDefault();
+        step(-1);
+      } else if (e.button === 4) {
+        e.preventDefault();
+        step(1);
+      }
+    }
+    window.addEventListener("popstate", onPopState);
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("mouseup", onMouseUp);
+    return () => {
+      window.removeEventListener("popstate", onPopState);
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+  }, []);
+  function go(p: Page, f = "") {
+    visit({ page: p, folder: f, id: "", name: "" });
+  }
+  function open(meetingId: string, s?: string) {
+    visit({
+      page: "Встреча",
+      folder: navRef.current.entries[navRef.current.index].folder,
+      id: meetingId,
+      segment: s,
+      name: "",
+    });
   }
   function showExample() {
     if (!api.example) {
@@ -116,9 +214,8 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
       })
       .catch(error);
   }
-  function person(name: string) {
-    go("Люди");
-    selectPerson(name);
+  function person(personName: string) {
+    visit({ page: "Люди", folder: "", id: "", name: personName });
   }
   function enqueue(work: () => Promise<void>) {
     status("Сохранение…");
@@ -286,7 +383,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     });
   }
   function send(question: string) {
-    navigate("Чат");
+    visit({ ...navRef.current.entries[navRef.current.index], page: "Чат" });
     const selected = current
       ? [current]
       : library.meetings.filter((m) => !folder || m.folder === folder);
@@ -412,6 +509,41 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
       if (document.querySelector("dialog[open]")) return;
+      if (e.key === "BrowserBack") {
+        e.preventDefault();
+        step(-1);
+        return;
+      }
+      if (e.key === "BrowserForward") {
+        e.preventDefault();
+        step(1);
+        return;
+      }
+      const isMac = navigator.platform.includes("Mac");
+      if (!isMac && e.altKey && !e.ctrlKey && !e.metaKey) {
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          step(-1);
+          return;
+        }
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          step(1);
+          return;
+        }
+      }
+      if (isMac && e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (e.key === "[") {
+          e.preventDefault();
+          step(-1);
+          return;
+        }
+        if (e.key === "]") {
+          e.preventDefault();
+          step(1);
+          return;
+        }
+      }
       if (e.key === "Escape") {
         if (toast) message(undefined);
         else if (page === "Поиск") go("Встречи", folder);
@@ -427,7 +559,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
           go("Поиск", folder);
           break;
         case "j":
-          navigate("Чат");
+          visit({ ...navRef.current.entries[navRef.current.index], page: "Чат" });
           input.current?.focus();
           break;
         case ",":
@@ -512,6 +644,10 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         folder,
         current,
         recording,
+        canBack,
+        canForward,
+        back,
+        forward,
         go,
         open,
         showExample,
@@ -546,9 +682,12 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         <main>
           <div className="view" key={page + folder + id}>
             {(page === "Встречи" || page === "Поиск") && <LibraryView />}
-            {page === "Встреча" && current && (
-              <MeetingView m={current} segment={segment} />
-            )}
+            {page === "Встреча" &&
+              (current ? (
+                <MeetingView m={current} segment={segment} />
+              ) : (
+                <LibraryView />
+              ))}
             {page === "Задачи" && <Tasks />}
             {page === "Люди" && <People name={name} />}
             {page === "Серии" && <Series />}

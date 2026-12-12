@@ -120,7 +120,7 @@ impl AsrConfig {
         )
     }
 
-    /// The caller supplies process flags (CREATE_NO_WINDOW in the desktop app).
+    /// `AsrClient` / `notetaker_runtime::process::spawn` enforces CREATE_NO_WINDOW on Windows.
     /// The GPU worker must acknowledge CUDA after model load.
     pub fn start_client(
         &self,
@@ -342,9 +342,14 @@ impl Asr for WorkerAsr {
     }
     fn start(&mut self) -> Result<()> {
         self.client.take(); // Reap the old process before spawning another.
-        let (client, notice) = self
-            .config
-            .start_client_cancellable(|path| Command::new(path), self.cancel.clone())?;
+        let (client, notice) = self.config.start_client_cancellable(
+            |path| {
+                let mut command = Command::new(path);
+                notetaker_runtime::process::hide_window(&mut command);
+                command
+            },
+            self.cancel.clone(),
+        )?;
         self.notice = notice;
         self.client = Some(client);
         Ok(())

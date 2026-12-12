@@ -1,5 +1,7 @@
 import { useState } from "react";
 import {
+  ArrowLeft,
+  ArrowRight,
   AudioLines,
   MessageCircle,
   NotebookText,
@@ -30,8 +32,19 @@ const icons = {
 };
 
 export function Sidebar({ collapse }: { collapse: () => void }) {
-  const { tasks, folder, page, go, library, settings, addFolder } =
-    useWorkspace();
+  const {
+    tasks,
+    folder,
+    page,
+    go,
+    library,
+    settings,
+    addFolder,
+    canBack,
+    canForward,
+    back,
+    forward,
+  } = useWorkspace();
   const [visible, show] = useState(true),
     [adding, add] = useState(false);
   function nav(p: Exclude<Page, "Поиск" | "Встреча">) {
@@ -57,6 +70,30 @@ export function Sidebar({ collapse }: { collapse: () => void }) {
       <div className="line brand">
         <AudioLines className="green" />
         <strong className="grow">Notetaker</strong>
+        <button
+          aria-label="Назад по истории"
+          title={
+            navigator.platform.includes("Mac")
+              ? "Назад (⌘[)"
+              : "Назад (Alt+←)"
+          }
+          disabled={!canBack}
+          onClick={back}
+        >
+          <ArrowLeft />
+        </button>
+        <button
+          aria-label="Вперёд по истории"
+          title={
+            navigator.platform.includes("Mac")
+              ? "Вперёд (⌘])"
+              : "Вперёд (Alt+→)"
+          }
+          disabled={!canForward}
+          onClick={forward}
+        >
+          <ArrowRight />
+        </button>
         <button aria-label="Скрыть меню" onClick={collapse}>
           <PanelLeft />
         </button>
