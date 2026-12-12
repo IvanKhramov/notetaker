@@ -52,6 +52,38 @@ pub const KNOWN_APPS: &[(&str, &str, bool)] = &[
     ("firefox", "Firefox", true),
     #[cfg(target_os = "macos")]
     ("Yandex", "Yandex Browser", true),
+    #[cfg(target_os = "macos")]
+    ("Kontur.Talk", "Контур.Толк", false),
+    #[cfg(target_os = "macos")]
+    ("ktalk", "Контур.Толк", false),
+    #[cfg(target_os = "macos")]
+    ("Yandex Telemost", "Телемост", false),
+    #[cfg(target_os = "macos")]
+    ("Telemost", "Телемост", false),
+    #[cfg(target_os = "macos")]
+    ("Webex", "Webex", false),
+    #[cfg(target_os = "macos")]
+    ("WhatsApp", "WhatsApp", false),
+    #[cfg(target_os = "macos")]
+    ("Skype", "Skype", false),
+    #[cfg(target_os = "macos")]
+    ("SaluteJazz", "SaluteJazz", false),
+    #[cfg(target_os = "macos")]
+    ("MTS Link", "МТС Линк", false),
+    #[cfg(target_os = "macos")]
+    ("MTSLink", "МТС Линк", false),
+    #[cfg(target_os = "macos")]
+    ("VK Calls", "VK Звонки", false),
+    #[cfg(target_os = "macos")]
+    ("VKCalls", "VK Звонки", false),
+    #[cfg(target_os = "macos")]
+    ("Arc", "Arc", true),
+    #[cfg(target_os = "macos")]
+    ("Brave Browser", "Brave", true),
+    #[cfg(target_os = "macos")]
+    ("Opera", "Opera", true),
+    #[cfg(target_os = "macos")]
+    ("Vivaldi", "Vivaldi", true),
     // Best-effort desktop names; confirm in Task Manager > Details.
     ("Telemost.exe", "Телемост", false),
     ("YandexTelemost.exe", "Телемост", false),
@@ -72,6 +104,18 @@ pub const KNOWN_APPS: &[(&str, &str, bool)] = &[
     ("msedge.exe", "Edge", true),
     ("firefox.exe", "Firefox", true),
     ("browser.exe", "Yandex Browser", true),
+    ("Yandex Telemost.exe", "Телемост", false),
+    ("WhatsApp.exe", "WhatsApp", false),
+    ("Skype.exe", "Skype", false),
+    ("SaluteJazz.exe", "SaluteJazz", false),
+    ("MTS Link.exe", "МТС Линк", false),
+    ("MTSLink.exe", "МТС Линк", false),
+    ("VK Calls.exe", "VK Звонки", false),
+    ("VKCalls.exe", "VK Звонки", false),
+    ("Arc.exe", "Arc", true),
+    ("brave.exe", "Brave", true),
+    ("Opera.exe", "Opera", true),
+    ("Vivaldi.exe", "Vivaldi", true),
 ];
 
 #[derive(Clone, Debug)]
@@ -179,6 +223,19 @@ fn denied_exe(exe: &str) -> bool {
         "notetaker.exe",
         "notetaker-app.exe",
         "notetaker-asr-worker.exe",
+        "notetaker-asr.exe",
+        "notetaker-asr-gpu.exe",
+        "notetaker-asr-gpu",
+        "OBS",
+        "obs.exe",
+        "obs32.exe",
+        "obs64.exe",
+        "Audacity",
+        "Audacity.exe",
+        "VoiceMemos",
+        "VoiceMemos.exe",
+        "Krisp",
+        "Krisp.exe",
         "SoundRecorder.exe",
         "SoundRec.exe",
         "VoiceRecorder.exe",
@@ -454,5 +511,29 @@ impl<P: SnapshotProvider> CallDetector<P> {
 
     pub fn take_warnings(&mut self) -> Vec<String> {
         std::mem::take(&mut self.warnings)
+    }
+}
+
+#[cfg(test)]
+mod app_tests {
+    #[test]
+    fn excludes_recorders_and_recognizes_browsers() {
+        for exe in [
+            "notetaker-asr.exe",
+            "notetaker-asr-gpu.exe",
+            "OBS64.exe",
+            "audacity",
+            "VoiceMemos",
+            "Krisp.exe",
+        ] {
+            assert!(super::denied_exe(exe));
+        }
+        for exe in ["arc.exe", "brave.exe", "opera.exe", "vivaldi.exe"] {
+            assert!(
+                super::KNOWN_APPS
+                    .iter()
+                    .any(|(app, _, browser)| *browser && app.eq_ignore_ascii_case(exe))
+            );
+        }
     }
 }

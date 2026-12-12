@@ -35,6 +35,7 @@ pub fn download() -> Result<()> {
     }
     for (source, name, size, sha) in FILES {
         let partial = root.join(format!(".e5-{name}.part"));
+        let preexisting = partial.try_exists()?;
         model_download::download(
             &format!("{ROOT}/{source}"),
             &partial,
@@ -60,22 +61,15 @@ pub fn download() -> Result<()> {
             anyhow::bail!("Не совпал SHA-256 или размер {name}");
         }
         drop(file);
-        fs::copy(&partial, staging.join(name))?;
-        fs::OpenOptions::new()
-            .write(true)
-            .open(staging.join(name))?
-            .sync_all()?;
+        model_download::stage_verified(&partial, &staging.join(name), preexisting)?;
         eprintln!("NOTETAKER_MODEL_INSTALLED {name}");
     }
     let dest = notetaker_core::embedding::model_dir()?;
-    fs::create_dir_all(&dest)?;
-    for (_, name, _, _) in FILES {
-        fs::rename(staging.join(name), dest.join(name)).context("Не удалось установить модель")?;
-    }
-    fs::remove_dir_all(staging)?;
+    check_directory(&staging)?;
     for (_, name, _, _) in FILES {
         fs::remove_file(root.join(format!(".e5-{name}.part")))?;
     }
+    model_download::install(&staging, &dest).context("Не удалось установить модель")?;
     eprintln!("Поиск по смыслу: модель установлена");
     Ok(())
 }

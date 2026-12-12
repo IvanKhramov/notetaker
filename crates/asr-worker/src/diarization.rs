@@ -18,8 +18,10 @@ pub(crate) mod clustering;
 /// Keep the upstream ERes2Net default; raising it globally can merge real voices.
 const CLUSTER_DISTANCE: f32 = 0.5;
 
-fn waveform(path: &Path) -> Result<Vec<f32>> {
-    let mut wav = hound::WavReader::open(path)?;
+type Wav = hound::WavReader<std::io::BufReader<std::fs::File>>;
+
+fn open_wav(path: &Path) -> Result<Wav> {
+    let wav = hound::WavReader::open(path)?;
     let spec = wav.spec();
     ensure!(
         spec.channels == 1 && spec.sample_rate == 16000,
@@ -29,10 +31,26 @@ fn waveform(path: &Path) -> Result<Vec<f32>> {
         wav.duration() <= i32::MAX as u32,
         "recording too long for sherpa"
     );
+    Ok(wav)
+}
+
+fn waveform(path: &Path) -> Result<Vec<f32>> {
+    let mut wav = open_wav(path)?;
+    let len = wav.duration() as usize;
+    read_samples(&mut wav, 0..len)
+}
+
+fn read_samples(wav: &mut Wav, range: std::ops::Range<usize>) -> Result<Vec<f32>> {
+    wav.seek(range.start as u32)?;
+    let spec = wav.spec();
     let samples: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
-        (hound::SampleFormat::Float, 32) => wav.samples::<f32>().collect::<Result<_, _>>()?,
+        (hound::SampleFormat::Float, 32) => wav
+            .samples::<f32>()
+            .take(range.len())
+            .collect::<Result<_, _>>()?,
         (hound::SampleFormat::Int, 16) => wav
             .samples::<i16>()
+            .take(range.len())
             .map(|v| v.map(|s| f32::from(s) / 32768.0))
             .collect::<Result<_, _>>()?,
         _ => anyhow::bail!("expected f32 or i16 PCM WAV"),
@@ -72,6 +90,20 @@ fn mean_embedding(
     samples: &[f32],
     ranges: &[TimeRange],
 ) -> Result<Vec<f32>> {
+    mean_from_ranges(
+        extractor,
+        samples.len(),
+        ranges,
+        |range| Ok(&samples[range]),
+    )
+}
+
+fn mean_from_ranges<S: AsRef<[f32]>>(
+    extractor: &SpeakerEmbeddingExtractor,
+    len: usize,
+    ranges: &[TimeRange],
+    mut read: impl FnMut(std::ops::Range<usize>) -> Result<S>,
+) -> Result<Vec<f32>> {
     let mut sum = vec![0.0; extractor.dim() as usize];
     let mut count = 0;
     for range in ranges
@@ -79,8 +111,8 @@ fn mean_embedding(
         .filter(|r| r.end_ms.saturating_sub(r.start_ms) >= 1000)
         .take(8)
     {
-        let start = range.start_ms.saturating_mul(16).min(samples.len() as u64) as usize;
-        let end = range.end_ms.saturating_mul(16).min(samples.len() as u64) as usize;
+        let start = range.start_ms.saturating_mul(16).min(len as u64) as usize;
+        let end = range.end_ms.saturating_mul(16).min(len as u64) as usize;
         if end.saturating_sub(start) < 16000 {
             continue;
         }
@@ -88,7 +120,7 @@ fn mean_embedding(
         let stream = extractor
             .create_stream()
             .context("create embedding stream")?;
-        stream.accept_waveform(16000, &samples[start..end]);
+        stream.accept_waveform(16000, read(start..end)?.as_ref());
         stream.input_finished();
         if !extractor.is_ready(&stream) {
             continue;
@@ -205,11 +237,23 @@ pub(crate) fn comparison_evidence(
     (evidence, fallback)
 }
 
-pub fn embed(path: &Path, ranges: &[TimeRange], threads: i32) -> Result<Vec<f32>> {
-    let samples = waveform(path)?;
-    let extractor = SpeakerEmbeddingExtractor::create(&extractor_config(threads)?)
-        .context("load embedding extractor")?;
-    mean_embedding(&extractor, &samples, ranges)
+pub fn embed(
+    path: &Path,
+    ranges: &[TimeRange],
+    threads: i32,
+    cache: &mut Option<SpeakerEmbeddingExtractor>,
+) -> Result<Vec<f32>> {
+    let mut wav = open_wav(path)?;
+    let extractor = match cache {
+        Some(extractor) => extractor,
+        None => cache.insert(
+            SpeakerEmbeddingExtractor::create(&extractor_config(threads)?)
+                .context("load embedding extractor")?,
+        ),
+    };
+    mean_from_ranges(extractor, wav.duration() as usize, ranges, |range| {
+        read_samples(&mut wav, range)
+    })
 }
 
 pub fn diarize(
@@ -315,6 +359,29 @@ pub(crate) fn refine(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wav_ranges_seek_without_decoding_other_samples() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut out = hound::WavWriter::create(
+            file.path(),
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 16000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for value in [f32::NAN, 0.25, 0.5, -0.25, f32::NAN] {
+            out.write_sample(value).unwrap();
+        }
+        out.finalize().unwrap();
+        let mut wav = open_wav(file.path()).unwrap();
+        assert_eq!(read_samples(&mut wav, 2..4).unwrap(), [0.5, -0.25]);
+        assert_eq!(read_samples(&mut wav, 1..2).unwrap(), [0.25]);
+        assert!(waveform(file.path()).is_err());
+    }
 
     #[test]
     fn clean_parts_survive_brief_nested_and_adjacent_overlaps() {

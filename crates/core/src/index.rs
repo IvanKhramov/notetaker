@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -58,44 +58,12 @@ impl Library {
     /// FTS operators are treated as separators; user text never becomes FTS syntax.
     /// Call a reindex method first to synchronize the disposable index with files.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
-        let query = query
+        let words: Vec<_> = query
             .split(|ch: char| !ch.is_alphanumeric())
             .filter(|word| !word.is_empty())
-            .map(|word| format!("\"{word}\"*"))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        if query.is_empty() || limit == 0 {
-            return Ok(Vec::new());
-        }
-        let connection = self.open_index()?;
-        let mut statement = connection.prepare(
-            "SELECT meeting_id, path, title, snippet(meetings, -1, '[', ']', ' … ', 24)
-             FROM meetings WHERE meetings MATCH ?1 ORDER BY rank, path LIMIT ?2",
-        )?;
-        let rows = statement.query_map(
-            params![query, i64::try_from(limit).unwrap_or(i64::MAX)],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                ))
-            },
-        )?;
-        rows.map(|row| {
-            let (id, path, title, snippet) = row?;
-            Ok(Hit {
-                meeting_id: Uuid::parse_str(&id)
-                    .map_err(|error| Error::InvalidIndex(error.to_string()))?,
-                path: PathBuf::from(path),
-                title,
-                snippet,
-                anchor: None,
-                chunks: Vec::new(),
-            })
-        })
-        .collect()
+            .map(str::to_lowercase)
+            .collect();
+        self.retrieve_query(&self.open_index()?, &words, " AND ", limit, None, false)
     }
 
     /// Natural-language retrieval with safe OR terms and weighted FTS5 BM25.
@@ -119,65 +87,114 @@ impl Library {
     ) -> Result<Vec<Hit>> {
         self.retrieve_query(
             &self.open_index()?,
-            retrieval_query(question),
-            limit,
-            filter,
+            &retrieval_query(question),
+            " OR ",
+            limit.min(100),
+            Some(filter),
+            false,
         )
     }
 
     pub(crate) fn retrieve_titles(&self, title: &str, limit: usize) -> Result<Vec<Hit>> {
-        let query = retrieval_query(title);
-        let query = if query.is_empty() {
-            query
-        } else {
-            format!("title : ({query})")
-        };
-        self.retrieve_query(&self.open_index()?, query, limit, &SearchFilter::default())
+        self.retrieve_query(
+            &self.open_index()?,
+            &retrieval_query(title),
+            " OR ",
+            limit.min(100),
+            Some(&SearchFilter::default()),
+            true,
+        )
     }
 
     pub(crate) fn retrieve_query(
         &self,
         connection: &Connection,
-        query: String,
+        words: &[String],
+        join: &str,
         limit: usize,
-        filter: &SearchFilter,
+        filter: Option<&SearchFilter>,
+        titles_only: bool,
     ) -> Result<Vec<Hit>> {
-        if query.is_empty() || limit == 0 {
+        if words.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let mut statement = connection.prepare(
-            "SELECT meeting_id, path, title, snippet(meetings, -1, '[', ']', ' … ', 48)
-             FROM meetings WHERE meetings MATCH ?1
-             ORDER BY bm25(meetings, 0, 0, 0, 5, 2, 2, 1), path",
-        )?;
-        let mut rows = statement.query([query])?;
         let mut hits = Vec::new();
-        while let Some(row) = rows.next()? {
-            let path = PathBuf::from(row.get::<_, String>(1)?);
-            // Index paths must still identify a direct child of this library.
-            if path.parent() != Some(self.root()) {
+        let mut seen = HashSet::new();
+        // Separate passes guarantee that a literal match outranks even a very
+        // frequent inflection. External-content FTS reads snippets from originals.
+        for (table, prefix) in [
+            ("meetings", false),
+            ("meeting_stems", false),
+            ("meetings", true),
+        ] {
+            if table == "meeting_stems" && !has_stems(connection)? {
                 continue;
             }
-            let meeting = Meeting { path: path.clone() };
-            if meeting.validate_source_paths().is_err() {
-                continue;
+            let mut query = words
+                .iter()
+                .map(|word| {
+                    let word = if table == "meeting_stems" {
+                        stem(word)
+                    } else {
+                        word.as_str()
+                    };
+                    let suffix = if prefix && word.chars().count() > 1 {
+                        "*"
+                    } else {
+                        ""
+                    };
+                    format!("\"{word}\"{suffix}")
+                })
+                .collect::<Vec<_>>()
+                .join(join);
+            if titles_only {
+                query = format!("title : ({query})");
             }
-            let Ok(meta) = meeting.read_meta() else {
-                continue;
-            };
-            if !filter.matches(&meta) {
-                continue;
-            }
-            hits.push(Hit {
-                meeting_id: meta.id,
-                path,
-                title: meta.title,
-                snippet: row.get(3)?,
-                anchor: None,
-                chunks: Vec::new(),
-            });
-            if hits.len() >= limit.min(100) {
-                break;
+            let mut statement = connection.prepare(&format!(
+                "SELECT meeting_id, path, title, snippet({table}, -1, '[', ']', ' … ', 48)
+                 FROM {table} WHERE {table} MATCH ?1
+                 ORDER BY bm25({table}, 0, 0, 0, 5, 2, 2, 1), path"
+            ))?;
+            let mut rows = statement.query([query])?;
+            while let Some(row) = rows.next()? {
+                let path = PathBuf::from(row.get::<_, String>(1)?);
+                if !seen.insert(path.clone()) {
+                    continue;
+                }
+                let (meeting_id, title) = if let Some(filter) = filter {
+                    // Index paths must still identify a direct child of this library.
+                    if path.parent() != Some(self.root()) {
+                        continue;
+                    }
+                    let meeting = Meeting { path: path.clone() };
+                    if meeting.validate_source_paths().is_err() {
+                        continue;
+                    }
+                    let Ok(meta) = meeting.read_meta() else {
+                        continue;
+                    };
+                    if !filter.matches(&meta) {
+                        continue;
+                    }
+                    (meta.id, meta.title)
+                } else {
+                    let id: String = row.get(0)?;
+                    (
+                        Uuid::parse_str(&id).map_err(|e| Error::InvalidIndex(e.to_string()))?,
+                        row.get(2)?,
+                    )
+                };
+                hits.push(Hit {
+                    meeting_id,
+                    path,
+                    title,
+                    snippet: row.get(3)?,
+                    anchor: None,
+                    chunks: Vec::new(),
+                });
+                if hits.len() >= limit {
+                    return Ok(hits);
+                }
             }
         }
         Ok(hits)
@@ -291,6 +308,9 @@ impl Library {
 
     fn reindex(&self, full: bool) -> Result<()> {
         let mut connection = self.open_index()?;
+        // Add the auxiliary index only on synchronization. Opening a v4 index
+        // for reading remains schema-preserving and needs no vector rebuild.
+        let full = full || !has_stems(&connection)?;
         let mut existing: HashMap<String, String> = {
             let mut statement = connection.prepare("SELECT path, stamp FROM meetings")?;
             statement
@@ -324,14 +344,17 @@ impl Library {
                     task.meeting_title = meta.title.clone();
                     tasks.push((task.line as i64, serde_json::to_string(&task)?));
                 }
+                let transcript = transcript.named_text();
                 Ok(Some(IndexUpdate {
                     path: path.to_owned(),
                     stamp,
                     id: meta.id.to_string(),
+                    stems: [&meta.title, &notes, &enhanced, &transcript]
+                        .map(|text| stem_text(text)),
                     title: meta.title,
                     notes,
                     enhanced,
-                    transcript: transcript.named_text(),
+                    transcript,
                     people,
                     tasks,
                 }))
@@ -356,11 +379,30 @@ impl Library {
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if full {
             transaction.execute_batch(
-                "DELETE FROM meetings; DELETE FROM tasks; DELETE FROM people_sources;",
+                "CREATE VIRTUAL TABLE IF NOT EXISTS meeting_stems USING fts5(
+                    meeting_id UNINDEXED, path UNINDEXED, stamp UNINDEXED,
+                    title, notes, enhanced, transcript, content='meetings',
+                    tokenize = 'unicode61 remove_diacritics 2'
+                 );
+                 INSERT INTO meeting_stems(meeting_stems) VALUES('delete-all');
+                 DELETE FROM meetings; DELETE FROM tasks; DELETE FROM people_sources;",
             )?;
         } else {
             // Include new paths too: a concurrent first pass may have inserted them.
             for path in existing.keys().chain(updates.iter().map(|u| &u.path)) {
+                // External-content FTS needs the old tokens to remove postings.
+                let mut old = transaction.prepare_cached(
+                    "SELECT rowid, title, notes, enhanced, transcript FROM meetings WHERE path=?1",
+                )?;
+                let mut rows = old.query([path])?;
+                while let Some(row) = rows.next()? {
+                    transaction.execute(
+                        "INSERT INTO meeting_stems(meeting_stems,rowid,title,notes,enhanced,transcript)
+                         VALUES('delete',?1,?2,?3,?4,?5)",
+                        params![row.get::<_, i64>(0)?, stem_text(&row.get::<_,String>(1)?),
+                            stem_text(&row.get::<_,String>(2)?), stem_text(&row.get::<_,String>(3)?),
+                            stem_text(&row.get::<_,String>(4)?)])?;
+                }
                 transaction.execute("DELETE FROM meetings WHERE path = ?1", [path])?;
                 transaction.execute("DELETE FROM tasks WHERE path = ?1", [path])?;
                 transaction.execute("DELETE FROM people_sources WHERE path = ?1", [path])?;
@@ -390,6 +432,17 @@ impl Library {
                     update.transcript
                 ],
             )?;
+            transaction.execute(
+                "INSERT INTO meeting_stems(rowid,title,notes,enhanced,transcript)
+                 VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    transaction.last_insert_rowid(),
+                    update.stems[0],
+                    update.stems[1],
+                    update.stems[2],
+                    update.stems[3]
+                ],
+            )?;
         }
         transaction.commit()?;
         Ok(())
@@ -397,6 +450,7 @@ impl Library {
 }
 
 struct IndexUpdate {
+    stems: [String; 4],
     path: String,
     stamp: String,
     id: String,
@@ -413,6 +467,16 @@ struct IndexUpdate {
 pub(crate) fn source_stamp(meeting: &Meeting, meta: &crate::MeetingMeta) -> Result<String> {
     let mut hash = Sha256::new();
     hash.update(serde_json::to_vec(meta)?);
+    content_stamp(meeting, hash)
+}
+
+pub(crate) fn semantic_stamp(meeting: &Meeting, meta: &crate::MeetingMeta) -> Result<String> {
+    let mut hash = Sha256::new();
+    hash.update(Sha256::digest(meta.title.as_bytes()));
+    content_stamp(meeting, hash)
+}
+
+fn content_stamp(meeting: &Meeting, mut hash: Sha256) -> Result<String> {
     for name in ["notes.md", "enhanced.md", "transcript.json"] {
         match fs::File::open(meeting.source_path(name)?) {
             Ok(mut file) => {
@@ -441,7 +505,7 @@ fn connect_index(path: &Path) -> Result<Connection> {
         let current: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if current != 4 {
             connection.execute_batch(
-            "DROP TABLE IF EXISTS meetings; DROP TABLE IF EXISTS tasks; DROP TABLE IF EXISTS people_sources; DROP TABLE IF EXISTS semantic_chunks; DROP TABLE IF EXISTS semantic_sources; PRAGMA user_version = 4;",
+            "DROP TABLE IF EXISTS meeting_stems; DROP TABLE IF EXISTS meetings; DROP TABLE IF EXISTS tasks; DROP TABLE IF EXISTS people_sources; DROP TABLE IF EXISTS semantic_chunks; DROP TABLE IF EXISTS semantic_sources; PRAGMA user_version = 4;",
         )?;
         }
     }
@@ -500,8 +564,84 @@ fn disposable_index_error(error: &Error) -> bool {
     }
 }
 
+fn has_stems(connection: &Connection) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='meeting_stems')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+// Keep exactly one token per original word for FTS5 snippet offsets.
+fn stem_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for part in text.split_inclusive(|c: char| !c.is_alphanumeric()) {
+        let (word, separator) = part.split_at(
+            part.find(|c: char| !c.is_alphanumeric())
+                .unwrap_or(part.len()),
+        );
+        out.push_str(stem(&word.to_lowercase()));
+        out.push_str(separator);
+    }
+    out
+}
+
+/// Conservative Snowball-style inflection rules. Only strip suffixes after
+/// the first vowel (Russian RV) and keep a minimum of three stem characters.
+fn stem(word: &str) -> &str {
+    if word.len() < 4 {
+        return word;
+    }
+    if word.bytes().all(|b| b.is_ascii_alphabetic()) {
+        for suffix in ["ingly", "edly", "ing", "ed", "es", "s"] {
+            if let Some(root) = word.strip_suffix(suffix)
+                && root.len() >= 3
+                && root.contains(['a', 'e', 'i', 'o', 'u', 'y'])
+            {
+                if suffix == "s" && ["ss", "us", "is"].iter().any(|s| word.ends_with(s)) {
+                    return word;
+                }
+                if suffix == "es"
+                    && !["ch", "sh", "ss", "x", "z"]
+                        .iter()
+                        .any(|end| root.ends_with(end))
+                {
+                    continue;
+                }
+                if matches!(suffix, "ing" | "ed" | "ingly" | "edly")
+                    && root.len() > 3
+                    && ["bb", "dd", "ff", "gg", "mm", "nn", "pp", "rr", "tt"]
+                        .iter()
+                        .any(|end| root.ends_with(end))
+                {
+                    return &root[..root.len() - 1];
+                }
+                return root;
+            }
+        }
+    } else if word.chars().all(|c| ('а'..='я').contains(&c) || c == 'ё') {
+        let Some(vowel) = word.find(|c: char| "аеиоуыэюяё".contains(c)) else {
+            return word;
+        };
+        for suffix in [
+            "иями", "ями", "ами", "его", "ого", "ему", "ому", "ыми", "ими", "иях", "ию", "ия",
+            "ии", "ие", "ей", "ой", "ий", "ый", "ая", "яя", "ое", "ее", "ую", "юю", "ые", "ых",
+            "их", "ов", "ев", "ам", "ям", "ах", "ях", "ом", "ем", "ою", "ею", "а", "я", "ы", "и",
+            "е", "у", "ю", "о", "ь", "й",
+        ] {
+            if let Some(root) = word.strip_suffix(suffix)
+                && root.len() > vowel
+                && root.chars().count() >= 3
+            {
+                return root;
+            }
+        }
+    }
+    word
+}
+
 /// Never interpolate FTS operators. A small bilingual stop list is enough for v0.6.
-pub(crate) fn retrieval_query(question: &str) -> String {
+pub(crate) fn retrieval_query(question: &str) -> Vec<String> {
     const STOP: &[&str] = &[
         "и",
         "а",
@@ -570,29 +710,69 @@ pub(crate) fn retrieval_query(question: &str) -> String {
         "you",
         "i",
     ];
-    let mut terms = std::collections::BTreeSet::new();
-    for term in question
+    let mut seen = HashSet::new();
+    let mut terms = Vec::new();
+    for word in question
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
+        .filter(|w| !w.is_empty())
         .take(128)
     {
-        let term = term.to_lowercase();
-        if !STOP.contains(&term.as_str()) && term.chars().count() > 1 {
-            terms.insert(term);
+        let term = word.to_lowercase();
+        if !STOP.contains(&term.as_str()) && seen.insert(term.clone()) {
+            terms.push(term);
+            if terms.len() == 32 {
+                break;
+            }
         }
     }
     terms
-        .into_iter()
-        .take(32)
-        .map(|term| format!("\"{term}\"*"))
-        .collect::<Vec<_>>()
-        .join(" OR ")
 }
 
 #[cfg(test)]
 mod retrieval_tests {
     use super::*;
     use crate::{MeetingMeta, Mode};
+    #[test]
+    fn ordered_terms_exact_ranking_and_inflection_search() {
+        assert_eq!(
+            retrieval_query("Z бюджет x 7 бюджет"),
+            ["z", "бюджет", "x", "7"]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let mut meetings = vec![];
+        for text in [
+            "бюджет",
+            "бюджету",
+            "бюджетом",
+            "бюджета",
+            "running reports",
+        ] {
+            let meeting = library
+                .create_meeting(MeetingMeta::new(text, chrono::Utc::now()))
+                .unwrap();
+            meetings.push(meeting);
+        }
+        library.reindex_full().unwrap();
+        let hits = library.search("бюджета", 10).unwrap();
+        assert_eq!(hits.len(), 4);
+        assert_eq!(hits[0].title, "бюджета");
+        assert!(hits.iter().all(|h| h.snippet == format!("[{}]", h.title)));
+        assert_eq!(library.search("run report", 10).unwrap().len(), 1);
+        meetings[0].write_notes("проект").unwrap();
+        library.reindex_incremental().unwrap();
+        let keyword = |query| {
+            library
+                .search_with(query, 10, crate::SearchMode::Keyword, false, None)
+                .unwrap()
+        };
+        assert_eq!(keyword("бюджета проект").len(), 1);
+        assert_eq!(keyword("бюджета неттакогослова").len(), 4);
+        meetings[0].write_notes("новый").unwrap();
+        library.reindex_incremental().unwrap();
+        assert!(keyword("проекту").is_empty());
+    }
+
     #[test]
     fn tasks_incremental_rebuild_and_old_schema() {
         let root = tempfile::tempdir().unwrap();

@@ -33,6 +33,16 @@ pub fn parse_call_title(title: &str) -> Option<CallIdentity> {
                 if *pattern == "meet" {
                     return index == 0 && lower == "meet" && parts.len() > 1;
                 }
+                if *pattern == "zoom" {
+                    return matches!(
+                        lower.as_str(),
+                        "zoom"
+                            | "zoom meeting"
+                            | "zoom webinar"
+                            | "конференция zoom"
+                            | "zoom workplace"
+                    );
+                }
                 lower.match_indices(pattern).any(|(at, matched)| {
                     let before = lower[..at].chars().next_back();
                     let after = lower[at + matched.len()..].chars().next();
@@ -64,6 +74,10 @@ fn is_browser_suffix(part: &str) -> bool {
             | "yandex"
             | "яндекс браузер"
             | "яндекс"
+            | "arc"
+            | "brave"
+            | "opera"
+            | "vivaldi"
     )
 }
 
@@ -132,6 +146,8 @@ mod tests {
             "Mail - Google Chrome",
             "Meetup",
             "Zooming",
+            "CSS Zoom - Google Chrome",
+            "How to zoom in | Brave",
             "Meet the team",
         ] {
             assert_eq!(parse_call_title(title), None);

@@ -144,8 +144,9 @@ pub const ERES2NET: ModelManifest = ModelManifest {
 };
 
 /// llama.cpp server for the built-in local AI, pinned to build b12292 (2026-11-11).
+#[cfg(any(not(target_os = "macos"), target_arch = "aarch64"))]
 const LLAMA_ROOT: &str = "https://github.com/ggml-org/llama.cpp/releases/download/b12292";
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub const LLAMA_SERVER: ModelManifest = ModelManifest {
     id: notetaker_runtime::local_llm::SERVER_ID,
     root: LLAMA_ROOT,
@@ -188,6 +189,13 @@ pub const LLAMA_SERVER: ModelManifest = ModelManifest {
         notetaker_runtime::local_llm::SERVER,
     )),
 };
+fn llama_server() -> Result<&'static ModelManifest> {
+    #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+    bail!("Локальный сервер LLM доступен на macOS только для Apple Silicon");
+    #[cfg(any(not(target_os = "macos"), target_arch = "aarch64"))]
+    Ok(&LLAMA_SERVER)
+}
+
 /// Weights of the built-in local AI.
 pub const LOCAL_LLM: ModelManifest = ModelManifest {
     id: notetaker_runtime::local_llm::MODEL_ID,
@@ -210,7 +218,7 @@ pub fn check(id: &str) -> Result<()> {
         installed(&root, &PYANNOTE)?;
         installed(&root, &ERES2NET)?;
     } else if id == "local-llm" {
-        installed(&root, &LLAMA_SERVER)?;
+        installed(&root, llama_server()?)?;
         installed(&root, &LOCAL_LLM)?;
     } else {
         installed(&root, manifest(id)?)?;
@@ -323,6 +331,7 @@ fn download_one(root: &Path, model: &ModelManifest) -> Result<()> {
     for (name, size, sha256) in model.files {
         let label = format!("{}/{name}", model.id);
         let partial = root.join(format!(".{}-{name}.part", model.id));
+        let preexisting = partial.try_exists()?;
         fetch(
             &format!("{}/{name}", model.root),
             &partial,
@@ -330,8 +339,7 @@ fn download_one(root: &Path, model: &ModelManifest) -> Result<()> {
             sha256,
             &label,
         )?;
-        // The installed inode must never have been open as a writable partial.
-        fs::copy(&partial, extracted.join(name))?;
+        model_download::stage_verified(&partial, &extracted.join(name), preexisting)?;
         eprintln!("NOTETAKER_MODEL_INSTALLED {label}");
         partials.push(partial);
     }
@@ -349,13 +357,11 @@ fn download_one(root: &Path, model: &ModelManifest) -> Result<()> {
         );
     }
     check_files(&extracted, model)?;
-    if root.join(model.id).exists() {
-        fs::remove_dir_all(root.join(model.id))?;
-    }
-    fs::rename(&extracted, root.join(model.id))?;
+    // Remove writable partial names before publishing the linked files.
     for partial in partials {
         fs::remove_file(partial)?;
     }
+    model_download::install(&extracted, &root.join(model.id))?;
     fs::remove_dir_all(staging)?;
     eprintln!(
         "Installed {} in {}",
@@ -369,7 +375,7 @@ fn downloads(id: &str) -> Result<Vec<&'static ModelManifest>> {
     Ok(match id {
         "auto" => vec![&GIGAAM, &PARAKEET, &SILERO, &WHISPER_TINY],
         "diarization" => vec![&PYANNOTE, &ERES2NET],
-        "local-llm" => vec![&LLAMA_SERVER, &LOCAL_LLM],
+        "local-llm" => vec![llama_server()?, &LOCAL_LLM],
         _ => {
             let model = manifest(id)?;
             if id == GIGAAM.id || id == PARAKEET.id {

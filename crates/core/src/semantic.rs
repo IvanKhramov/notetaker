@@ -1,5 +1,5 @@
 //! Rebuildable semantic index. Source files and current privacy always win.
-use crate::index::{retrieval_query, source_stamp};
+use crate::index::{retrieval_query, semantic_stamp};
 use crate::{Error, Hit, Library, Meeting, Mode, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -55,6 +55,12 @@ pub struct SemanticProgress {
 /// About 400 E5 tokens (1800 Unicode characters), 60-token overlap. The worker
 /// applies the model's tokenizer limit as well. Long lines/segments are split.
 pub fn meeting_chunks(meeting: &Meeting) -> Result<Vec<Chunk>> {
+    chunks_with_context(meeting, Some(&meeting.read_meta()?.title))
+}
+
+// Remote providers retain their existing text-only input contract. Titles
+// and resolved speaker identities stay on the local embedding path.
+fn chunks_with_context(meeting: &Meeting, title: Option<&str>) -> Result<Vec<Chunk>> {
     let mut result = Vec::new();
     for (summary, text) in [
         (false, meeting.read_notes()?),
@@ -78,6 +84,10 @@ pub fn meeting_chunks(meeting: &Meeting) -> Result<Vec<Chunk>> {
     let mut positions = Vec::new();
     for segment in &transcript.segments {
         positions.push((text.len(), segment));
+        if title.is_some() {
+            text.push_str(transcript.speaker_name(&segment.speaker.0));
+            text.push_str(": ");
+        }
         text.push_str(&segment.text);
         text.push('\n');
     }
@@ -96,6 +106,16 @@ pub fn meeting_chunks(meeting: &Meeting) -> Result<Vec<Chunk>> {
             },
             &mut result,
         );
+    }
+    if let Some(title) = title.filter(|value| !value.trim().is_empty()) {
+        if let Some(first) = result.first_mut()
+            && title.chars().count() + first.text.chars().count() < 1800
+        {
+            first.text = format!("{title}\n{}", first.text);
+        } else {
+            // Title-only meetings have no segment or summary to anchor to.
+            split_chunks(title, |_| Anchor::Notes { line: 1 }, &mut result);
+        }
     }
     Ok(result)
 }
@@ -138,7 +158,7 @@ fn normalize(mut vector: Vec<f32>) -> Result<Vec<f32>> {
 }
 impl Library {
     /// Commit one meeting at a time; inference never holds a SQLite write lock.
-    /// The content stamp includes metadata, so privacy changes invalidate old vectors.
+    /// Policy is checked independently of vector content on every read and write.
     pub fn reindex_semantic(
         &self,
         embedder: &mut dyn Embedder,
@@ -192,7 +212,7 @@ impl Library {
                         break 'source;
                     }
                 }
-                let Ok(stamp) = source_stamp(&meeting, &meta).inspect_err(warn) else {
+                let Ok(stamp) = semantic_stamp(&meeting, &meta).inspect_err(warn) else {
                     break 'source;
                 };
                 let previous: Option<String> = connection
@@ -205,7 +225,8 @@ impl Library {
                 if previous.as_deref() == Some(&stamp) {
                     break 'source;
                 }
-                let Ok(chunks) = meeting_chunks(&meeting).inspect_err(warn) else {
+                let context = embedder.is_local().then_some(meta.title.as_str());
+                let Ok(chunks) = chunks_with_context(&meeting, context).inspect_err(warn) else {
                     break 'source;
                 };
                 let mut vectors = Vec::with_capacity(chunks.len());
@@ -230,9 +251,12 @@ impl Library {
                     }
                     vectors.push(vector);
                 }
-                let current = meeting
-                    .read_meta()
-                    .and_then(|meta| source_stamp(&meeting, &meta));
+                let current = meeting.read_meta().and_then(|meta| {
+                    if !embedder.is_local() && meta.mode == Mode::Local {
+                        return Err(Error::Embedding("Режим встречи изменён".into()));
+                    }
+                    semantic_stamp(&meeting, &meta)
+                });
                 if !current
                     .inspect_err(warn)
                     .is_ok_and(|current| current == stamp)
@@ -315,7 +339,17 @@ impl Library {
             return Ok(Vec::new());
         }
         let connection = self.open_index()?;
-        let lexical = || self.retrieve_query(&connection, retrieval_query(query), 100, filter);
+        let terms = retrieval_query(query);
+        let lexical = || {
+            if mode == SearchMode::Keyword && terms.len() > 1 {
+                let strict =
+                    self.retrieve_query(&connection, &terms, " AND ", 100, Some(filter), false)?;
+                if !strict.is_empty() {
+                    return Ok(strict);
+                }
+            }
+            self.retrieve_query(&connection, &terms, " OR ", 100, Some(filter), false)
+        };
         let Some(embedder) = embedder.as_mut().filter(|_| mode != SearchMode::Keyword) else {
             return Ok(lexical()?.into_iter().take(limit).collect());
         };
@@ -358,6 +392,14 @@ impl Library {
         let mut stmt = connection.prepare(
             "SELECT path,stamp,local,chunk,vector FROM semantic_chunks WHERE model=?1 ORDER BY id",
         )?;
+        // The pinned E5 model has a high baseline. On six bilingual topics,
+        // 0.81 kept five of six pairs and rejected 29 of 30 cross-topic pairs.
+        // Other providers need a less restrictive floor on their own scale.
+        let min_cosine = if model == crate::embedding::MODEL_ID {
+            0.81
+        } else {
+            0.55
+        };
         let mut rows = stmt.query([model])?;
         let mut sources = HashMap::new();
         // Keep only three candidates per meeting, not 100k copies of source text.
@@ -375,7 +417,7 @@ impl Library {
                 if !filter.matches(&meta) {
                     return None;
                 }
-                let stamp = source_stamp(&meeting, &meta).ok()?;
+                let stamp = semantic_stamp(&meeting, &meta).ok()?;
                 Some((meta, stamp))
             });
             let Some((meta, current)) = meta else {
@@ -392,7 +434,7 @@ impl Library {
                 continue;
             }
             let score = dot_blob(query, bytes);
-            if !score.is_finite() {
+            if !score.is_finite() || score < min_cosine {
                 continue;
             }
             let best = candidates.entry(path).or_default();
@@ -406,10 +448,13 @@ impl Library {
         ranked.sort_by(|a, b| b.1[0].0.total_cmp(&a.1[0].0).then_with(|| a.0.cmp(&b.0)));
         ranked.retain(|(path, _)| {
             let meeting = Meeting { path: path.clone() };
-            meeting
-                .read_meta()
-                .and_then(|meta| source_stamp(&meeting, &meta))
-                .is_ok_and(|stamp| stamp == sources[path].as_ref().expect("validated source").1)
+            let (previous, stamp) = sources[path].as_ref().expect("validated source");
+            meeting.read_meta().is_ok_and(|meta| {
+                meta.id == previous.id
+                    && meta.mode == previous.mode
+                    && filter.matches(&meta)
+                    && semantic_stamp(&meeting, &meta).is_ok_and(|current| &current == stamp)
+            })
         });
         ranked
             .into_iter()
@@ -572,12 +617,15 @@ mod tests {
                 edited: false,
                 lang: None,
             }],
+            speaker_names: [("me".to_owned(), "Ирина".to_owned())].into(),
             ..Transcript::default()
         })
         .unwrap();
         let chunks = meeting_chunks(&m).unwrap();
         assert!(chunks.iter().all(|c| c.text.chars().count() <= 1800));
         assert!(chunks.iter().any(|c| c.text.contains("Конец")));
+        assert!(chunks.iter().any(|c| c.text.contains("Чанки")));
+        assert!(chunks.iter().any(|c| c.text.contains("Ирина: Решили")));
         assert!(chunks.iter().any(|c| c.anchor == Anchor::Notes { line: 2 }));
         assert!(chunks.iter().any(|c| c.anchor
             == Anchor::Transcript {
@@ -598,6 +646,85 @@ mod tests {
                 .contains(&raw[1].text.chars().take(100).collect::<String>())
         );
     }
+    #[test]
+    fn e5_discards_high_baseline_cross_topic_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path()).unwrap();
+        let m = meeting(&lib, "План", "данные", Mode::Local);
+        let mut fake = Fake {
+            local: true,
+            calls: 0,
+        };
+        lib.reindex_semantic(&mut fake, false, &mut |_| {}).unwrap();
+        let connection = lib.open_index().unwrap();
+        for (score, expected) in [(0.797_f32, 0), (0.866, 1)] {
+            let bytes: Vec<_> = [score, (1.0 - score * score).sqrt()]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            connection
+                .execute(
+                    "UPDATE semantic_chunks SET model=?1, vector=?2 WHERE path=?3",
+                    params![
+                        crate::embedding::MODEL_ID,
+                        bytes,
+                        m.path().to_str().unwrap()
+                    ],
+                )
+                .unwrap();
+            assert_eq!(
+                lib.semantic_hits(
+                    &connection,
+                    &[1., 0.],
+                    crate::embedding::MODEL_ID,
+                    &crate::SearchFilter::default()
+                )
+                .unwrap()
+                .len(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn policy_edits_reuse_vectors_and_unrelated_results_are_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path()).unwrap();
+        let m = meeting(&lib, "деньги", "", Mode::Local);
+        let mut fake = Fake {
+            local: true,
+            calls: 0,
+        };
+        lib.reindex_semantic(&mut fake, false, &mut |_| {}).unwrap();
+        m.update_meta(|meta| {
+            meta.folder = Some("new".into());
+            meta.tags = vec!["tag".into()];
+            meta.mode = Mode::Hybrid;
+        })
+        .unwrap();
+        lib.reindex_semantic(&mut fake, false, &mut |_| {}).unwrap();
+        assert_eq!(fake.calls, 1);
+        for mode in [SearchMode::Semantic, SearchMode::Hybrid] {
+            assert_eq!(
+                lib.search_with("бюджет", 5, mode, false, Some(&mut fake))
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(
+                lib.search_with("огород", 5, mode, false, Some(&mut fake))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        m.update_meta(|meta| meta.title = "другое".into()).unwrap();
+        assert!(
+            lib.search_with("бюджет", 5, SearchMode::Semantic, false, Some(&mut fake))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn incremental_privacy_stale_vectors_deletion_and_rebuild() {
         let dir = tempfile::tempdir().unwrap();
@@ -923,7 +1050,7 @@ mod tests {
         lib.reindex_incremental().unwrap();
         let query = vec![1f32 / 384f32.sqrt(); 384];
         let blob: Vec<u8> = query.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let stamp = source_stamp(&meeting, &meeting.read_meta().unwrap()).unwrap();
+        let stamp = semantic_stamp(&meeting, &meeting.read_meta().unwrap()).unwrap();
         let chunk = serde_json::to_string(&Chunk {
             text: "Решили обсудить расходы команды".into(),
             anchor: Anchor::Notes { line: 1 },

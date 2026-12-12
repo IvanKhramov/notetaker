@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{ChildStdin, Command, Stdio},
+    process::{Command, Stdio},
     sync::mpsc::{self, Receiver},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const MODEL_ID: &str = "multilingual-e5-small-int8-761b726-mean-v1";
@@ -104,7 +104,9 @@ pub fn installed_at(dir: &Path) -> bool {
 }
 pub struct LocalEmbedder {
     child: Child,
-    input: ChildStdin,
+    timeout: Duration,
+    input: mpsc::Sender<EmbedRequest>,
+    written: Receiver<std::io::Result<()>>,
     output: Receiver<std::io::Result<String>>,
 }
 /// Terminal application shutdown stops every registered search worker.
@@ -122,17 +124,44 @@ impl LocalEmbedder {
             .arg(model_dir()?)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(if notetaker_runtime::diagnostics::enabled() {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            });
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000 | 0x00004000); // Hidden, below normal.
         }
-        let mut child =
+        let child =
             notetaker_runtime::process::spawn(&mut command, Kind::Embedding).map_err(|error| {
                 Error::Embedding(format!("Не удалось запустить notetaker-embed: {error}"))
             })?;
-        let input = child.stdin.take().expect("piped stdin");
+        Ok(Self::from_child(child, Duration::from_secs(180)))
+    }
+
+    fn from_child(mut child: Child, timeout: Duration) -> Self {
+        if let Some(stderr) = child.stderr.take() {
+            notetaker_runtime::diagnostics::capture_stderr(stderr);
+        }
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let (input, requests) = mpsc::channel::<EmbedRequest>();
+        let (ack, written) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            for request in requests {
+                let result = (|| -> std::io::Result<()> {
+                    serde_json::to_writer(&mut stdin, &request)?;
+                    stdin.write_all(b"\n")?;
+                    stdin.flush()
+                })();
+                let failed = result.is_err();
+                if ack.send(result).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        let handle = child.handle();
         let stdout = child.stdout.take().expect("piped stdout");
         let (tx, output) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
@@ -145,19 +174,28 @@ impl LocalEmbedder {
                     Ok(_) if line.len() > 1_048_576 => {
                         Err(std::io::Error::other("Слишком большой ответ воркера"))
                     }
+                    Ok(_) if !line.ends_with('\n') => {
+                        Err(std::io::Error::other("Неполный ответ воркера"))
+                    }
                     Ok(_) => Ok(line),
                     Err(e) => Err(e),
                 };
-                if tx.send(value).is_err() {
+                let failed = value.is_err();
+                if failed {
+                    handle.terminate();
+                }
+                if tx.send(value).is_err() || failed {
                     break;
                 }
             }
         });
-        Ok(Self {
+        Self {
             child,
+            timeout,
             input,
+            written,
             output,
-        })
+        }
     }
 }
 impl Embedder for LocalEmbedder {
@@ -168,34 +206,40 @@ impl Embedder for LocalEmbedder {
         true
     }
     fn embed(&mut self, text: &str, query: bool) -> Result<Vec<f32>> {
-        serde_json::to_writer(
-            &mut self.input,
-            &EmbedRequest {
-                text: text.into(),
-                query,
-            },
-        )?;
-        self.input.write_all(b"\n")?;
-        self.input.flush()?;
-        let line = match self.output.recv_timeout(Duration::from_secs(180)) {
-            Ok(line) => line?,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let _ = self.child.kill();
-                return Err(Error::Embedding("Воркер не ответил за 180 с".into()));
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(Error::Embedding(
-                    "Воркер поиска завершился: проверьте модель в настройках".into(),
-                ));
-            }
+        let deadline = Instant::now() + self.timeout;
+        let exchange = || -> Result<EmbedResponse> {
+            self.input
+                .send(EmbedRequest {
+                    text: text.into(),
+                    query,
+                })
+                .map_err(|_| Error::Embedding("Воркер поиска завершился".into()))?;
+            receive(&self.written, deadline)?;
+            let line = receive(&self.output, deadline)?;
+            Ok(serde_json::from_str(&line)?)
         };
-        let response: EmbedResponse = serde_json::from_str(&line)?;
+        let response = exchange().inspect_err(|_| {
+            // Never reuse a stream after a timeout, truncated frame or protocol error.
+            let _ = self.child.kill();
+        })?;
         if let Some(error) = response.error {
             return Err(Error::Embedding(error));
         }
         Ok(response.vector)
     }
 }
+fn receive<T>(channel: &Receiver<std::io::Result<T>>, deadline: Instant) -> Result<T> {
+    match channel.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(value) => Ok(value?),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(Error::Embedding(
+            "Превышено время ожидания ответа воркера".into(),
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Embedding(
+            "Воркер поиска завершился: проверьте модель в настройках".into(),
+        )),
+    }
+}
+
 impl Drop for LocalEmbedder {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -206,6 +250,34 @@ impl Drop for LocalEmbedder {
 #[cfg(all(test, unix))]
 mod shutdown_tests {
     use super::*;
+    #[test]
+    fn blocked_input_and_oversized_output_terminate_the_worker() {
+        let spawn = |script, timeout| {
+            let child = notetaker_runtime::process::spawn(
+                Command::new("/bin/sh")
+                    .args(["-c", script])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped()),
+                Kind::Background,
+            )
+            .unwrap();
+            LocalEmbedder::from_child(child, timeout)
+        };
+        let mut stalled = spawn("exec sleep 60", Duration::from_millis(150));
+        let error = stalled.embed(&"x".repeat(900_000), false).unwrap_err();
+        assert!(error.to_string().contains("время ожидания"));
+        assert!(stalled.child.try_wait().unwrap().is_some());
+
+        let mut oversized = spawn(
+            "read line; head -c 1048577 /dev/zero; echo; exec sleep 60",
+            Duration::from_secs(10),
+        );
+        let error = oversized.embed("hello", false).unwrap_err();
+        assert!(error.to_string().contains("Слишком большой"));
+        assert!(oversized.child.try_wait().unwrap().is_some());
+        assert!(oversized.output.recv().is_err());
+    }
+
     #[test]
     fn shutdown_reaps_all_registered_local_search_workers() {
         let mut asr = notetaker_runtime::process::spawn(

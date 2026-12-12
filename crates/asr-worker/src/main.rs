@@ -64,6 +64,7 @@ fn serve(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
         },
     )?;
     let mut recognizer = None;
+    let mut extractor = None;
     let mut threads = tuning::num_threads(0)?;
     loop {
         let request: Request = match read_message(input) {
@@ -95,6 +96,7 @@ fn serve(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
                 num_threads,
             } => {
                 recognizer = None;
+                extractor = None;
                 calibration::measure(&model_id, provider, num_threads)
                     .map(|timing| Response::Measured { timing })
             }
@@ -106,6 +108,7 @@ fn serve(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
             } => {
                 // Free the old model first: two recognizers can exceed the memory budget.
                 recognizer = None;
+                extractor = None;
                 tuning::num_threads(num_threads)
                     .and_then(|n| {
                         threads = n;
@@ -130,6 +133,7 @@ fn serve(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
                 embeddings,
             } => {
                 recognizer = None;
+                extractor = None;
                 diarization::diarize(&wav_path, speakers, embeddings, threads)
                     .map(|result| Response::Diarized { id, result })
             }
@@ -139,7 +143,7 @@ fn serve(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
                 ranges,
             } => {
                 recognizer = None;
-                diarization::embed(&wav_path, &ranges, threads)
+                diarization::embed(&wav_path, &ranges, threads, &mut extractor)
                     .map(|embedding| Response::Embedded { id, embedding })
             }
             Request::Transcribe {
