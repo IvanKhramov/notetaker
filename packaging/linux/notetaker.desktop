@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=notetaker
+Comment=Record and transcribe meetings locally
+Comment[ru]=Локальная запись и расшифровка встреч
+Exec=notetaker-app
+Icon=notetaker
+Terminal=false
+Categories=AudioVideo;Audio;Recorder;

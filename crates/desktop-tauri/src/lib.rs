@@ -1,4 +1,5 @@
 //! Local Tauri IPC. Only the host resolves meeting ids to files and reads credentials.
+mod audio;
 mod probe;
 use std::{
     collections::HashMap,
@@ -333,15 +334,20 @@ fn library(state: &State<'_, Shared>) -> Reply<Library> {
 }
 
 #[tauri::command]
-async fn meeting_audio(state: State<'_, Shared>, id: Uuid) -> Reply<tauri::ipc::Response> {
+async fn meeting_audio(
+    state: State<'_, Shared>,
+    id: Uuid,
+    channel: Option<String>,
+) -> Reply<tauri::ipc::Response> {
     let lib = library(&state)?;
     blocking(move || {
         let m = lookup(&lib, id)?;
-        let path = [m.system_audio_path(), m.mic_audio_path()]
-            .into_iter()
-            .find(|p| p.is_file() && p.canonicalize().is_ok_and(|real| real == *p))
-            .context("Аудио недоступно")?;
-        Ok(tauri::ipc::Response::new(std::fs::read(path)?))
+        let wav = audio::wav(
+            &m.mic_audio_path(),
+            &m.system_audio_path(),
+            channel.as_deref().unwrap_or("all"),
+        )?;
+        Ok(tauri::ipc::Response::new(wav))
     })
     .await
 }

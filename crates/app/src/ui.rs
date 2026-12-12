@@ -180,7 +180,7 @@ pub struct NotetakerApp {
     calendar_rows: crate::calendar_ui::HomeRows,
     tasks_cache: TasksCache,
     meeting_layout: MeetingLayout,
-    meeting_tasks: Option<(u64, std::path::PathBuf, Vec<usize>)>,
+    meeting_tasks: Option<MeetingTasks>,
     image_viewer: Option<String>,
     /// Asks before a regenerated summary replaces one the user edited by hand.
     confirm_regenerate: Option<PathBuf>,
@@ -1263,15 +1263,11 @@ impl NotetakerApp {
         let prosody_status = self.state.prosody_status(&path);
         let audio_recalculating = self.state.audio_recalculating();
         let can_toggle_tasks = self.state.can_toggle_tasks();
-        let readiness = self.state.documents.get(&path).map(|doc| {
-            crate::state::summary_provider(
-                self.state.llm_configured,
-                &self.state.llm,
-                doc.data.meta.mode,
-            )
-            .map(|_| ())
-            .map_err(|e| format!("{e:#}"))
-        });
+        let readiness = self
+            .state
+            .documents
+            .get(&path)
+            .map(|doc| self.state.provider_readiness(doc.data.meta.mode));
 
         let mut open_ai = false;
         let mut ktalk_sync = false;
@@ -1285,32 +1281,12 @@ impl NotetakerApp {
         let speaker_busy = self.state.documents.values().any(|d| d.speaker_ui.busy);
         let ktalk_busy = self.state.ktalk.editing(&path);
         let can_cancel = self.state.generation_cancellable();
-        if self
-            .meeting_tasks
-            .as_ref()
-            .is_none_or(|(revision, selected, _)| {
-                *revision != self.state.view_revision || *selected != path
-            })
-        {
-            let tasks = self
+        let can_send_tasks = self.trackers.can_prepare(&self.state)
+            && self
                 .state
-                .tasks
-                .iter()
-                .enumerate()
-                .filter(|(_, task)| {
-                    task.path == path && !task.completed && task.issue_url.is_none()
-                })
-                .map(|(index, _)| index)
-                .collect();
-            self.meeting_tasks = Some((self.state.view_revision, path.clone(), tasks));
-        }
-        let can_send_tasks = !self
-            .meeting_tasks
-            .as_ref()
-            .expect("indexed tasks")
-            .2
-            .is_empty()
-            && self.trackers.can_prepare(&self.state);
+                .documents
+                .get(&path)
+                .is_some_and(|doc| !MeetingTasks::get(&mut self.meeting_tasks, doc).is_empty());
         let mut send_tasks = false;
         let Some(document) = self.state.documents.get_mut(&path) else {
             if let Some((meeting, error)) = self
@@ -1507,15 +1483,12 @@ impl NotetakerApp {
                                         theme::icons::FILE_TEXT,
                                         "Шаблон",
                                         |ui| {
-                                            for name in &self.state.templates {
+                                            for (id, name) in &self.state.templates {
                                                 if theme::select_value(
                                                     ui,
                                                     &mut document.template,
-                                                    name.clone(),
-                                                    template_name(
-                                                        &self.state.settings.library,
-                                                        name,
-                                                    ),
+                                                    id.clone(),
+                                                    name.as_str(),
                                                 )
                                                 .clicked()
                                                 {
@@ -1842,15 +1815,15 @@ impl NotetakerApp {
                         .width(180.0)
                         .selected_text(template_value(
                             ui,
-                            &template_name(&self.state.settings.library, &document.template),
+                            template_name(&self.state.templates, &document.template),
                         ))
                         .show_ui(ui, |ui| {
-                            for name in &self.state.templates {
+                            for (id, name) in &self.state.templates {
                                 theme::select_value(
                                     ui,
                                     &mut document.template,
-                                    name.clone(),
-                                    template_name(&self.state.settings.library, name),
+                                    id.clone(),
+                                    name.as_str(),
                                 );
                             }
                         });
@@ -1880,7 +1853,7 @@ impl NotetakerApp {
                                             format!(
                                                 "Пересоздать по шаблону «{}»",
                                                 template_name(
-                                                    &self.state.settings.library,
+                                                    &self.state.templates,
                                                     &document.template
                                                 )
                                             )
@@ -1915,13 +1888,10 @@ impl NotetakerApp {
             self.state.save_preferences();
         }
         if send_tasks {
-            let tasks = self
-                .meeting_tasks
-                .as_ref()
-                .expect("indexed tasks")
-                .2
+            let document = &self.state.documents[&path];
+            let tasks = MeetingTasks::get(&mut self.meeting_tasks, document)
                 .iter()
-                .map(|&index| self.state.tasks[index].clone())
+                .map(|task| bind_document_task(document, task.clone(), false))
                 .collect();
             self.trackers.prepare(ui.ctx(), &self.state, tasks);
         }
@@ -2650,11 +2620,11 @@ impl NotetakerApp {
             if !self.state.quickstart.models.speech_ready(&self.state.record_model) { ui.weak("Модель не установлена."); open_recording_settings |= ui.link("Настройки записи").clicked(); }
             let mode_description=mode_label(self.state.record_mode);
             theme::form_field(ui,"Режим",Some(mode_description),|ui| {self.state.record_mode_edited |= mode_selector(ui,&mut self.state.record_mode);});
-            let readiness = self.state.summary_readiness();
+            let readiness = self.state.summary_readiness(ctx);
             ui.horizontal_wrapped(|ui| {
-                let text = match &readiness { Ok(()) => "Конспект создастся автоматически после Стоп".to_owned(), Err(reason) => format!("Без автоконспекта: {reason}") };
+                let text = match &readiness { Some(Ok(())) => "Конспект создастся автоматически после Стоп".to_owned(), Some(Err(reason)) => format!("Без автоконспекта: {reason}"), None => "Проверяем доступность автоконспекта…".to_owned() };
                 ui.label(RichText::new(text).size(theme::SMALL).color(Palette::of(ui).muted));
-                if readiness.is_err() { open_ai |= ui.link("Настройки AI").clicked(); }
+                if matches!(readiness, Some(Err(_))) { open_ai |= ui.link("Настройки AI").clicked(); }
             });
             theme::form_field(ui,"Источник звука",None,|ui| {
                 ui.horizontal(|ui| {
@@ -3274,6 +3244,7 @@ impl NotetakerApp {
         self.organization.windows(
             &ctx,
             !self.state.semantic_running && self.state.can_save_settings(),
+            &self.state.templates,
         );
         self.trackers.poll(&ctx, &mut self.state);
         self.maintenance.dialogs(
@@ -3734,11 +3705,13 @@ fn recording_pill(
     )
 }
 
-pub(crate) fn template_name(root: &std::path::Path, id: &str) -> String {
-    match notetaker_llm::Template::load(root, id) {
-        Ok(template) => template.name,
-        Err(_) => "Ошибка чтения шаблона".into(),
-    }
+pub(crate) fn template_name<'a>(templates: &'a [(String, String)], id: &str) -> &'a str {
+    templates
+        .iter()
+        .find(|(key, _)| key == id)
+        .map_or("Ошибка чтения шаблона", |(_, name)| {
+            name.as_str()
+        })
 }
 fn template_value(ui: &egui::Ui, name: &str) -> egui::text::LayoutJob {
     let p = Palette::of(ui);
@@ -3817,6 +3790,41 @@ fn document_runs(notes: &str, enhanced: &str) -> Vec<DocumentRun> {
     runs
 }
 type DocumentToggle = (bool, notetaker_core::Task, bool);
+
+// The tracker writes back to enhanced.md. Personal notes and the in-progress
+// generation are never part of the library task index.
+struct MeetingTasks {
+    path: PathBuf,
+    revision: notetaker_core::Revision,
+    tasks: Vec<notetaker_core::Task>,
+}
+impl MeetingTasks {
+    fn get<'a>(cache: &'a mut Option<Self>, doc: &Document) -> &'a [notetaker_core::Task] {
+        let path = doc.data.meeting.path();
+        let revision = doc.data.revisions.enhanced;
+        if cache
+            .as_ref()
+            .is_none_or(|entry| entry.path != path || entry.revision != revision)
+        {
+            let date = doc
+                .data
+                .meta
+                .started_at
+                .with_timezone(&chrono::Local)
+                .date_naive();
+            let tasks = notetaker_core::parse_tasks(&doc.data.enhanced, date)
+                .into_iter()
+                .filter(|task| !task.completed && task.issue_url.is_none())
+                .collect();
+            *cache = Some(Self {
+                path: path.to_owned(),
+                revision,
+                tasks,
+            });
+        }
+        &cache.as_ref().expect("loaded meeting tasks").tasks
+    }
+}
 
 fn bind_document_task(
     document: &Document,
@@ -4131,6 +4139,7 @@ pub(crate) fn model_selector(ui: &mut egui::Ui, id: &str, model: &mut String) {
 struct IndicatorPosition {
     spawn: Option<egui::Pos2>,
     current: Option<egui::Pos2>,
+    writer: Option<std::sync::mpsc::Sender<egui::Pos2>>,
 }
 impl IndicatorPosition {
     fn path() -> Option<std::path::PathBuf> {
@@ -4145,6 +4154,7 @@ impl IndicatorPosition {
         Self {
             spawn,
             current: spawn,
+            writer: None,
         }
     }
     fn moved(&mut self, position: egui::Pos2) {
@@ -4155,12 +4165,23 @@ impl IndicatorPosition {
             return;
         }
         self.current = Some(position);
-        if let Some(path) = Self::path() {
-            let _ = crate::config::atomic_write(
-                &path,
-                &format!("{} {}", position.x.round(), position.y.round()),
-            );
-        }
+        let writer = self.writer.get_or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<egui::Pos2>();
+            std::thread::spawn(move || {
+                let Some(path) = Self::path() else { return };
+                while let Ok(mut last) = rx.recv() {
+                    while let Ok(next) = rx.recv_timeout(Duration::from_millis(150)) {
+                        last = next;
+                    }
+                    let _ = crate::config::atomic_write(
+                        &path,
+                        &format!("{} {}", last.x.round(), last.y.round()),
+                    );
+                }
+            });
+            tx
+        });
+        let _ = writer.send(position);
     }
     fn closed(&mut self) {
         // Only now: moving the builder position while the pill is open would
@@ -5870,6 +5891,7 @@ mod tests {
         let mut position = IndicatorPosition {
             spawn: None,
             current: Some(egui::pos2(5.0, 6.0)),
+            writer: None,
         };
         assert_eq!(position.spawn, None);
         position.closed();
@@ -6429,11 +6451,58 @@ mod direct_action_tests {
         state
             .documents
             .insert(path, Document::new(DocumentData::read(meeting).unwrap()));
-        state.templates = vec!["general".into(), "standup".into()];
+        state.templates = crate::worker::templates(root.path());
         let mut app = NotetakerApp::with_state(state);
         app.home = false;
         app.enhanced_preview = true;
         (app, commands, events, root)
+    }
+    #[test]
+    fn template_labels_stay_cached_until_the_next_listing() {
+        let (mut app, _commands, _events, root) = fixture();
+        let dir = root.path().join(".templates");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("general.md");
+        std::fs::write(
+            &file,
+            "---\nname: Custom\ndescription: Test\n---\nSummarize",
+        )
+        .unwrap();
+        app.state.apply(Event::Listed {
+            request: 0,
+            result: Ok((vec![], None)),
+            templates: crate::worker::templates(root.path()),
+        });
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(template_name(&app.state.templates, "general"), "Custom");
+        assert_eq!(template_name(&app.state.templates, "standup"), "Стендап");
+        assert_eq!(
+            template_name(&app.state.templates, "missing"),
+            "Ошибка чтения шаблона"
+        );
+        assert_eq!(
+            template_name(&crate::worker::templates(root.path()), "general"),
+            "Общий"
+        );
+    }
+    #[test]
+    fn meeting_tracker_uses_open_unsent_summary_tasks_only() {
+        let (mut app, _commands, _events, _root) = fixture();
+        let path = app.state.selected.as_ref().unwrap();
+        let doc = app.state.documents.get_mut(path).unwrap();
+        doc.data
+            .enhanced
+            .push_str("\n- [ ] Sent [Трекер](https://example.invalid/task)");
+        let tasks = MeetingTasks::get(&mut app.meeting_tasks, doc);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].text, "Проверить кластер");
+        doc.data.enhanced = "- [x] Проверить кластер".into();
+        doc.data.revisions.enhanced = doc
+            .data
+            .meeting
+            .save_enhanced(&doc.data.enhanced, doc.data.revisions.enhanced)
+            .unwrap();
+        assert!(MeetingTasks::get(&mut app.meeting_tasks, doc).is_empty());
     }
     #[test]
     fn drops_only_attach_to_visible_meetings_and_media_starts_an_import() {

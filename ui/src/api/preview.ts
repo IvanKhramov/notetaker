@@ -301,7 +301,8 @@ export function preview(): Bridge {
           .join("\n")
       );
     },
-    async audio() {
+    async meetingAudio(_id, _channel) {
+      // The preview player advances its own clock without a recording.
       return undefined;
     },
   };

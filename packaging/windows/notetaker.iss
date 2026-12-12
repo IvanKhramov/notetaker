@@ -1,6 +1,6 @@
 ; Inno Setup 6, current user only. CI supplies the audited ZIP staging directory.
 #ifndef AppVersion
-  #define AppVersion "0.40.1"
+  #define AppVersion "0.41.0"
 #endif
 #ifndef PayloadDir
   #define PayloadDir "..\..\target\release"

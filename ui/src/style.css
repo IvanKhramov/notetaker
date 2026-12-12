@@ -658,6 +658,24 @@ li[data-checked="true"] > div > p {
   padding: 8px 0;
   border-top: 1px solid var(--line);
 }
+.audioChannels {
+  display: flex;
+  gap: 2px;
+  margin-bottom: 4px;
+  padding: 3px;
+  background: var(--side);
+  border-radius: 10px;
+}
+.audioChannels button {
+  flex: 1 0 auto;
+  padding: 4px 8px;
+  font-size: 13px;
+}
+.audioChannels button[aria-pressed="true"]:enabled {
+  background: var(--paper);
+  box-shadow: 0 1px 3px var(--shade);
+  font-weight: 650;
+}
 .find {
   position: absolute;
   right: 15px;

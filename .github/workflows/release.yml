@@ -178,11 +178,112 @@ jobs:
           fi
           gh release upload "$RELEASE_TAG" "$RELEASE_DMG" "$RELEASE_CHECKSUM" --clobber
 
+  linux:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    needs: windows
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: v2
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/sherpa-onnx-libs
+          key: sherpa-onnx-libs-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: Fetch sherpa-onnx native libraries
+        run: ./scripts/fetch-sherpa-libs.sh
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libwayland-dev
+      - name: Build and package Linux release
+        id: package
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: ./scripts/package-linux.sh --version "${RELEASE_TAG#v}"
+      - name: Upload Linux tarball to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TARBALL: ${{ steps.package.outputs.tarball }}
+          RELEASE_CHECKSUM: ${{ steps.package.outputs.checksum }}
+        run: |
+          if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" != "true" ]; then
+            echo "Release $RELEASE_TAG is already published; refusing to replace its assets." >&2
+            exit 1
+          fi
+          gh release upload "$RELEASE_TAG" "$RELEASE_TARBALL" "$RELEASE_CHECKSUM" --clobber
+
+  desktop-tauri:
+    if: github.event_name == 'push'
+    needs: windows
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Build UI bundle
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: tauri-v1
+          workspaces: crates/desktop-tauri -> target
+      - name: Build Tauri desktop shell
+        run: cargo build --manifest-path crates/desktop-tauri/Cargo.toml --release --features custom-protocol -j 2
+      - name: Package and upload Windows Tauri binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $version = $env:RELEASE_TAG.TrimStart('v')
+          $zip = "notetaker-desktop-$version-windows-x64.zip"
+          Compress-Archive -Path 'crates/desktop-tauri/target/release/notetaker-desktop.exe' -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "$zip.sha256" -Value "$hash  $zip" -NoNewline
+          if ((gh release view $env:RELEASE_TAG --json isDraft --jq .isDraft) -ne 'true') { throw 'Release already published' }
+          gh release upload $env:RELEASE_TAG $zip "$zip.sha256" --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'Upload failed' }
+      - name: Package and upload macOS Tauri binary
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          tarball="notetaker-desktop-${version}-macos-arm64.tar.gz"
+          tar -C crates/desktop-tauri/target/release -czf "$tarball" notetaker-desktop
+          shasum -a 256 "$tarball" > "${tarball}.sha256"
+          if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" != "true" ]; then
+            echo "Release $RELEASE_TAG is already published; refusing to replace its assets." >&2
+            exit 1
+          fi
+          gh release upload "$RELEASE_TAG" "$tarball" "${tarball}.sha256" --clobber
+
   # Signs the installer checksum with a key that never leaves this job. It uses no
   # third-party actions: see docs/release-signing.md.
   sign:
     if: github.event_name == 'push'
-    needs: macos
+    needs: [macos, linux, desktop-tauri]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -197,7 +298,8 @@ jobs:
           set -euo pipefail
           expected=$(gh api -H 'Accept: application/vnd.github.raw' \
             "repos/$GITHUB_REPOSITORY/contents/crates/runtime/src/update.rs?ref=$GITHUB_SHA" \
-            | sed -n 's/^pub const SIGNING_KEY: Option<&str> = Some("\([0-9a-f]\{64\}\)");$/\1/p')
+            | tr '\n' ' ' \
+            | sed -n 's/.*pub const SIGNING_KEY: Option<&str> =[[:space:]]*Some("\([0-9a-f]\{64\}\)");.*/\1/p')
           if [ -z "$expected" ]; then
             echo "Release signing is not enabled in this build; nothing to sign."
             exit 0

@@ -8,8 +8,9 @@ pub const REPOSITORY: &str = "https://github.com/IvanKhramov/notetaker";
 
 /// Hex Ed25519 public key whose owner signs the installer checksum of every release.
 /// The checksum sits next to the installer, so alone it proves integrity, not origin.
-/// `None` until the key exists: see docs/release-signing.md.
-pub const SIGNING_KEY: Option<&str> = None;
+/// See docs/release-signing.md.
+pub const SIGNING_KEY: Option<&str> =
+    Some("f849c737da2abc5e5d5c207d798c0f178a3a0ed83a54eda5784456e03c6676b1");
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Asset {

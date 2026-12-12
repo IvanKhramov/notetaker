@@ -8,6 +8,8 @@ import type {
 import { preview } from "./preview";
 import { nativeBridge } from "./native";
 
+export type AudioChannel = "all" | "system" | "mic";
+
 export interface Bridge {
   demo: boolean;
   live?: (id: string) => Promise<Meeting["segments"]>;
@@ -41,7 +43,7 @@ export interface Bridge {
   ): Promise<string>;
   names(meeting: Meeting): Promise<string[]>;
   generate(meeting: Meeting, template: string): Promise<string>;
-  audio(meeting: Meeting): Promise<Blob | undefined>;
+  meetingAudio(id: string, channel?: AudioChannel): Promise<Blob | undefined>;
 }
 export function bridge(): Bridge {
   return "__TAURI_INTERNALS__" in window ? nativeBridge() : preview();
