@@ -40,7 +40,14 @@ try {
         if (-not (Test-Path $source)) { throw "Missing binary for $exe at $source" }
         $dependencies = & $dumpbin /nologo /dependents $source 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $exe" }
-        if ($dependencies -match '(?im)^\s*(?:vcruntime[^\s]*|msvcp[^\s]*|ucrtbase|api-ms-win-crt-[^\s]*)\.dll\s*$') {
+        # Tauri's static_vcruntime links vcruntime statically (no VC++ Redistributable
+        # needed) and uses the OS-provided Windows 10/11 Universal CRT (api-ms-win-crt-*).
+        $crtPattern = if ($exe -eq 'notetaker-app.exe') {
+            '(?im)^\s*(?:vcruntime[^\s]*|msvcp[^\s]*)\.dll\s*$'
+        } else {
+            '(?im)^\s*(?:vcruntime[^\s]*|msvcp[^\s]*|ucrtbase|api-ms-win-crt-[^\s]*)\.dll\s*$'
+        }
+        if ($dependencies -match $crtPattern) {
             throw "$exe imports a dynamic CRT: $($Matches[0].Trim())"
         }
         $mlImports = @($dependencies -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match $mlDll })
