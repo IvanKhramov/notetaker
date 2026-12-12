@@ -1,6 +1,12 @@
 import { useState, useEffect, useRef, useMemo } from "react";
 import { PanelLeft, X } from "lucide-react";
-import { bridge, type Bridge } from "./api/bridge";
+import {
+  bridge,
+  type AppInfo,
+  type Bridge,
+  type UpdateAvailable,
+} from "./api/bridge";
+import { Modal } from "./components/Common";
 import {
   tasksOf,
   type Library,
@@ -50,6 +56,10 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   const [brief, prepare] = useState<Appointment>();
   const [conflict, merge] = useState<Meeting>();
   const [onboarding, welcome] = useState(!initial.preferences.onboarded);
+  const [appInfo, setAppInfo] = useState<AppInfo>();
+  const [update, setUpdate] = useState<UpdateAvailable>();
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const [hidden, hide] = useState(false);
   const [toast, message] = useState<{ text: string; undo?: () => void }>();
   const [saved, status] = useState("Сохранено");
@@ -124,6 +134,74 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     );
     queue.current = queued;
     return next;
+  }
+  useEffect(() => {
+    if (!api.appInfo) return;
+    let cancelled = false;
+    api
+      .appInfo()
+      .then((info) => {
+        if (cancelled) return;
+        setAppInfo(info);
+        if (info.update_error) notify(info.update_error);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+  useEffect(() => {
+    if (!api.checkUpdates) return;
+    let cancelled = false;
+    api
+      .checkUpdates()
+      .then((res) => {
+        if (!cancelled && res.available) setUpdate(res.available);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+  function checkUpdatesNow() {
+    if (!api.checkUpdates || checkingUpdates) return;
+    setCheckingUpdates(true);
+    api
+      .checkUpdates()
+      .then((res) => {
+        if (res.available) {
+          setUpdate(res.available);
+        } else {
+          notify(`Установлена последняя версия ${res.current_version}.`);
+        }
+      })
+      .catch(() =>
+        notify(
+          "Не удалось проверить обновления. Проверьте соединение и повторите.",
+        ),
+      )
+      .finally(() => setCheckingUpdates(false));
+  }
+  function toggleAutostart(enabled: boolean) {
+    if (!api.setAutostart) return;
+    api
+      .setAutostart(enabled)
+      .then((actual) =>
+        setAppInfo((old) => (old ? { ...old, autostart: actual } : old)),
+      )
+      .catch(error);
+  }
+  function installAvailableUpdate() {
+    if (!api.installUpdate || installingUpdate) return;
+    setInstallingUpdate(true);
+    api
+      .installUpdate()
+      .then((msg) => {
+        notify(msg);
+        setUpdate(undefined);
+      })
+      .catch(error)
+      .finally(() => setInstallingUpdate(false));
   }
   useEffect(() => {
     if (!library.preferences.calendar || !api.calendar) return;
@@ -476,7 +554,16 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
             {page === "Серии" && <Series />}
             {page === "Дайджест" && <Digest />}
             {page === "Настройки" && (
-              <Settings start={() => welcome(true)} saved={saved} />
+              <Settings
+                start={() => welcome(true)}
+                saved={saved}
+                appInfo={appInfo}
+                checkingUpdates={checkingUpdates}
+                onCheckUpdates={api.checkUpdates ? checkUpdatesNow : undefined}
+                onToggleAutostart={
+                  api.setAutostart ? toggleAutostart : undefined
+                }
+              />
             )}
             {page === "Чат" && (
               <Chat
@@ -500,6 +587,54 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         {onboarding && <Onboarding close={closeWelcome} />}
         {brief && <Brief event={brief} close={() => prepare(undefined)} />}
         {conflict && <Merge m={conflict} close={() => merge(undefined)} />}
+        {update && (
+          <Modal
+            title={"Доступна версия " + update.version}
+            close={() => {
+              if (!installingUpdate) setUpdate(undefined);
+            }}
+          >
+            <p>
+              {installingUpdate
+                ? "Подготовка обновления…"
+                : recording || processingId
+                  ? "Обновление доступно после завершения записи и обработки."
+                  : update.can_auto_install
+                    ? "Новая версия готова к установке."
+                    : "Скачайте DMG, закройте notetaker (⌘Q) и перетащите новую версию в Applications."}
+            </p>
+            {update.highlights.length > 0 && (
+              <ul>
+                {update.highlights.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+            )}
+            <div className="line wrap">
+              <button
+                className="primary"
+                disabled={installingUpdate || !!recording || !!processingId}
+                onClick={installAvailableUpdate}
+              >
+                {update.can_auto_install ? "Обновить" : "Скачать DMG"}
+              </button>
+              {api.openUrl && (
+                <button
+                  disabled={installingUpdate}
+                  onClick={() => void api.openUrl?.(update.notes_url).catch(error)}
+                >
+                  Что нового
+                </button>
+              )}
+              <button
+                disabled={installingUpdate}
+                onClick={() => setUpdate(undefined)}
+              >
+                Позже
+              </button>
+            </div>
+          </Modal>
+        )}
         {toast && (
           <div className="line toast panel" role="status">
             {toast.text}

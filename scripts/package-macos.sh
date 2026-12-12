@@ -19,11 +19,16 @@ lib_dir=$(cd "${SHERPA_ONNX_LIB_DIR:?Run scripts/fetch-sherpa-libs.sh and set SH
 export SHERPA_ONNX_LIB_DIR="$lib_dir"
 if [ "$skip_build" = false ]; then
   cargo build --locked --release --target "$target" \
-    -p notetaker-app -p notetaker-cli -p notetaker-asr-worker -p notetaker-embed-worker
+    -p notetaker-cli -p notetaker-asr-worker -p notetaker-embed-worker
+  npm --prefix ui ci
+  npm --prefix ui run build
+  cargo build --manifest-path crates/desktop-tauri/Cargo.toml --release \
+    --features custom-protocol --target "$target"
 fi
 version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "notetaker-app"))')
 metadata_target=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 binaries="$metadata_target/$target/release"
+gui_binary="${GUI_BINARY:-$PWD/crates/desktop-tauri/target/$target/release/notetaker-desktop}"
 out="$PWD/dist"
 mkdir -p "$out"
 staging=$(mktemp -d "${TMPDIR:-/tmp}/notetaker-package.XXXXXX")
@@ -53,10 +58,14 @@ for library in libonnxruntime.dylib libsherpa-onnx-c-api.dylib; do
   codesign --force --sign - "$frameworks/$library"
 done
 for binary in notetaker-app notetaker-asr notetaker-embed notetaker; do
-  test -x "$binaries/$binary"
-  lipo "$binaries/$binary" -verify_arch arm64
+  source_bin="$binaries/$binary"
+  if [ "$binary" = notetaker-app ]; then
+    source_bin="$gui_binary"
+  fi
+  test -x "$source_bin"
+  lipo "$source_bin" -verify_arch arm64
   file="$app/Contents/MacOS/$binary"
-  cp "$binaries/$binary" "$file"
+  cp "$source_bin" "$file"
   allowed="$system"
   case "$binary" in
     notetaker-asr) allowed="$system|$ort|$sherpa" ;;

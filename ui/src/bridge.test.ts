@@ -28,6 +28,34 @@ it("вызывает IPC в Tauri, не подменяет сбой демоби
     ]);
     expect(wav?.type).toBe("audio/wav");
     expect(wav?.size).toBe(44);
+    invoke.mockResolvedValue({
+      current_version: "0.42.0",
+      available: {
+        version: "0.43.0",
+        tag: "v0.43.0",
+        highlights: ["Новый релиз"],
+        notes_url: "https://github.com/IvanKhramov/notetaker/releases/tag/v0.43.0",
+        can_auto_install: true,
+      },
+    });
+    const check = await api.checkUpdates?.();
+    expect(check?.available?.version).toBe("0.43.0");
+    expect(invoke.mock.lastCall?.[0]).toBe("check_updates");
+    invoke.mockResolvedValue("Обновление подготовлено.");
+    expect(await api.installUpdate?.()).toBe("Обновление подготовлено.");
+    expect(invoke.mock.lastCall?.[0]).toBe("install_update");
+    invoke.mockResolvedValue(undefined);
+    await api.preferences({
+      name: "Иван",
+      provider: "По умолчанию",
+      calendar: true,
+      dark: true,
+      onboarded: true,
+    });
+    expect(invoke.mock.lastCall?.slice(0, 2)).toEqual([
+      "save_preferences",
+      { name: "Иван", dark: true, onboarded: true },
+    ]);
   } finally {
     vi.unstubAllGlobals();
   }

@@ -1,6 +1,7 @@
 //! Local Tauri IPC. Only the host resolves meeting ids to files and reads credentials.
 mod audio;
 mod probe;
+mod updates;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -18,14 +19,25 @@ use notetaker_core::{
 };
 use notetaker_llm::{self as llm, Cancellation, Config, OsCredentialStore, ktalk};
 use notetaker_pipeline::{AsrConfig, RecordingConfig, RecordingSession};
+use notetaker_runtime::diagnostics;
 use notetaker_service::{
     AppSettings, AudioDeviceDto, DigestDto, Library, MeetingDetail, MeetingListItem, Mode,
     NotetakerService, PrivacySummaryDto, ReadinessItem, RecordingPhase, RecordingStateDto,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tauri::State;
+use tauri::{Emitter, Manager, State};
 use uuid::Uuid;
+
+/// Installer self-check. Must not open a window or touch user profile data.
+pub fn smoke_check() -> Result<()> {
+    for name in ["notetaker", "notetaker-asr"] {
+        let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        let path = notetaker_runtime::paths::current_sibling(&file)?;
+        ensure!(path.is_file(), "missing {}", path.display());
+    }
+    Ok(())
+}
 
 struct Backend {
     service: NotetakerService,
@@ -178,8 +190,64 @@ command!(preferences()->Value,|b|{
     if let Ok(config)=Config::load(){
         providers.extend(config.providers.iter().filter(|p|p.validate(s.mode).is_ok()).map(|p|p.id.clone()));
     }
-    Ok(json!({"name":s.user_name,"dark":s.theme.as_str()==Some("dark"),"onboarded":s.onboarding_complete.unwrap_or(false),
+    let onboarded = s.onboarding_complete.unwrap_or_else(|| {
+        AppSettings::config_path().is_ok_and(|p| p.is_file())
+            || !b.library.list_meetings().unwrap_or_default().is_empty()
+    });
+    Ok(json!({"name":s.user_name,"dark":s.theme.as_str()==Some("dark"),"onboarded":onboarded,
         "calendar":!s.calendars.is_empty(),"provider":"По умолчанию","providers":providers,"hybrid":s.mode==Mode::Hybrid}))
+});
+command!(
+    save_preferences(name: String, dark: bool, onboarded: bool) -> (),
+    |b| {
+        b.settings.user_name = name;
+        b.settings.theme = toml::Value::String(if dark { "dark" } else { "light" }.into());
+        b.settings.onboarding_complete = Some(onboarded);
+        b.settings.save()?;
+        Ok(())
+    }
+);
+fn autostart_state() -> (bool, bool) {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        (true, notetaker_runtime::platform::autostart())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        (false, false)
+    }
+}
+command!(app_info() -> Value, |_b| {
+    let (can_autostart, autostart) = autostart_state();
+    Ok(json!({
+        "version": updates::current_version(),
+        "can_autostart": can_autostart,
+        "autostart": autostart,
+        "update_error": updates::previous_update_failure(),
+    }))
+});
+command!(set_autostart(enabled: bool) -> bool, |_b| {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        notetaker_runtime::platform::set_autostart(enabled)?;
+        Ok(notetaker_runtime::platform::autostart())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = enabled;
+        anyhow::bail!("Автозапуск доступен только в Windows и macOS")
+    }
+});
+command!(open_logs_folder() -> (), |_b| {
+    let dir = diagnostics::directory().context("Нет каталога логов")?;
+    std::fs::create_dir_all(&dir)?;
+    notetaker_runtime::platform::open(&dir)
+});
+command!(open_external_url(url: String) -> (), |_b| {
+    notetaker_runtime::platform::open_url(&url)
+});
+command!(open_os_settings(uri: String) -> (), |_b| {
+    notetaker_runtime::platform::open_os_settings(&uri)
 });
 fn sources() -> Result<Vec<(String, u32)>> {
     let inventory = inventory()?;
@@ -310,7 +378,7 @@ command!(
             ..Default::default()
         };
         if let Some(url) = link {
-            open::that_detached(url)?;
+            notetaker_runtime::platform::open_url(&url)?;
         }
         let session = RecordingSession::start(
             b.library.clone(),
@@ -478,19 +546,88 @@ async fn calendar_events(state: State<'_, Shared>) -> Reply<Vec<Value>> {
     }).await
 }
 
+#[tauri::command]
+async fn check_updates() -> Reply<updates::UpdateCheck> {
+    blocking(updates::check).await
+}
+
+#[tauri::command]
+async fn install_update(app: tauri::AppHandle, state: State<'_, Shared>) -> Reply<String> {
+    let idle = state
+        .lock()
+        .map(|mut b| b.service.recording_status().phase == RecordingPhase::Idle)
+        .map_err(|_| "Сервис недоступен".to_owned())?;
+    if !idle {
+        return Err("Завершите запись и обработку перед установкой обновления.".into());
+    }
+    match blocking(updates::install_and_prepare).await? {
+        updates::InstallOutcome::RelaunchAfterExit(message) => {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(250));
+                app.exit(0);
+            });
+            Ok(message)
+        }
+        updates::InstallOutcome::OpenedManual(message) => Ok(message),
+    }
+}
+
 pub fn run() -> Result<()> {
+    updates::cleanup_finished();
+    #[cfg(target_os = "macos")]
+    if let Err(error) = notetaker_runtime::platform::refresh_autostart() {
+        diagnostics::event(&format!("autostart refresh failed: {error:#}"));
+    }
     let settings = AppSettings::load()?;
     let library = Library::open(&settings.library)?;
-    let backend = Backend {
+    let shared: Shared = Arc::new(Mutex::new(Backend {
         service: NotetakerService::new(library.clone(), settings.clone()),
         library,
         settings,
         trash: HashMap::new(),
         events: HashMap::new(),
-    };
+    }));
+    let watcher_state = shared.clone();
     tauri::Builder::default()
         .manage(probe::Probe::default())
-        .manage(Arc::new(Mutex::new(backend)))
+        .manage(shared)
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let state = watcher_state.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let quit = notetaker_runtime::platform::Instance::quit_requested();
+                    let show = notetaker_runtime::platform::Instance::show_requested();
+                    if quit {
+                        let busy = state
+                            .lock()
+                            .is_ok_and(|mut b| b.service.recording_status().phase != RecordingPhase::Idle);
+                        if busy {
+                            notetaker_runtime::platform::Instance::refuse_quit();
+                            if let Some(window) = handle.get_webview_window("main") {
+                                let _ = window.unminimize();
+                                let _ = window.show();
+                                let _ = window.set_focus();
+                            }
+                            let _ = handle.emit(
+                                "notetaker://notice",
+                                "Перед установкой или удалением завершите запись и обработку, затем повторите попытку.",
+                            );
+                        } else {
+                            handle.exit(0);
+                            return;
+                        }
+                    }
+                    if show && let Some(window) = handle.get_webview_window("main") {
+                        let _ = window.unminimize();
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             probe::rehearse,
             probe::cancel_rehearsal,
@@ -511,6 +648,14 @@ pub fn run() -> Result<()> {
             privacy_summary,
             readiness_checklist,
             preferences,
+            save_preferences,
+            app_info,
+            set_autostart,
+            open_logs_folder,
+            open_external_url,
+            open_os_settings,
+            check_updates,
+            install_update,
             list_sources,
             list_audio_devices,
             live_transcript,

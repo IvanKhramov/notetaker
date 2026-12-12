@@ -236,15 +236,27 @@ app_settings_schema!(
     toml::Value::String("copy_all".into())
 );
 impl AppSettings {
-    pub fn load() -> std::io::Result<Self> {
+    pub fn config_path() -> std::io::Result<std::path::PathBuf> {
         let dirs = directories::ProjectDirs::from("", "", "notetaker")
             .ok_or_else(|| std::io::Error::other("Нет каталога настроек"))?;
-        match std::fs::read_to_string(dirs.config_dir().join("app.toml")) {
+        Ok(dirs.config_dir().join("app.toml"))
+    }
+    pub fn load() -> std::io::Result<Self> {
+        match std::fs::read_to_string(Self::config_path()?) {
             Ok(text) => toml::from_str(&text)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
         }
+    }
+    pub fn save(&self) -> crate::Result<()> {
+        let path = Self::config_path()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = toml::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        crate::storage::atomic_write(&path, text.as_bytes())
     }
 }
 

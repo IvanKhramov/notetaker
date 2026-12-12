@@ -10,6 +10,27 @@ import { nativeBridge } from "./native";
 
 export type AudioChannel = "all" | "system" | "mic";
 
+export interface UpdateAvailable {
+  version: string;
+  tag: string;
+  highlights: string[];
+  notes_url: string;
+  can_auto_install: boolean;
+  download_url?: string;
+}
+
+export interface UpdateCheck {
+  current_version: string;
+  available?: UpdateAvailable;
+}
+
+export interface AppInfo {
+  version: string;
+  can_autostart: boolean;
+  autostart: boolean;
+  update_error?: string;
+}
+
 export interface Bridge {
   demo: boolean;
   live?: (id: string) => Promise<Meeting["segments"]>;
@@ -19,6 +40,12 @@ export interface Bridge {
   example?: () => Promise<Meeting>;
   processing?: () => Promise<Partial<Meeting>>;
   digest?: (start: string, end: string, folder: string) => Promise<string>;
+  appInfo?: () => Promise<AppInfo>;
+  setAutostart?: (enabled: boolean) => Promise<boolean>;
+  openLogs?: () => Promise<void>;
+  openUrl?: (url: string) => Promise<void>;
+  checkUpdates?: () => Promise<UpdateCheck>;
+  installUpdate?: () => Promise<string>;
   load(): Promise<Library>;
   save(meeting: Meeting, previous: Meeting): Promise<void>;
   preferences(settings: Preferences): Promise<void>;

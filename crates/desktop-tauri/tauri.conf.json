@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Notetaker",
-  "version": "0.41.0",
-  "identifier": "app.notetaker.desktop",
+  "productName": "notetaker",
+  "version": "0.42.0",
+  "identifier": "com.notetaker.app",
   "build": {
     "beforeDevCommand": "npm --prefix ../../ui run dev",
     "beforeBuildCommand": "npm --prefix ../../ui run build",
@@ -11,11 +11,24 @@
   },
   "app": {
     "windows": [
-      { "label": "main", "title": "Notetaker", "width": 1160, "height": 780, "minWidth": 720, "minHeight": 480 }
+      {
+        "label": "main",
+        "title": "notetaker",
+        "width": 1160,
+        "height": 780,
+        "minWidth": 720,
+        "minHeight": 480
+      }
     ],
     "security": {
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src 'none'; base-uri 'none'"
     }
   },
-  "bundle": { "active": false, "icon": ["../app/assets/notetaker-256.png", "../app/assets/notetaker.ico"] }
+  "bundle": {
+    "active": false,
+    "icon": [
+      "../app/assets/notetaker-256.png",
+      "../app/assets/notetaker.ico"
+    ]
+  }
 }
