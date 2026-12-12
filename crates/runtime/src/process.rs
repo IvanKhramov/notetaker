@@ -15,6 +15,19 @@ pub enum Kind {
     Embedding,
     Background,
 }
+
+/// Prevents Windows from opening a console/terminal window for a background child.
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Configures `command` so it never spawns a console window on Windows.
+pub fn hide_window(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
 #[derive(Default)]
 struct Registry {
     stopped: bool,
@@ -166,6 +179,16 @@ pub fn spawn(command: &mut Command, kind: Kind) -> io::Result<Child> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        let flags = match kind {
+            Kind::Embedding => CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+            Kind::Asr | Kind::Background => CREATE_NO_WINDOW,
+        };
+        command.creation_flags(flags);
+    }
     let mut child = command.spawn()?;
     #[cfg(windows)]
     // A job is only a crash backstop: a grandchild started before assignment can
@@ -247,7 +270,7 @@ fn terminate_tree(pid: u32) -> io::Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .creation_flags(0x0800_0000)
+        .creation_flags(CREATE_NO_WINDOW)
         .status()?;
     if !status.success() {
         return Err(io::Error::other(format!("taskkill failed: {status}")));
@@ -294,12 +317,12 @@ impl Job {
 #[cfg(all(test, windows))]
 #[test]
 fn failed_taskkill_falls_back_to_child_and_reaps_it() {
+    let mut cmd = Command::new("cmd.exe");
+    cmd.args(["/D", "/C", "set /p input="])
+        .stdin(std::process::Stdio::piped());
+    hide_window(&mut cmd);
     let mut state = State {
-        child: Command::new("cmd.exe")
-            .args(["/D", "/C", "set /p input="])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap(),
+        child: cmd.spawn().unwrap(),
     };
     let mut attempted = false;
     state

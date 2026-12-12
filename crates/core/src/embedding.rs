@@ -129,11 +129,7 @@ impl LocalEmbedder {
             } else {
                 Stdio::inherit()
             });
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000 | 0x00004000); // Hidden, below normal.
-        }
+        // process::spawn enforces CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS for Kind::Embedding.
         let child =
             notetaker_runtime::process::spawn(&mut command, Kind::Embedding).map_err(|error| {
                 Error::Embedding(format!("Не удалось запустить notetaker-embed: {error}"))

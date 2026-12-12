@@ -344,16 +344,18 @@ fn download_one(root: &Path, model: &ModelManifest) -> Result<()> {
         partials.push(partial);
     }
     if let Some((archive, _)) = model.unpack {
-        let status = std::process::Command::new("tar")
-            .arg("-xf")
-            .arg(extracted.join(archive))
-            .arg("-C")
-            .arg(&extracted)
-            .status()
-            .context("Не удалось запустить tar")?;
+        let output = notetaker_runtime::process::output(
+            std::process::Command::new("tar")
+                .arg("-xf")
+                .arg(extracted.join(archive))
+                .arg("-C")
+                .arg(&extracted),
+        )
+        .context("Не удалось запустить tar")?;
         ensure!(
-            status.success(),
-            "Не удалось распаковать {archive}: {status}"
+            output.status.success(),
+            "Не удалось распаковать {archive}: {}",
+            output.status
         );
     }
     check_files(&extracted, model)?;
