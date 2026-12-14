@@ -20,7 +20,7 @@ export function Settings({
   onCheckUpdates?: () => void;
   onToggleAutostart?: (enabled: boolean) => void;
 }) {
-  const { api, library, settings, error } = useWorkspace();
+  const { api, library, settings, setRetentionDays, error } = useWorkspace();
   const p = library.preferences;
   const [group, set] = useState("Основные");
   const [view, browse] = useState(p.provider);
@@ -176,10 +176,38 @@ export function Settings({
           )}
         </>
       ) : (
-        <p>
-          Оригиналы заметок и конспектов хранятся в библиотеке в формате
-          Markdown.
-        </p>
+        <>
+          <div className="item wrap">
+            <span className="grow">Хранение аудиозаписей</span>
+            <select
+              aria-label="Хранение аудиозаписей"
+              value={
+                p.retentionDays === null
+                  ? "forever"
+                  : String(p.retentionDays ?? 7)
+              }
+              onChange={(e) => {
+                const v = e.target.value;
+                setRetentionDays(v === "forever" ? null : Number(v));
+              }}
+            >
+              <option value="0">Сразу удалять после обработки</option>
+              <option value="7">7 дней</option>
+              <option value="30">30 дней</option>
+              {typeof p.retentionDays === "number" &&
+                ![0, 7, 30].includes(p.retentionDays) && (
+                  <option value={String(p.retentionDays)}>
+                    {p.retentionDays} дн.
+                  </option>
+                )}
+              <option value="forever">Хранить всегда</option>
+            </select>
+          </div>
+          <p className="muted">
+            Оригиналы заметок и конспектов хранятся в библиотеке в формате
+            Markdown.
+          </p>
+        </>
       )}
       <article className="panel detail">
         <h3>Как обрабатываются данные</h3>

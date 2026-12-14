@@ -24,6 +24,7 @@ const shortcut = (key: string) =>
   fireEvent.keyDown(document, { key, ctrlKey: true });
 const writeText = vi.fn(async (_s: string) => {});
 async function start(welcome = false) {
+  localStorage.clear();
   const api = preview();
   Object.defineProperty(navigator, "clipboard", {
     value: { writeText },
@@ -382,5 +383,43 @@ describe("Обзор и запись", () => {
       screen.getByRole("button", { name: "Удалить исключение «Duty»" }),
     );
     expect(screen.queryByText("Duty")).toBeNull();
+  });
+  it("удаляет аудиозапись встречи без потери конспекта и меняет срок хранения аудио", async () => {
+    await start();
+    fireEvent.click(button(/^Планирование спринта/));
+    await screen.findByLabelText("Название встречи");
+    fireEvent.click(button("Ещё"));
+    fireEvent.click(button("Удалить аудиозапись"));
+    expect(screen.getByText("Удалить аудиозапись?")).toBeInTheDocument();
+    fireEvent.click(button("Удалить аудио"));
+    await screen.findByText(/Аудиозапись удалена/);
+    fireEvent.click(button("Ещё"));
+    expect(screen.queryByText("Удалить аудиозапись")).toBeNull();
+
+    fireEvent.click(button("Настройки"));
+    fireEvent.click(button("Хранилище и приватность"));
+    const retention = screen.getByLabelText("Хранение аудиозаписей");
+    fireEvent.change(retention, { target: { value: "0" } });
+    await screen.findByText(/удаляется после успешной расшифровки/);
+    fireEvent.change(retention, { target: { value: "forever" } });
+    await screen.findByText(/без ограничения срока/);
+  });
+  it("удаляет встречи прямо из списка и массово с отменой", async () => {
+    await start();
+    fireEvent.click(
+      screen.getByRole("button", { name: "В корзину: Ретроспектива" }),
+    );
+    await screen.findByText("Встреча в корзине");
+    expect(screen.queryByText("Ретроспектива")).toBeNull();
+    fireEvent.click(button("Отменить"));
+    await screen.findByText("Ретроспектива");
+
+    fireEvent.click(screen.getByLabelText("Выбрать Ретроспектива"));
+    fireEvent.click(screen.getByLabelText("Выбрать Планирование спринта"));
+    fireEvent.click(button("В корзину"));
+    await screen.findByText("В корзине встреч · 2");
+    expect(screen.queryByText("Ретроспектива")).toBeNull();
+    fireEvent.click(button("Отменить"));
+    await screen.findByText("Ретроспектива");
   });
 });

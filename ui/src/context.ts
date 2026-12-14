@@ -35,6 +35,9 @@ export interface Workspace {
   settings: (changes: Partial<Preferences>) => void;
   addFolder: (name: string) => void;
   trash: (m: Meeting) => void;
+  trashMany: (meetings: Meeting[]) => void;
+  deleteAudio: (m: Meeting) => void;
+  setRetentionDays: (days: number | null) => void;
   merge: (m: Meeting) => void;
   copy: (text: string) => void;
   notify: (text: string) => void;

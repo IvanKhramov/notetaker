@@ -55,6 +55,8 @@ export interface Bridge {
   preferences(settings: Preferences): Promise<void>;
   folder(name: string): Promise<void>;
   trash(id: string): Promise<void>;
+  deleteAudio?: (id: string) => Promise<void>;
+  setRetentionDays?: (days: number | null) => Promise<string[]>;
   restore(id: string): Promise<void>;
   create(
     options: Preflight,

@@ -421,26 +421,87 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     enqueue(() => api.folder(name));
   }
   function trash(m: Meeting) {
+    if (recording?.id === m.id) return;
+    const wasOpen = page === "Встреча" && id === m.id;
     enqueue(() => api.trash(m.id))
       .then(() => {
         set((old) => ({
           ...old,
           meetings: old.meetings.filter((item) => item.id !== m.id),
         }));
-        go("Встречи");
+        if (wasOpen) go("Встречи");
         message({
           text: "Встреча в корзине",
           undo: () => {
             enqueue(() => api.restore(m.id))
               .then(() => {
                 set((old) => ({ ...old, meetings: [m, ...old.meetings] }));
-                open(m.id);
+                if (wasOpen) open(m.id);
               })
               .catch(error);
           },
         });
       })
       .catch(error);
+  }
+  function trashMany(list: Meeting[]) {
+    const targets = list.filter((m) => m.id !== recording?.id);
+    if (!targets.length) return;
+    if (targets.length === 1) {
+      trash(targets[0]);
+      return;
+    }
+    const targetIds = new Set(targets.map((m) => m.id));
+    enqueue(async () => {
+      for (const m of targets) await api.trash(m.id);
+    })
+      .then(() => {
+        set((old) => ({
+          ...old,
+          meetings: old.meetings.filter((item) => !targetIds.has(item.id)),
+        }));
+        if (page === "Встреча" && targetIds.has(id)) go("Встречи");
+        message({
+          text: `В корзине встреч · ${targets.length}`,
+          undo: () => {
+            enqueue(async () => {
+              for (const m of [...targets].reverse()) await api.restore(m.id);
+            })
+              .then(() => {
+                set((old) => ({
+                  ...old,
+                  meetings: [...targets, ...old.meetings],
+                }));
+              })
+              .catch(error);
+          },
+        });
+      })
+      .catch(error);
+  }
+  function deleteAudio(m: Meeting) {
+    if (recording?.id === m.id || !api.deleteAudio) return;
+    enqueue(() => api.deleteAudio!(m.id))
+      .then(() => {
+        replace({
+          ...m,
+          audio: undefined,
+          audioTracks: { system: false, mic: false },
+        });
+        notify("Аудиозапись удалена, заметки и конспект сохранены");
+      })
+      .catch(error);
+  }
+  function setRetentionDays(days: number | null) {
+    set((old) => ({
+      ...old,
+      preferences: { ...old.preferences, retentionDays: days },
+    }));
+    if (!api.setRetentionDays) return;
+    enqueue(async () => {
+      const privacy = await api.setRetentionDays!(days);
+      set((old) => ({ ...old, privacy }));
+    }).catch(error);
   }
   async function run(work: () => Promise<void>) {
     if (busy) return;
@@ -748,6 +809,9 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         settings,
         addFolder,
         trash,
+        trashMany,
+        deleteAudio,
+        setRetentionDays,
         merge,
         copy,
         notify,

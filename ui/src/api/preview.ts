@@ -30,6 +30,7 @@ export function example(): Meeting {
       "\n- [ ] Проверить аналитику | Иван | " +
       day(),
     attachments: ["Программа беты.pdf"],
+    audioTracks: { system: true, mic: true },
     evidence: "s2",
     segments: [
       {
@@ -155,6 +156,7 @@ export function seed(): Library {
     preferences: {
       name: me,
       calendar: true,
+      retentionDays: 7,
       provider: "Локальная модель",
       dark: false,
       onboarded: false,
@@ -196,6 +198,39 @@ export function preview(): Bridge {
       const m = data.meetings.find((m) => m.id === id)!;
       trash.set(id, m);
       data = { ...data, meetings: data.meetings.filter((m) => m.id !== id) };
+    },
+    async deleteAudio(id) {
+      data = {
+        ...data,
+        meetings: data.meetings.map((m) =>
+          m.id === id
+            ? {
+                ...m,
+                audio: undefined,
+                audioTracks: { system: false, mic: false },
+              }
+            : m,
+        ),
+      };
+    },
+    async setRetentionDays(days) {
+      data = {
+        ...data,
+        preferences: { ...data.preferences, retentionDays: days },
+      };
+      const audioStorage =
+        days === null
+          ? "Аудио хранится в папке встречи без ограничения срока."
+          : days === 0
+            ? "Аудио удаляется после успешной расшифровки."
+            : `Аудио хранится в папке встречи ${days} дн.`;
+      return [
+        audioStorage,
+        "Речь распознаётся на этом устройстве.",
+        data.preferences.provider,
+        "Отключена",
+        "По запросу",
+      ];
     },
     async restore(id) {
       const m = trash.get(id)!;

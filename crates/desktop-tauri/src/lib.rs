@@ -123,6 +123,9 @@ command!(trash_meeting(id: Uuid) -> (), |b| {
     b.trash.insert(id, receipt.trash_path);
     Ok(())
 });
+command!(delete_meeting_audio(id: Uuid) -> usize, |b| {
+    b.service.delete_meeting_audio(id)
+});
 command!(restore_trashed_meeting(id: Uuid) -> (), |b| {
     b.service
         .restore_trashed_meeting(b.trash.get(&id).context("Нет записи в корзине")?)?;
@@ -198,7 +201,13 @@ command!(preferences()->Value,|b|{
             || !b.library.list_meetings().unwrap_or_default().is_empty()
     });
     Ok(json!({"name":s.user_name,"dark":s.theme.as_str()==Some("dark"),"onboarded":onboarded,
-        "calendar":!s.calendars.is_empty(),"calendarIgnored":s.calendar_ignored,"provider":"По умолчанию","providers":providers,"hybrid":s.mode==Mode::Hybrid}))
+        "calendar":!s.calendars.is_empty(),"calendarIgnored":s.calendar_ignored,"retentionDays":s.retention_days,"provider":"По умолчанию","providers":providers,"hybrid":s.mode==Mode::Hybrid}))
+});
+command!(set_retention_days(days: Option<u32>) -> PrivacySummaryDto, |b| {
+    b.service.set_retention_days(days)?;
+    b.settings.retention_days = days;
+    b.settings.save()?;
+    Ok(b.service.privacy_summary())
 });
 command!(
     save_preferences(
@@ -699,6 +708,7 @@ pub fn run() -> Result<()> {
             list_folders,
             create_folder,
             trash_meeting,
+            delete_meeting_audio,
             restore_trashed_meeting,
             merge_conflict,
             edit_transcript,
@@ -707,6 +717,7 @@ pub fn run() -> Result<()> {
             readiness_checklist,
             preferences,
             save_preferences,
+            set_retention_days,
             app_info,
             set_autostart,
             open_logs_folder,
