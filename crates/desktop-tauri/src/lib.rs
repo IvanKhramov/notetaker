@@ -62,6 +62,7 @@ async fn blocking<T: Send + 'static>(
 macro_rules! command {
     ($name:ident($($arg:ident:$ty:ty),* $(,)?) -> $output:ty, |$b:ident| { $($body:tt)* }) => {
         #[tauri::command]
+        #[allow(clippy::too_many_arguments)]
         async fn $name(state: State<'_, Shared>, $($arg: $ty),*) -> Reply<$output> {
             let shared = state.inner().clone();
             blocking(move || {
@@ -410,9 +411,7 @@ command!(
                 .then(|| Duration::from_secs(u64::from(b.settings.auto_stop_minutes) * 60)),
             ..Default::default()
         };
-        if open_call_link.unwrap_or(false)
-            && let Some(url) = link
-        {
+        if let Some(url) = link.filter(|_| open_call_link.unwrap_or(false)) {
             notetaker_runtime::platform::open_url(&url)?;
         }
         let session = RecordingSession::start(
