@@ -7,6 +7,7 @@ import {
   PanelRight,
   Paperclip,
   Quote,
+  Sparkles,
   Trash2,
   VolumeX,
   Copy,
@@ -92,6 +93,8 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
     back,
     forward,
     go,
+    notify,
+    error,
   } = useWorkspace();
   const [mode, setMode] = useState(m.summary ? 0 : 1);
   const [menu, setMenu] = useState("");
@@ -100,10 +103,36 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
   const [find, setFind] = useState(false);
   const [comparison, compare] = useState(false);
   const [confirmAudioDelete, setConfirmAudioDelete] = useState(false);
+  const [generating, setGenerating] = useState(false);
   const [oldSummary, remember] = useState<string>();
+  const hadSummary = useRef(Boolean(m.summary.trim()));
   const hasAudio = Boolean(
     m.audio || m.audioTracks?.mic || m.audioTracks?.system,
   );
+  const canGenerateSummary =
+    !m.summary.trim() &&
+    recording?.id !== m.id &&
+    (m.stage === undefined || m.stage >= 4) &&
+    (m.segments.length > 0 || m.notes.trim().length > 0);
+  useEffect(() => {
+    const nowHas = Boolean(m.summary.trim());
+    if (!hadSummary.current && nowHas && mode === 1) setMode(0);
+    hadSummary.current = nowHas;
+  }, [m.summary, mode]);
+  async function generateSummary() {
+    if (generating) return;
+    setGenerating(true);
+    try {
+      const summary = await api.generate(m, "Обычный");
+      save(m, { summary });
+      setMode(0);
+      notify("Конспект создан");
+    } catch (e) {
+      error(e);
+    } finally {
+      setGenerating(false);
+    }
+  }
   const title = useRef<HTMLInputElement>(null);
   const root = useRef<HTMLElement>(null);
   const evidence = m.segments.find((s) => s.id === m.evidence);
@@ -287,6 +316,16 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
             change={(s) => setMode(modes.indexOf(s))}
           />
           <button onClick={() => compare(true)}>Шаблон</button>
+          {canGenerateSummary && (
+            <button
+              className="primary"
+              disabled={generating}
+              onClick={() => void generateSummary()}
+            >
+              <Sparkles />
+              {generating ? "Создаю конспект…" : "Создать конспект"}
+            </button>
+          )}
           {oldSummary !== undefined && (
             <button
               onClick={() => {
@@ -309,13 +348,22 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
         )}
         {mode !== 1 && (
           <div className={!mode ? "ai" : ""}>
-            <Editor
-              key={"summary" + mode}
-              label="Конспект"
-              text={m.summary}
-              update={(summary) => save(m, { summary })}
-              readOnly={!mode}
-            />
+            {!mode &&
+            !m.summary.trim() &&
+            !m.notes.trim() &&
+            (stage === undefined || stage >= 4) ? (
+              <p className="muted">
+                Конспект ещё не создан. Нажмите «Создать конспект» выше.
+              </p>
+            ) : (
+              <Editor
+                key={"summary" + mode}
+                label="Конспект"
+                text={m.summary}
+                update={(summary) => save(m, { summary })}
+                readOnly={!mode}
+              />
+            )}
             {evidence && !mode && (
               <div className="popup source">
                 <button onClick={() => show("quote")}>

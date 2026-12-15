@@ -122,6 +122,9 @@ export function nativeBridge(): Bridge {
   let active = "";
   let provider: string | undefined;
   let exampleId = "";
+  let summaryJob:
+    | { id: string; done: boolean; result?: Partial<Meeting>; err?: unknown }
+    | undefined;
   return {
     demo: false,
     live: (id) => invoke("live_transcript", { id }),
@@ -306,12 +309,16 @@ export function nativeBridge(): Bridge {
           notes,
         },
       );
-      if (record) active = d.meta.id;
+      if (record) {
+        active = d.meta.id;
+        summaryJob = undefined;
+      }
       return meeting(d);
     },
     async status() {
       const s = await invoke<State>("recording_status");
       if (s.phase === "idle") return;
+      if (s.meeting_id) active = s.meeting_id;
       return {
         id: s.meeting_id,
         elapsed: s.elapsed_ms / 1000,
@@ -326,15 +333,59 @@ export function nativeBridge(): Bridge {
       await invoke(paused ? "pause_recording" : "resume_recording");
     },
     async stop() {
+      summaryJob = undefined;
       await invoke("stop_recording");
       return { ...(await get(active)), stage: 0 };
     },
     async processing() {
+      if (summaryJob && summaryJob.id === active) {
+        if (!summaryJob.done) return { stage: 3, eta: undefined };
+        const finished = summaryJob;
+        summaryJob = undefined;
+        if (finished.err) {
+          throw Error(
+            "Запись сохранена, конспект не создан: " + String(finished.err),
+          );
+        }
+        return finished.result ?? { ...(await get(active)), stage: 4 };
+      }
       const s = await invoke<State>("recording_status");
+      if (s.meeting_id) active = s.meeting_id;
       if (s.phase === "idle") {
         if (s.channel_warnings.length && !s.milestones.includes("ready"))
           throw Error(s.channel_warnings.join("\n"));
-        return { ...(await get(active)), stage: 4 };
+        const latest = await get(active);
+        if (
+          latest.summary.trim() ||
+          (latest.segments.length === 0 && !latest.notes.trim())
+        ) {
+          return { ...latest, stage: 4 };
+        }
+        const job: NonNullable<typeof summaryJob> = {
+          id: active,
+          done: false,
+        };
+        summaryJob = job;
+        void invoke<{
+          generated: boolean;
+          skipped: boolean;
+          warnings?: string[];
+          meeting?: Detail;
+        }>("auto_summarize", {
+          id: active,
+          provider,
+        })
+          .then((res) => {
+            job.result = res.meeting
+              ? { ...meeting(res.meeting), stage: 4 }
+              : { ...latest, stage: 4 };
+            job.done = true;
+          })
+          .catch((e) => {
+            job.err = e;
+            job.done = true;
+          });
+        return { ...latest, stage: 3, eta: undefined };
       }
       const stage = [
         "audio_saved",

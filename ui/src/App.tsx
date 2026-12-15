@@ -747,6 +747,14 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         }));
       } catch (e) {
         clearInterval(t);
+        set((old) => ({
+          ...old,
+          meetings: old.meetings.map((m) =>
+            m.id === processingId
+              ? { ...m, stage: undefined, eta: undefined }
+              : m,
+          ),
+        }));
         error(e);
       } finally {
         pending = false;
