@@ -427,6 +427,17 @@ main,
 .meeting > small {
   white-space: nowrap;
 }
+.meeting-trash {
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.meeting:hover .meeting-trash,
+.meeting:focus-within .meeting-trash {
+  opacity: 1;
+}
+.meeting-trash:hover:enabled {
+  color: var(--red);
+}
 .selection {
   display: grid;
   place-items: center;

@@ -10,6 +10,7 @@ import {
   Clock3,
   RefreshCw,
   EyeOff,
+  Trash2,
 } from "lucide-react";
 import { useWorkspace } from "../context";
 import {
@@ -153,6 +154,8 @@ export function LibraryView() {
     prepare,
     save,
     addFolder,
+    trash,
+    trashMany,
     recording,
     calendarBusy,
     refreshCalendar,
@@ -357,6 +360,24 @@ export function LibraryView() {
           />
           <button onClick={() => setNew(true)}>Новая папка</button>
           <button
+            className="danger"
+            disabled={
+              !meetings.some(
+                (m) => ids.includes(m.id) && m.id !== recording?.id,
+              )
+            }
+            onClick={() => {
+              const selected = meetings.filter(
+                (m) => ids.includes(m.id) && m.id !== recording?.id,
+              );
+              select([]);
+              anchor.current = null;
+              trashMany(selected);
+            }}
+          >
+            <Trash2 />В корзину
+          </button>
+          <button
             onClick={() => {
               select([]);
               anchor.current = null;
@@ -399,6 +420,15 @@ export function LibraryView() {
             <Status m={m} />
             <small>{Math.ceil(m.duration / 60)} мин</small>
             <small>{m.time}</small>
+            <button
+              className="icon meeting-trash muted"
+              aria-label={"В корзину: " + m.title}
+              title="В корзину"
+              disabled={recording?.id === m.id}
+              onClick={() => trash(m)}
+            >
+              <Trash2 />
+            </button>
           </div>
         </div>
       ))}

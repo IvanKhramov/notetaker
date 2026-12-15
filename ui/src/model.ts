@@ -51,6 +51,7 @@ export type Preferences = {
   provider: string;
   calendar: boolean;
   calendarIgnored?: string[];
+  retentionDays?: number | null;
   dark: boolean;
   onboarded: boolean;
 };

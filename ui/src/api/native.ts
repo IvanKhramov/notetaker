@@ -173,6 +173,7 @@ export function nativeBridge(): Bridge {
       const stored = JSON.parse(localStorage.getItem(preferenceKey) ?? "{}");
       if (!prefs.providers.includes(stored.provider)) delete stored.provider;
       delete stored.calendarIgnored;
+      delete stored.retentionDays;
       provider = stored.provider;
       devices = (await invoke<Device[]>("list_audio_devices"))
         .filter((d) => d.channel === "mic")
@@ -271,6 +272,22 @@ export function nativeBridge(): Bridge {
     },
     async trash(id) {
       if (id !== exampleId) await invoke("trash_meeting", { id });
+    },
+    async deleteAudio(id) {
+      if (id !== exampleId) await invoke("delete_meeting_audio", { id });
+    },
+    async setRetentionDays(days) {
+      const privacy = await invoke<Record<string, string>>(
+        "set_retention_days",
+        { days },
+      );
+      return [
+        privacy.audio_storage,
+        privacy.transcription,
+        privacy.ai_processing,
+        privacy.library_sync,
+        privacy.ktalk_access,
+      ];
     },
     async restore(id) {
       if (id !== exampleId) await invoke("restore_trashed_meeting", { id });

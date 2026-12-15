@@ -607,3 +607,43 @@ fn desktop_can_share_service_behind_a_mutex() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<std::sync::Mutex<NotetakerService>>();
 }
+
+#[test]
+fn delete_meeting_audio_keeps_document_and_updates_retention_summary() {
+    let (_dir, lib, mut service) = setup();
+    let (id, meeting) = create(&lib, "Синк команды");
+    fs::write(meeting.mic_audio_path(), b"OggS-mic").unwrap();
+    fs::write(meeting.system_audio_path(), b"OggS-sys").unwrap();
+    let before = service.get_meeting(id).unwrap();
+    assert_eq!(before.audio_status, AudioStatus::Available);
+    assert!(before.audio_paths.mic.is_some());
+    assert!(before.audio_paths.system.is_some());
+
+    let removed = service.delete_meeting_audio(id).unwrap();
+    assert_eq!(removed, 2);
+    assert!(!meeting.mic_audio_path().exists());
+    assert!(!meeting.system_audio_path().exists());
+
+    let after = service.get_meeting(id).unwrap();
+    assert_eq!(after.audio_status, AudioStatus::Expired);
+    assert!(after.audio_paths.mic.is_none());
+    assert!(after.audio_paths.system.is_none());
+    assert_eq!(after.notes, before.notes);
+    assert_eq!(after.enhanced, before.enhanced);
+
+    service.set_retention_days(Some(0)).unwrap();
+    assert!(
+        service
+            .privacy_summary()
+            .audio_storage
+            .contains("удаляется после")
+    );
+    service.set_retention_days(None).unwrap();
+    assert!(
+        service
+            .privacy_summary()
+            .audio_storage
+            .contains("без ограничения")
+    );
+    assert!(service.set_retention_days(Some(40_000)).is_err());
+}

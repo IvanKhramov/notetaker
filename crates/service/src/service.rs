@@ -267,6 +267,28 @@ impl NotetakerService {
         })
     }
 
+    pub fn delete_meeting_audio(&self, id: Uuid) -> Result<usize> {
+        ensure!(
+            self.recording.as_ref().is_none_or(|r| r.id() != id),
+            "Запись ещё не завершена"
+        );
+        let meeting = self.meeting(id)?;
+        let removed = meeting.delete_audio()?;
+        let mut meta = meeting.read_meta()?;
+        meta.audio_expires_at = Some(chrono::Utc::now());
+        meeting.write_meta(&meta)?;
+        Ok(removed.len())
+    }
+
+    pub fn set_retention_days(&mut self, retention_days: Option<u32>) -> Result<()> {
+        ensure!(
+            retention_days.is_none_or(|days| days <= 36_500),
+            "Срок хранения аудио должен быть от 0 до 36500 дней"
+        );
+        self.settings.retention_days = retention_days;
+        Ok(())
+    }
+
     /// Accept only a direct child of this library's real trash directory. A
     /// collision leaves both folders intact so the user can resolve it first.
     pub fn restore_trashed_meeting(&self, trash_path: impl AsRef<Path>) -> Result<Uuid> {

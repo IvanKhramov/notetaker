@@ -8,6 +8,7 @@ import {
   Paperclip,
   Quote,
   Trash2,
+  VolumeX,
   Copy,
   X,
 } from "lucide-react";
@@ -22,7 +23,7 @@ import {
 } from "../model";
 import { Editor, Find } from "./Editor";
 import { Transcript } from "./Transcript";
-import { Choices } from "./Common";
+import { Choices, Modal } from "./Common";
 import { Template } from "./Compare";
 
 function withoutAttachment(markdown: string, path: string) {
@@ -83,6 +84,7 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
     person,
     copy,
     trash,
+    deleteAudio,
     merge,
     recording,
     canBack,
@@ -97,7 +99,11 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
   const [split, toggle] = useState(!!segment);
   const [find, setFind] = useState(false);
   const [comparison, compare] = useState(false);
+  const [confirmAudioDelete, setConfirmAudioDelete] = useState(false);
   const [oldSummary, remember] = useState<string>();
+  const hasAudio = Boolean(
+    m.audio || m.audioTracks?.mic || m.audioTracks?.system,
+  );
   const title = useRef<HTMLInputElement>(null);
   const root = useRef<HTMLElement>(null);
   const evidence = m.segments.find((s) => s.id === m.evidence);
@@ -209,6 +215,19 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
                   >
                     Переименовать
                   </button>
+                  {hasAudio && api.deleteAudio && (
+                    <button
+                      className="danger"
+                      disabled={recording?.id === m.id}
+                      onClick={() => {
+                        setMenu("");
+                        setConfirmAudioDelete(true);
+                      }}
+                    >
+                      <VolumeX />
+                      Удалить аудиозапись
+                    </button>
+                  )}
                   <button
                     className="danger"
                     disabled={recording?.id === m.id}
@@ -360,6 +379,31 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
             setMode(0);
           }}
         />
+      )}
+      {confirmAudioDelete && (
+        <Modal
+          title="Удалить аудиозапись?"
+          close={() => setConfirmAudioDelete(false)}
+        >
+          <p>
+            Аудиодорожки этой встречи будут удалены с диска. Заметки, транскрипт
+            и конспект останутся.
+          </p>
+          <div className="line">
+            <span className="grow" />
+            <button onClick={() => setConfirmAudioDelete(false)}>Отмена</button>
+            <button
+              className="danger"
+              onClick={() => {
+                setConfirmAudioDelete(false);
+                deleteAudio(m);
+              }}
+            >
+              <VolumeX />
+              Удалить аудио
+            </button>
+          </div>
+        </Modal>
       )}
     </section>
   );

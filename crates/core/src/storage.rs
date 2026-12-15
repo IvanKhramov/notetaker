@@ -220,31 +220,7 @@ impl Library {
             {
                 continue;
             }
-            let audio = meeting.path.join("audio");
-            let metadata = match fs::symlink_metadata(&audio) {
-                Ok(metadata) => metadata,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            };
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                continue;
-            }
-            for entry in fs::read_dir(audio)? {
-                let entry = entry?;
-                if entry.file_type()?.is_dir() {
-                    if entry.file_name() == ".work" {
-                        fs::remove_dir_all(entry.path())?;
-                        removed.push(entry.path());
-                    }
-                    continue;
-                }
-                let path = entry.path();
-                match fs::remove_file(&path) {
-                    Ok(()) => removed.push(path),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
+            removed.extend(meeting.delete_audio()?);
         }
         removed.sort();
         Ok(removed)
@@ -254,6 +230,39 @@ impl Library {
 impl Meeting {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Remove all recorded audio files and final-pass scratch inside `audio/`,
+    /// keeping notes, summary, transcript and attachments intact.
+    pub fn delete_audio(&self) -> Result<Vec<PathBuf>> {
+        let audio = self.path.join("audio");
+        let metadata = match fs::symlink_metadata(&audio) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Ok(Vec::new());
+        }
+        let mut removed = Vec::new();
+        for entry in fs::read_dir(audio)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                if entry.file_name() == ".work" {
+                    fs::remove_dir_all(entry.path())?;
+                    removed.push(entry.path());
+                }
+                continue;
+            }
+            let path = entry.path();
+            match fs::remove_file(&path) {
+                Ok(()) => removed.push(path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        removed.sort();
+        Ok(removed)
     }
 
     /// Resolve each existing source inside this meeting, including symlinks and
