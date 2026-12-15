@@ -434,4 +434,14 @@ describe("Обзор и запись", () => {
     await screen.findByText("Конспект создан");
     expect(screen.queryByRole("button", { name: "Создать конспект" })).toBeNull();
   });
+  it("позволяет сразу начать запись встречи из календаря без открытия ссылки", async () => {
+    await start();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Записать «Планирование спринта»" }),
+    );
+    await screen.findByText("Пауза");
+    expect(screen.getByLabelText("Название встречи")).toHaveValue(
+      "Планирование спринта",
+    );
+  });
 });

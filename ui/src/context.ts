@@ -30,7 +30,12 @@ export interface Workspace {
   showExample: () => void;
   person: (name: string) => void;
   prepare: (event: Appointment) => void;
-  create: (event?: Appointment, notes?: string, record?: boolean) => void;
+  create: (
+    event?: Appointment,
+    notes?: string,
+    record?: boolean,
+    openCallLink?: boolean,
+  ) => void;
   save: (m: Meeting, changes: Partial<Meeting>) => void;
   settings: (changes: Partial<Preferences>) => void;
   addFolder: (name: string) => void;

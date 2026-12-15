@@ -346,6 +346,7 @@ command!(
         microphone: Option<String>,
         source: String,
         series: Option<String>,
+        open_call_link: Option<bool>,
     ) -> MeetingDetail,
     |b| {
         ensure!(
@@ -409,7 +410,9 @@ command!(
                 .then(|| Duration::from_secs(u64::from(b.settings.auto_stop_minutes) * 60)),
             ..Default::default()
         };
-        if let Some(url) = link {
+        if open_call_link.unwrap_or(false)
+            && let Some(url) = link
+        {
             notetaker_runtime::platform::open_url(&url)?;
         }
         let session = RecordingSession::start(

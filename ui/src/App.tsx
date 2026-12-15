@@ -515,7 +515,12 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
       lock(false);
     }
   }
-  function create(event?: Appointment, notes = "", start = true) {
+  function create(
+    event?: Appointment,
+    notes = "",
+    start = true,
+    openCallLink = false,
+  ) {
     void run(async () => {
       const m = await api.create(
         { ...options, folder: event?.folder ?? (folder || options.folder) },
@@ -524,6 +529,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         notes,
         start,
         event?.url,
+        openCallLink,
       );
       set((old) => ({ ...old, meetings: [m, ...old.meetings] }));
       open(m.id);

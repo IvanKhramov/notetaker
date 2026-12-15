@@ -295,7 +295,7 @@ export function nativeBridge(): Bridge {
     async restore(id) {
       if (id !== exampleId) await invoke("restore_trashed_meeting", { id });
     },
-    async create(options, title, series, notes, record) {
+    async create(options, title, series, notes, record, _url, openCallLink) {
       const microphone = devices.find((d) => d.name === options.mic)?.id;
       const d = await invoke<Detail>(
         record ? "start_recording" : "create_meeting",
@@ -307,6 +307,7 @@ export function nativeBridge(): Bridge {
           source: options.app,
           series,
           notes,
+          openCallLink: Boolean(openCallLink),
         },
       );
       if (record) {
