@@ -10,6 +10,7 @@ import {
   Clock3,
   RefreshCw,
   EyeOff,
+  ExternalLink,
   Trash2,
 } from "lucide-react";
 import { useWorkspace } from "../context";
@@ -325,10 +326,23 @@ export function LibraryView() {
                       <button
                         disabled={!!recording}
                         className="primary"
-                        onClick={() => create(event)}
+                        aria-label={`Записать «${event.title}»`}
+                        title="Начать запись этой встречи (не открывая ссылку звонка)"
+                        onClick={() => create(event, "", true, false)}
                       >
-                        Войти и записать
+                        Записать
                       </button>
+                      {event.url && (
+                        <button
+                          disabled={!!recording}
+                          aria-label={`Войти и записать «${event.title}»`}
+                          title="Открыть ссылку звонка и начать запись"
+                          onClick={() => create(event, "", true, true)}
+                        >
+                          <ExternalLink />
+                          Войти
+                        </button>
+                      )}
                       <button onClick={() => prepare(event)}>
                         Подготовиться
                         <ChevronRight />

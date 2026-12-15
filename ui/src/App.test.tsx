@@ -422,4 +422,26 @@ describe("Обзор и запись", () => {
     fireEvent.click(button("Отменить"));
     await screen.findByText("Ретроспектива");
   });
+  it("показывает кнопку «Создать конспект» для встречи без конспекта и создаёт его по клику", async () => {
+    await start();
+    fireEvent.click(screen.getAllByText("Подготовиться")[0]);
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getAllByRole("checkbox")[0]);
+    fireEvent.click(within(dialog).getByRole("button", { name: /Вставить в заметки/ }));
+    await screen.findByLabelText("Название встречи");
+    const gen = await screen.findByRole("button", { name: "Создать конспект" });
+    fireEvent.click(gen);
+    await screen.findByText("Конспект создан");
+    expect(screen.queryByRole("button", { name: "Создать конспект" })).toBeNull();
+  });
+  it("позволяет сразу начать запись встречи из календаря без открытия ссылки", async () => {
+    await start();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Записать «Планирование спринта»" }),
+    );
+    await screen.findByText("Пауза");
+    expect(screen.getByLabelText("Название встречи")).toHaveValue(
+      "Планирование спринта",
+    );
+  });
 });

@@ -56,6 +56,64 @@ it("вызывает IPC в Tauri, не подменяет сбой демоби
       "save_preferences",
       { name: "Иван", dark: true, onboarded: true },
     ]);
+
+    const detailWithoutSummary = {
+      meta: {
+        id: "m-auto",
+        title: "1-1",
+        started_at: "2026-12-15T09:00:00Z",
+        mode: "hybrid",
+      },
+      duration_secs: 60,
+      notes: "",
+      enhanced: "",
+      grouped_transcript: [
+        {
+          speaker: "Иван",
+          segments: [{ id: "s1", start_ms: 0, text: "Привет" }],
+        },
+      ],
+      participants: ["Иван"],
+      attachments: [],
+      audio_status: "available",
+      audio_paths: {},
+      sync_conflicts: [],
+      merged_blocks: [],
+    };
+    const detailWithSummary = {
+      ...detailWithoutSummary,
+      enhanced: "## Итоги\n\nГотовый конспект",
+    };
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "recording_status") {
+        return {
+          phase: "idle",
+          meeting_id: "m-auto",
+          elapsed_ms: 60000,
+          mic_level: 0,
+          system_level: 0,
+          milestones: ["ready"],
+          channel_warnings: [],
+        };
+      }
+      if (cmd === "get_meeting") return detailWithoutSummary;
+      if (cmd === "auto_summarize") {
+        return {
+          generated: true,
+          skipped: false,
+          warnings: [],
+          meeting: detailWithSummary,
+        };
+      }
+      return undefined;
+    });
+    const stage3 = await api.processing?.();
+    expect(stage3?.stage).toBe(3);
+    expect(stage3?.segments?.length).toBe(1);
+    await new Promise((r) => setTimeout(r, 0));
+    const stage4 = await api.processing?.();
+    expect(stage4?.stage).toBe(4);
+    expect(stage4?.summary).toContain("Готовый конспект");
   } finally {
     vi.unstubAllGlobals();
   }

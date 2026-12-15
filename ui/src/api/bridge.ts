@@ -65,6 +65,7 @@ export interface Bridge {
     notes: string,
     record: boolean,
     url?: string,
+    openCallLink?: boolean,
   ): Promise<Meeting>;
   pause(paused: boolean): Promise<void>;
   status(): Promise<Recording | undefined>;

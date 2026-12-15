@@ -13,12 +13,12 @@ use anyhow::{Context, Result, ensure};
 use chrono::{Local, NaiveDate, Utc};
 use notetaker_capture::{LiveOptions, inventory, live_sources};
 use notetaker_core::{
-    Meeting, MeetingMeta,
+    Meeting, MeetingMeta, Vocabulary,
     calendar::{EventLink, is_allowed_call_link},
     sharing::MergeChoice,
 };
 use notetaker_llm::{self as llm, Cancellation, Config, OsCredentialStore, ktalk};
-use notetaker_pipeline::{AsrConfig, RecordingConfig, RecordingSession};
+use notetaker_pipeline::{AsrConfig, DiarizationConfig, RecordingConfig, RecordingSession};
 use notetaker_runtime::diagnostics;
 use notetaker_service::{
     AppSettings, AudioDeviceDto, DigestDto, Library, MeetingDetail, MeetingEntry, MeetingListItem,
@@ -62,6 +62,7 @@ async fn blocking<T: Send + 'static>(
 macro_rules! command {
     ($name:ident($($arg:ident:$ty:ty),* $(,)?) -> $output:ty, |$b:ident| { $($body:tt)* }) => {
         #[tauri::command]
+        #[allow(clippy::too_many_arguments)]
         async fn $name(state: State<'_, Shared>, $($arg: $ty),*) -> Reply<$output> {
             let shared = state.inner().clone();
             blocking(move || {
@@ -203,18 +204,21 @@ command!(preferences()->Value,|b|{
     Ok(json!({"name":s.user_name,"dark":s.theme.as_str()==Some("dark"),"onboarded":onboarded,
         "calendar":!s.calendars.is_empty(),"calendarIgnored":s.calendar_ignored,"retentionDays":s.retention_days,"provider":"По умолчанию","providers":providers,"hybrid":s.mode==Mode::Hybrid}))
 });
-command!(set_retention_days(days: Option<u32>) -> PrivacySummaryDto, |b| {
-    b.service.set_retention_days(days)?;
-    b.settings.retention_days = days;
-    b.settings.save()?;
-    Ok(b.service.privacy_summary())
-});
+command!(
+    set_retention_days(days: Option<u32>) -> PrivacySummaryDto,
+    |b| {
+        b.service.set_retention_days(days)?;
+        b.settings.retention_days = days;
+        b.settings.save()?;
+        Ok(b.service.privacy_summary())
+    }
+);
 command!(
     save_preferences(
         name: String,
         dark: bool,
         onboarded: bool,
-        calendar_ignored: Option<Vec<String>>
+        calendar_ignored: Option<Vec<String>>,
     ) -> (),
     |b| {
         b.settings.user_name = name;
@@ -343,6 +347,7 @@ command!(
         microphone: Option<String>,
         source: String,
         series: Option<String>,
+        open_call_link: Option<bool>,
     ) -> MeetingDetail,
     |b| {
         ensure!(
@@ -388,8 +393,16 @@ command!(
             ..Default::default()
         })?;
         let mut asr = AsrConfig::new(&b.settings.model)?;
+        asr.provider = b.settings.asr_acceleration;
         asr.num_threads = b.settings.asr_threads;
+        asr.vocabulary = Vocabulary::with_library(&b.settings.vocabulary, b.library.root())?;
         let options = RecordingConfig {
+            diarization: DiarizationConfig {
+                enabled: b.settings.diarize,
+                speakers: b.settings.speakers,
+                voice_library: b.settings.voice_library,
+                automatic_voice_names: b.settings.automatic_voice_names,
+            },
             retention: b
                 .settings
                 .retention_days
@@ -398,7 +411,7 @@ command!(
                 .then(|| Duration::from_secs(u64::from(b.settings.auto_stop_minutes) * 60)),
             ..Default::default()
         };
-        if let Some(url) = link {
+        if let Some(url) = link.filter(|_| open_call_link.unwrap_or(false)) {
             notetaker_runtime::platform::open_url(&url)?;
         }
         let session = RecordingSession::start(
@@ -496,7 +509,12 @@ async fn summary_candidate(
             provider.as_deref(),
         )?;
         let provider = llm::create_provider(selected, meta.mode, Cancellation::default())?;
-        let tpl = llm::Template::load(lib.root(), template_id(&template))?;
+        let tpl_id = if template == "Обычный" {
+            meta.template.as_deref().unwrap_or("general")
+        } else {
+            template_id(&template)
+        };
+        let tpl = llm::Template::load(lib.root(), tpl_id)?;
         llm::enhance(
             &meta,
             &m.read_notes()?,
@@ -505,6 +523,56 @@ async fn summary_candidate(
             provider.as_ref(),
             &mut |_| {},
         )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn auto_summarize(
+    state: State<'_, Shared>,
+    id: Uuid,
+    provider: Option<String>,
+) -> Reply<Value> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let (auto_summary, lib) = {
+            let b = shared
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Сервис недоступен"))?;
+            (b.settings.auto_summary, b.library.clone())
+        };
+        if !auto_summary {
+            return Ok(json!({ "generated": false, "skipped": true, "warnings": [] }));
+        }
+        let m = lookup(&lib, id)?;
+        let meta = m.read_meta()?;
+        let transcript = m.read_transcript()?;
+        let notes = m.read_notes()?;
+        if transcript.segments.is_empty() && notes.trim().is_empty() {
+            return Ok(json!({ "generated": false, "skipped": true, "warnings": [] }));
+        }
+        let tpl_id = meta.template.as_deref().unwrap_or("general");
+        let tpl = llm::Template::load(lib.root(), tpl_id)?;
+        let selected = Config::load()?.select_scenario(
+            meta.mode,
+            llm::Scenario::Summary,
+            provider.as_deref(),
+        )?;
+        let llm_provider = llm::create_provider(selected, meta.mode, Cancellation::default())?;
+        let outcome =
+            llm::enhance_meeting_if_unedited(&m, tpl_id, &tpl, llm_provider.as_ref(), &mut |_| {})?;
+        let _ = lib.reindex_incremental();
+        let detail = shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Сервис недоступен"))?
+            .service
+            .get_meeting(id)?;
+        Ok(json!({
+            "generated": true,
+            "skipped": false,
+            "warnings": outcome.warnings,
+            "meeting": detail,
+        }))
     })
     .await
 }
@@ -737,6 +805,7 @@ pub fn run() -> Result<()> {
             meeting_audio,
             ask,
             summary_candidate,
+            auto_summarize,
             ktalk_names,
             calendar_events
         ])
