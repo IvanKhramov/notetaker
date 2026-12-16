@@ -594,7 +594,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     PreparedWrite::new(path, bytes)?.persist(path)
 }
 
-fn slug(title: &str) -> String {
+pub(crate) fn slug(title: &str) -> String {
     let mut slug = String::new();
     for ch in deunicode::deunicode(title).chars() {
         if ch.is_ascii_alphanumeric() {

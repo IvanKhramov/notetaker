@@ -28,6 +28,7 @@ import { MeetingView } from "./components/MeetingView";
 import { Tasks, People, Series, Digest } from "./components/Overview";
 import { Settings, Onboarding } from "./components/Settings";
 import { Chat, Composer, Recorder } from "./components/Dock";
+import { AnalyzeModal } from "./components/AnalyzeModal";
 
 export function App({ backend }: { backend?: Bridge }) {
   const [api] = useState(() => backend ?? bridge());
@@ -103,6 +104,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     template: "Обычный",
   });
   const [history, chat] = useState<Record<string, ChatMessage[]>>({});
+  const [analyzeChatOpen, setAnalyzeChatOpen] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const queue = useRef(Promise.resolve());
   const tasks = useMemo(
@@ -112,6 +114,23 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   const current = library.meetings.find((m) => m.id === id);
   const scope = current?.title || folder || "Вся библиотека";
   const scopeKey = id ? "meeting:" + id : "folder:" + folder;
+
+  useEffect(() => {
+    if (!api.chatHistory) return;
+    let cancelled = false;
+    api
+      .chatHistory({ id: id || undefined, folder: folder || undefined })
+      .then((entries) => {
+        if (cancelled || !entries.length) return;
+        chat((old) =>
+          old[scopeKey]?.length ? old : { ...old, [scopeKey]: entries },
+        );
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [api, id, folder, scopeKey]);
 
   function notify(text: string) {
     message({ text });
@@ -900,11 +919,45 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
               />
             )}
             {page === "Чат" && (
-              <Chat
-                history={history[scopeKey] ?? []}
-                scope={scope}
-                send={send}
-              />
+              <>
+                <Chat
+                  history={history[scopeKey] ?? []}
+                  scope={scope}
+                  send={send}
+                  onAnalyze={
+                    api.runAnalysis ? () => setAnalyzeChatOpen(true) : undefined
+                  }
+                  onClear={
+                    api.clearChatHistory
+                      ? () => {
+                          void api
+                            .clearChatHistory?.({
+                              id: id || undefined,
+                              folder: folder || undefined,
+                            })
+                            .then(() => {
+                              chat((old) => ({ ...old, [scopeKey]: [] }));
+                              notify("История чата очищена");
+                            })
+                            .catch(error);
+                        }
+                      : undefined
+                  }
+                />
+                {analyzeChatOpen && (
+                  <AnalyzeModal
+                    scope={
+                      current
+                        ? { kind: "meeting", id: current.id }
+                        : folder
+                          ? { kind: "folder", name: folder }
+                          : { kind: "all" }
+                    }
+                    scopeLabel={scope}
+                    close={() => setAnalyzeChatOpen(false)}
+                  />
+                )}
+              </>
             )}
           </div>
           <footer>

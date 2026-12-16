@@ -444,4 +444,48 @@ describe("Обзор и запись", () => {
       "Планирование спринта",
     );
   });
+  it("подключает Яндекс Диск и Google Drive, переключает галочки выгрузки и запускает синк", async () => {
+    await start();
+    fireEvent.click(button("Настройки"));
+    fireEvent.click(button("Подключения"));
+    fireEvent.click(button("Подключить Яндекс Диск"));
+    await screen.findByText(/Яндекс Диск \(user@yandex\.ru\)/);
+    fireEvent.click(button("Подключить Google Drive"));
+    await screen.findByText(/Google Drive \(user@gmail\.com\)/);
+
+    const allToggles = screen.getAllByLabelText("Выгружать всё");
+    expect(allToggles.length).toBe(2);
+    expect(allToggles[0]).not.toBeChecked();
+    fireEvent.click(allToggles[0]);
+    expect(allToggles[0]).toBeChecked();
+    const audioBoxes = screen.getAllByLabelText(/Аудиозаписи/);
+    expect(audioBoxes[0]).toBeChecked();
+    fireEvent.click(audioBoxes[0]);
+    expect(allToggles[0]).not.toBeChecked();
+
+    fireEvent.click(button("Выгрузить всё сейчас"));
+    await screen.findByText(/Выгрузка завершена/);
+  });
+  it("настраивает отдельную модель анализа и анализирует встречу с вопросами другой нейронкой", async () => {
+    await start();
+    fireEvent.click(button("Настройки"));
+    fireEvent.click(button("Подключения"));
+    const analysisSelect = screen.getByLabelText(
+      "Провайдер для сценария «Анализ (другая нейронка)»",
+    );
+    fireEvent.change(analysisSelect, { target: { value: "OpenAI" } });
+    await screen.findByText("Сценарий AI сохранён");
+
+    fireEvent.click(button("Встречи"));
+    fireEvent.click(button(/^Планирование спринта/));
+    await screen.findByLabelText("Название встречи");
+    fireEvent.click(button("Анализ другой моделью"));
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByLabelText("Вопросы и чат"),
+    ).toBeChecked();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Запустить анализ" }));
+    await screen.findByText(/Анализ сохранён/);
+    expect(within(dialog).getByText(/Анализ \(OpenAI\)/)).toBeInTheDocument();
+  });
 });

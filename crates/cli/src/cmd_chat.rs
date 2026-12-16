@@ -1,5 +1,5 @@
 use anyhow::Result;
-use notetaker_llm::{ChatScope, Config, ask};
+use notetaker_llm::{ChatScope, Config, ask, ask_and_save};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -12,6 +12,8 @@ pub struct Args {
     meeting: Option<String>,
     #[arg(long)]
     folder: Option<String>,
+    #[arg(long)]
+    no_save: bool,
     #[arg(long)]
     json: bool,
 }
@@ -31,15 +33,28 @@ pub fn run(args: Args) -> Result<()> {
     } else {
         ChatScope::All
     };
-    let result = ask(
-        &library,
-        scope,
-        &args.question,
-        &[],
-        &Config::load()?,
-        cancel,
-        &mut |_| {},
-    )?;
+    let config = Config::load()?;
+    let result = if args.no_save {
+        ask(
+            &library,
+            scope,
+            &args.question,
+            &[],
+            &config,
+            cancel,
+            &mut |_| {},
+        )?
+    } else {
+        ask_and_save(
+            &library,
+            scope,
+            &args.question,
+            &config,
+            cancel,
+            &mut |_| {},
+        )?
+        .0
+    };
     if args.json {
         let citations: Vec<_> = result.citations.iter().map(|c| json!({
             "number": c.number, "title": c.title, "date": c.date, "path": c.meeting.path(), "anchor": c.anchor

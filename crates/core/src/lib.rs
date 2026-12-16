@@ -1,6 +1,8 @@
 //! Meeting files are the source of truth; the SQLite search index is disposable.
 mod attachments;
 mod brief;
+mod chat_store;
+mod export_bundle;
 pub mod folders;
 mod people;
 pub mod sharing;
@@ -33,7 +35,14 @@ mod tasks;
 pub use tasks::{Task, TaskLine, parse_task_lines, parse_tasks, person_matches, resolve_due};
 mod vocabulary;
 mod voices;
+pub use chat_store::{
+    AnalysisRecord, CHAT_SCHEMA_VERSION, ChatCitation, ChatEntry, ChatHistory, ChatHistoryScope,
+};
 pub use export::{ExportFormat, format_timestamp};
+pub use export_bundle::{
+    ArtifactContent, BUNDLE_SCHEMA_VERSION, ExportArtifact, ExportSelection, LibraryExportPlan,
+    LibraryManifestEntry, MeetingBundleJson, build_library_artifacts, build_meeting_artifacts,
+};
 pub use model::{SpeakerIdentity, SpeakerNameSource, VoiceRecognition};
 pub use speakers::{MergeUndo, SpeakerStats, SpeakerTimeline, TimelineSegment};
 pub use vocabulary::Vocabulary;

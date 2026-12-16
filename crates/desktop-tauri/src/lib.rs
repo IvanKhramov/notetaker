@@ -1,5 +1,6 @@
 //! Local Tauri IPC. Only the host resolves meeting ids to files and reads credentials.
 mod audio;
+mod cloud_worker;
 mod probe;
 mod updates;
 use std::{
@@ -12,12 +13,19 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use chrono::{Local, NaiveDate, Utc};
 use notetaker_capture::{LiveOptions, inventory, live_sources};
+use notetaker_cloud::{
+    CloudConfig, CloudProviderKind, CloudTargetConfig, SyncReport, TargetStatusSummary,
+    authorize_target_in_browser, disconnect_target, save_client_secret, sync_target, target_status,
+};
 use notetaker_core::{
-    Meeting, MeetingMeta, Vocabulary,
+    AnalysisRecord, ChatEntry, Meeting, MeetingMeta, Vocabulary,
     calendar::{EventLink, is_allowed_call_link},
     sharing::MergeChoice,
 };
-use notetaker_llm::{self as llm, Cancellation, Config, OsCredentialStore, ktalk};
+use notetaker_llm::{
+    self as llm, AnalysisPresetInfo, AnalysisRequest, Cancellation, Config, OsCredentialStore,
+    Scenarios, ktalk,
+};
 use notetaker_pipeline::{AsrConfig, DiarizationConfig, RecordingConfig, RecordingSession};
 use notetaker_runtime::diagnostics;
 use notetaker_service::{
@@ -99,12 +107,46 @@ command!(get_meeting(id: Uuid) -> MeetingDetail, |b| {
     b.service.get_meeting(id)
 });
 command!(demo_meeting()->MeetingDetail,|b|{Ok(b.service.demo_meeting().meeting)});
-command!(save_notes(id: Uuid, notes: String) -> (), |b| {
-    b.service.save_notes(id, &notes)
-});
-command!(save_summary(id: Uuid, enhanced: String) -> (), |b| {
-    b.service.save_summary(id, &enhanced)
-});
+#[tauri::command]
+async fn save_notes(
+    state: State<'_, Shared>,
+    cloud: State<'_, cloud_worker::CloudWorker>,
+    id: Uuid,
+    notes: String,
+) -> Reply<()> {
+    let shared = state.inner().clone();
+    let worker = cloud.inner().clone();
+    blocking(move || {
+        shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Сервис недоступен"))?
+            .service
+            .save_notes(id, &notes)?;
+        worker.schedule(Some(id), Duration::from_secs(45));
+        Ok(())
+    })
+    .await
+}
+#[tauri::command]
+async fn save_summary(
+    state: State<'_, Shared>,
+    cloud: State<'_, cloud_worker::CloudWorker>,
+    id: Uuid,
+    enhanced: String,
+) -> Reply<()> {
+    let shared = state.inner().clone();
+    let worker = cloud.inner().clone();
+    blocking(move || {
+        shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Сервис недоступен"))?
+            .service
+            .save_summary(id, &enhanced)?;
+        worker.schedule(Some(id), Duration::from_secs(45));
+        Ok(())
+    })
+    .await
+}
 command!(rename_meeting(id: Uuid, title: String) -> (), |b| {
     b.service.rename_meeting(id, &title)
 });
@@ -161,29 +203,44 @@ struct Edit {
     text: String,
     name: Option<String>,
 }
-command!(edit_transcript(id: Uuid, edits: Vec<Edit>) -> (), |b| {
-    let meeting = lookup(&b.library, id)?;
-    let mut source = meeting.load_transcript()?;
-    for edit in edits {
-        let segment = source
-            .value
-            .segments
-            .iter_mut()
-            .find(|s| s.id == edit.id)
-            .context("Реплика не найдена")?;
-        ensure!(segment.text == edit.before, "Реплика уже изменена");
-        if segment.text != edit.text {
-            segment.text = edit.text;
-            segment.edited = true;
+#[tauri::command]
+async fn edit_transcript(
+    state: State<'_, Shared>,
+    cloud: State<'_, cloud_worker::CloudWorker>,
+    id: Uuid,
+    edits: Vec<Edit>,
+) -> Reply<()> {
+    let shared = state.inner().clone();
+    let worker = cloud.inner().clone();
+    blocking(move || {
+        let guard = shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Сервис недоступен"))?;
+        let meeting = lookup(&guard.library, id)?;
+        let mut source = meeting.load_transcript()?;
+        for edit in edits {
+            let segment = source
+                .value
+                .segments
+                .iter_mut()
+                .find(|s| s.id == edit.id)
+                .context("Реплика не найдена")?;
+            ensure!(segment.text == edit.before, "Реплика уже изменена");
+            if segment.text != edit.text {
+                segment.text = edit.text;
+                segment.edited = true;
+            }
+            if let Some(name) = edit.name {
+                let speaker = segment.speaker.0.clone();
+                source.value.rename_speaker(&speaker, &name);
+            }
         }
-        if let Some(name) = edit.name {
-            let speaker = segment.speaker.0.clone();
-            source.value.rename_speaker(&speaker, &name);
-        }
-    }
-    meeting.save_transcript(&source.value, source.revision)?;
-    Ok(())
-});
+        meeting.save_transcript(&source.value, source.revision)?;
+        worker.schedule(Some(id), Duration::from_secs(45));
+        Ok(())
+    })
+    .await
+}
 
 command!(
     build_digest(start: NaiveDate, end: NaiveDate, folder: Option<String>) -> DigestDto,
@@ -457,12 +514,14 @@ async fn meeting_audio(
 #[tauri::command]
 async fn ask(
     state: State<'_, Shared>,
+    cloud: State<'_, cloud_worker::CloudWorker>,
     question: String,
     provider: Option<String>,
     id: Option<Uuid>,
     folder: Option<String>,
 ) -> Reply<String> {
     let lib = library(&state)?;
+    let worker = cloud.inner().clone();
     blocking(move || {
         let meeting = id.map(|id| lookup(&lib, id)).transpose()?;
         let scope = match (&meeting, folder.as_deref()) {
@@ -477,17 +536,252 @@ async fn ask(
                 model: String::new(),
             };
         }
-        Ok(llm::ask(
+        let (result, _) = llm::ask_and_save(
             &lib,
             scope,
             &question,
-            &[],
             &config,
             Cancellation::default(),
             &mut |_| {},
-        )?
-        .turn
-        .answer)
+        )?;
+        worker.schedule(id, Duration::from_secs(30));
+        Ok(result.turn.answer)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_chat_history(
+    state: State<'_, Shared>,
+    id: Option<Uuid>,
+    folder: Option<String>,
+) -> Reply<Vec<ChatEntry>> {
+    let lib = library(&state)?;
+    blocking(move || {
+        if let Some(id) = id {
+            Ok(lookup(&lib, id)?.read_chat()?.entries)
+        } else {
+            Ok(lib.read_global_chat(folder.as_deref())?)
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+async fn clear_chat_history(
+    state: State<'_, Shared>,
+    id: Option<Uuid>,
+    folder: Option<String>,
+) -> Reply<()> {
+    let lib = library(&state)?;
+    blocking(move || {
+        if let Some(id) = id {
+            lookup(&lib, id)?.clear_chat()?;
+        } else {
+            lib.clear_global_chat(folder.as_deref())?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_llm_scenarios() -> Reply<Scenarios> {
+    blocking(|| Ok(Config::load().map(|c| c.scenarios).unwrap_or_default())).await
+}
+
+#[tauri::command]
+async fn save_llm_scenarios(scenarios: Scenarios) -> Reply<()> {
+    blocking(move || {
+        let path = Config::path()?;
+        let value = toml::Value::try_from(&scenarios)?;
+        llm::config_write::save(&path, llm::config_write::Section::Scenarios, value)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn analysis_presets() -> Reply<Vec<AnalysisPresetInfo>> {
+    Ok(llm::analysis_presets())
+}
+
+#[tauri::command]
+async fn list_analyses(state: State<'_, Shared>, id: Option<Uuid>) -> Reply<Vec<AnalysisRecord>> {
+    let lib = library(&state)?;
+    blocking(move || {
+        if let Some(id) = id {
+            Ok(lookup(&lib, id)?.list_analyses()?)
+        } else {
+            Ok(lib.list_global_analyses()?)
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+async fn run_analysis(
+    state: State<'_, Shared>,
+    cloud: State<'_, cloud_worker::CloudWorker>,
+    request: AnalysisRequest,
+) -> Reply<AnalysisRecord> {
+    let lib = library(&state)?;
+    let worker = cloud.inner().clone();
+    let meeting_id = match &request.scope {
+        llm::AnalysisScope::Meeting { id } => Some(*id),
+        _ => None,
+    };
+    blocking(move || {
+        let config = Config::load()?;
+        let record = llm::run_analysis(
+            &lib,
+            &request,
+            &config,
+            Cancellation::default(),
+            &mut |_| {},
+        )?;
+        if request.save {
+            worker.schedule(meeting_id, Duration::from_secs(10));
+        }
+        Ok(record)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn cloud_list_targets(state: State<'_, Shared>) -> Reply<Vec<TargetStatusSummary>> {
+    let lib = library(&state)?;
+    blocking(move || {
+        let cfg = CloudConfig::load()?;
+        let store = OsCredentialStore;
+        Ok(cfg
+            .targets
+            .iter()
+            .map(|t| target_status(&lib, t, &store))
+            .collect())
+    })
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn cloud_connect_browser(
+    state: State<'_, Shared>,
+    provider: CloudProviderKind,
+    label: Option<String>,
+    remote_root: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    target_id: Option<String>,
+) -> Reply<TargetStatusSummary> {
+    let lib = library(&state)?;
+    blocking(move || {
+        let store = OsCredentialStore;
+        let mut cfg = CloudConfig::load()?;
+        let mut target = target_id
+            .as_deref()
+            .and_then(|id| cfg.find_target(id).cloned())
+            .unwrap_or_else(|| CloudTargetConfig::new(provider, label.clone()));
+        if let Some(label) = label.filter(|s| !s.trim().is_empty()) {
+            target.label = label;
+        }
+        if let Some(root) = remote_root.filter(|s| !s.trim().is_empty()) {
+            target.remote_root = root;
+        }
+        if client_id.is_some() {
+            target.oauth_client_id = client_id.filter(|s| !s.trim().is_empty());
+        }
+        if let Some(secret) = client_secret.as_deref() {
+            save_client_secret(&store, &target.id, Some(secret))?;
+        }
+        authorize_target_in_browser(
+            &mut target,
+            &store,
+            &Cancellation::default(),
+            notetaker_runtime::platform::open_url,
+        )?;
+        cfg.upsert_target(target.clone())?;
+        cfg.save()?;
+        Ok(target_status(&lib, &target, &store))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn cloud_save_target(
+    state: State<'_, Shared>,
+    target: CloudTargetConfig,
+) -> Reply<TargetStatusSummary> {
+    let lib = library(&state)?;
+    blocking(move || {
+        let mut cfg = CloudConfig::load()?;
+        cfg.upsert_target(target.clone())?;
+        cfg.save()?;
+        Ok(target_status(&lib, &target, &OsCredentialStore))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn cloud_disconnect_target(state: State<'_, Shared>, id: String) -> Reply<()> {
+    let lib = library(&state)?;
+    blocking(move || {
+        let mut cfg = CloudConfig::load()?;
+        disconnect_target(&lib, &mut cfg, &id, &OsCredentialStore)?;
+        cfg.save()?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn cloud_sync_now(
+    app: tauri::AppHandle,
+    state: State<'_, Shared>,
+    target_id: Option<String>,
+    meeting_id: Option<Uuid>,
+) -> Reply<Vec<SyncReport>> {
+    let (lib, user_name) = state
+        .lock()
+        .map(|b| (b.library.clone(), b.settings.user_name.clone()))
+        .map_err(|_| "Сервис недоступен".to_owned())?;
+    blocking(move || {
+        let cfg = CloudConfig::load()?;
+        let store = OsCredentialStore;
+        let cancel = Cancellation::default();
+        let targets: Vec<_> = match target_id {
+            Some(ref id) => vec![
+                cfg.find_target(id)
+                    .context("Облачное подключение не найдено")?
+                    .clone(),
+            ],
+            None => cfg.targets.iter().filter(|t| t.enabled).cloned().collect(),
+        };
+        let mut reports = Vec::new();
+        for target in &targets {
+            let report = sync_target(
+                &lib,
+                target,
+                &store,
+                &user_name,
+                meeting_id,
+                false,
+                &cancel,
+                |progress| {
+                    let _ = app.emit(
+                        "notetaker://cloud-sync",
+                        json!({
+                            "phase": "progress",
+                            "target_id": progress.target_id,
+                            "completed": progress.completed,
+                            "total": progress.total,
+                            "current_path": progress.current_path,
+                        }),
+                    );
+                },
+            )?;
+            reports.push(report);
+        }
+        Ok(reports)
     })
     .await
 }
@@ -530,10 +824,12 @@ async fn summary_candidate(
 #[tauri::command]
 async fn auto_summarize(
     state: State<'_, Shared>,
+    cloud: State<'_, cloud_worker::CloudWorker>,
     id: Uuid,
     provider: Option<String>,
 ) -> Reply<Value> {
     let shared = state.inner().clone();
+    let worker = cloud.inner().clone();
     blocking(move || {
         let (auto_summary, lib) = {
             let b = shared
@@ -542,6 +838,7 @@ async fn auto_summarize(
             (b.settings.auto_summary, b.library.clone())
         };
         if !auto_summary {
+            worker.schedule(Some(id), Duration::from_secs(2));
             return Ok(json!({ "generated": false, "skipped": true, "warnings": [] }));
         }
         let m = lookup(&lib, id)?;
@@ -549,6 +846,7 @@ async fn auto_summarize(
         let transcript = m.read_transcript()?;
         let notes = m.read_notes()?;
         if transcript.segments.is_empty() && notes.trim().is_empty() {
+            worker.schedule(Some(id), Duration::from_secs(2));
             return Ok(json!({ "generated": false, "skipped": true, "warnings": [] }));
         }
         let tpl_id = meta.template.as_deref().unwrap_or("general");
@@ -562,6 +860,7 @@ async fn auto_summarize(
         let outcome =
             llm::enhance_meeting_if_unedited(&m, tpl_id, &tpl, llm_provider.as_ref(), &mut |_| {})?;
         let _ = lib.reindex_incremental();
+        worker.schedule(Some(id), Duration::from_secs(2));
         let detail = shared
             .lock()
             .map_err(|_| anyhow::anyhow!("Сервис недоступен"))?
@@ -714,6 +1013,8 @@ pub fn run() -> Result<()> {
     }
     let settings = AppSettings::load()?;
     let library = Library::open(&settings.library)?;
+    let cloud_library = library.clone();
+    let cloud_user_name = settings.user_name.clone();
     let shared: Shared = Arc::new(Mutex::new(Backend {
         service: NotetakerService::new(library.clone(), settings.clone()),
         library,
@@ -726,6 +1027,12 @@ pub fn run() -> Result<()> {
         .manage(probe::Probe::default())
         .manage(shared)
         .setup(move |app| {
+            let worker = cloud_worker::CloudWorker::start(
+                app.handle().clone(),
+                cloud_library,
+                cloud_user_name,
+            );
+            app.manage(worker);
             let handle = app.handle().clone();
             let state = watcher_state.clone();
             std::thread::spawn(move || {
@@ -804,6 +1111,18 @@ pub fn run() -> Result<()> {
             start_recording,
             meeting_audio,
             ask,
+            get_chat_history,
+            clear_chat_history,
+            get_llm_scenarios,
+            save_llm_scenarios,
+            analysis_presets,
+            list_analyses,
+            run_analysis,
+            cloud_list_targets,
+            cloud_connect_browser,
+            cloud_save_target,
+            cloud_disconnect_target,
+            cloud_sync_now,
             summary_candidate,
             auto_summarize,
             ktalk_names,

@@ -5,6 +5,8 @@ use std::{fs, io::Write, path::Path, time::Duration};
 pub enum Section {
     Ai,
     Ktalk,
+    Cloud,
+    Scenarios,
 }
 pub fn save(path: &Path, section: Section, value: toml::Value) -> Result<()> {
     let parent = path.parent().context("Нет каталога конфигурации")?;
@@ -23,15 +25,21 @@ pub fn save(path: &Path, section: Section, value: toml::Value) -> Result<()> {
         Section::Ktalk => {
             root.insert("ktalk".into(), value);
         }
+        Section::Cloud => {
+            root.insert("cloud".into(), value);
+        }
+        Section::Scenarios => {
+            root.insert("scenarios".into(), value);
+        }
         Section::Ai => {
-            root.retain(|key, _| key == "ktalk");
+            root.retain(|key, _| matches!(key, "ktalk" | "cloud"));
             let tables = value
                 .as_table()
                 .context("Настройки AI должны быть таблицей")?;
             root.extend(
                 tables
                     .iter()
-                    .filter(|(key, _)| key.as_str() != "ktalk")
+                    .filter(|(key, _)| !matches!(key.as_str(), "ktalk" | "cloud"))
                     .map(|(key, value)| (key.clone(), value.clone())),
             );
         }

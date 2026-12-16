@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     #[serde(default)]
     pub ktalk: Option<crate::ktalk::Settings>,
+    #[serde(default)]
+    pub cloud: Option<toml::Value>,
     pub defaults: Defaults,
     pub providers: Vec<ProviderConfig>,
     #[serde(default)]
@@ -36,6 +38,7 @@ pub struct Defaults {
 pub struct Scenarios {
     pub summary: ModelChoice,
     pub chat: ModelChoice,
+    pub analysis: ModelChoice,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -50,6 +53,7 @@ pub struct ModelChoice {
 pub enum Scenario {
     Summary,
     Chat,
+    Analysis,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -140,6 +144,7 @@ impl Config {
         for choice in [
             &config.scenarios.summary,
             &config.scenarios.chat,
+            &config.scenarios.analysis,
             &config.embeddings,
         ] {
             ensure!(
@@ -178,6 +183,7 @@ impl Config {
         let choice = match scenario {
             Scenario::Summary => &self.scenarios.summary,
             Scenario::Chat => &self.scenarios.chat,
+            Scenario::Analysis => &self.scenarios.analysis,
         };
         let mut provider = if choice.provider.is_empty() {
             self.select(mode, None)?.clone()

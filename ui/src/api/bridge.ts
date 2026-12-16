@@ -1,9 +1,18 @@
 import type {
+  AnalysisPresetInfo,
+  AnalysisRecord,
+  AnalysisRequest,
+  ChatMessage,
+  CloudProviderKind,
+  CloudTargetConfig,
+  CloudTargetStatus,
   Library,
+  LlmScenarios,
   Meeting,
   Preferences,
   Preflight,
   Recording,
+  SyncReport,
 } from "../model";
 import { preview } from "./preview";
 import { nativeBridge } from "./native";
@@ -75,6 +84,28 @@ export interface Bridge {
     meetings: Meeting[],
     scope?: { id?: string; folder?: string },
   ): Promise<string>;
+  chatHistory?: (scope?: { id?: string; folder?: string }) => Promise<ChatMessage[]>;
+  clearChatHistory?: (scope?: { id?: string; folder?: string }) => Promise<void>;
+  llmScenarios?: () => Promise<LlmScenarios>;
+  saveLlmScenarios?: (scenarios: LlmScenarios) => Promise<void>;
+  analysisPresets?: () => Promise<AnalysisPresetInfo[]>;
+  listAnalyses?: (id?: string) => Promise<AnalysisRecord[]>;
+  runAnalysis?: (request: AnalysisRequest) => Promise<AnalysisRecord>;
+  cloudTargets?: () => Promise<CloudTargetStatus[]>;
+  cloudConnect?: (params: {
+    provider: CloudProviderKind;
+    label?: string;
+    remoteRoot?: string;
+    clientId?: string;
+    clientSecret?: string;
+    targetId?: string;
+  }) => Promise<CloudTargetStatus>;
+  cloudSaveTarget?: (target: CloudTargetConfig) => Promise<CloudTargetStatus>;
+  cloudDisconnect?: (id: string) => Promise<void>;
+  cloudSyncNow?: (params?: {
+    targetId?: string;
+    meetingId?: string;
+  }) => Promise<SyncReport[]>;
   names(meeting: Meeting): Promise<string[]>;
   generate(meeting: Meeting, template: string): Promise<string>;
   meetingAudio(id: string, channel?: AudioChannel): Promise<Blob | undefined>;

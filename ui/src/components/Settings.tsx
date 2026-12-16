@@ -2,8 +2,9 @@ import { useState, useEffect, useRef } from "react";
 import { Check, Circle, Volume2, X } from "lucide-react";
 import type { AppInfo } from "../api/bridge";
 import { useWorkspace } from "../context";
-import { providers } from "../model";
+import { providers, type LlmScenarios } from "../model";
 import { Choices, Modal, Meter } from "./Common";
+import { CloudSyncSettings } from "./CloudSyncSettings";
 
 export function Settings({
   start,
@@ -20,11 +21,46 @@ export function Settings({
   onCheckUpdates?: () => void;
   onToggleAutostart?: (enabled: boolean) => void;
 }) {
-  const { api, library, settings, setRetentionDays, error } = useWorkspace();
+  const { api, library, settings, setRetentionDays, notify, error } =
+    useWorkspace();
   const p = library.preferences;
   const [group, set] = useState("Основные");
   const [view, browse] = useState(p.provider);
   const [ignoreInput, setIgnoreInput] = useState("");
+  const [scenarios, setScenarios] = useState<LlmScenarios>({
+    summary: { provider: "", model: "" },
+    chat: { provider: "", model: "" },
+    analysis: { provider: "", model: "" },
+  });
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .llmScenarios?.()
+      .then((loaded) => {
+        if (!cancelled) setScenarios(loaded);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+  function updateScenario(
+    key: keyof LlmScenarios,
+    patch: Partial<LlmScenarios["summary"]>,
+  ) {
+    const next: LlmScenarios = {
+      ...scenarios,
+      [key]: { ...scenarios[key], ...patch },
+    };
+    setScenarios(next);
+    api
+      .saveLlmScenarios?.(next)
+      .then(() => notify("Сценарий AI сохранён"))
+      .catch(error);
+  }
+  const availableProviders = (library.providers ?? providers).filter(
+    (item) => item !== "По умолчанию",
+  );
   const ignoredRules = p.calendarIgnored ?? [];
   function addIgnoreRule() {
     const trimmed = ignoreInput.trim();
@@ -174,6 +210,47 @@ export function Settings({
           {view !== p.provider && (
             <p className="muted">Просмотр настроек не меняет провайдера.</p>
           )}
+          <article className="panel detail">
+            <h3>Модели по сценариям</h3>
+            <p className="muted">
+              Можно назначить отдельную нейросеть для глубокого анализа встреч и
+              вопросов из чата.
+            </p>
+            {(
+              [
+                ["summary", "Конспект"],
+                ["chat", "Чат и вопросы"],
+                ["analysis", "Анализ (другая нейронка)"],
+              ] as const
+            ).map(([key, label]) => (
+              <div key={key} className="item wrap">
+                <span className="grow">{label}</span>
+                <select
+                  aria-label={`Провайдер для сценария «${label}»`}
+                  value={scenarios[key].provider}
+                  onChange={(e) =>
+                    updateScenario(key, { provider: e.target.value })
+                  }
+                >
+                  <option value="">По умолчанию</option>
+                  {availableProviders.map((prov) => (
+                    <option key={prov} value={prov}>
+                      {prov}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  aria-label={`Модель для сценария «${label}»`}
+                  placeholder="Модель (опционально)"
+                  value={scenarios[key].model}
+                  onChange={(e) =>
+                    updateScenario(key, { model: e.target.value })
+                  }
+                />
+              </div>
+            ))}
+          </article>
+          <CloudSyncSettings />
         </>
       ) : (
         <>

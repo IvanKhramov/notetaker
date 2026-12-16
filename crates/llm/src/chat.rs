@@ -24,9 +24,11 @@ pub struct Citation {
 pub struct ChatResult {
     pub turn: ChatTurn,
     pub citations: Vec<Citation>,
+    pub provider: String,
+    pub model: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub enum ChatScope<'a> {
     #[default]
     All,
@@ -161,6 +163,8 @@ pub fn ask(
     }
     let selected = config.select_scenario(mode, Scenario::Chat, None)
         .with_context(|| if mode == Mode::Local { "Чат содержит Local-данные: настройте доступный локальный провайдер; облачный вызов не выполнен" } else { "Не удалось выбрать модель сценария Чат" })?;
+    let provider_id = selected.id.clone();
+    let provider_model = selected.model.clone();
     // Construct the provider only after all metadata and history privacy checks.
     let provider = create_provider(selected, mode, cancel.clone())?;
     let answer = answer(
@@ -180,7 +184,78 @@ pub fn ask(
             mode,
         },
         citations,
+        provider: provider_id,
+        model: provider_model,
     })
+}
+
+/// Runs `ask` with persisted history from disk and appends the new Q&A entry back to disk.
+pub fn ask_and_save(
+    library: &Library,
+    scope: ChatScope<'_>,
+    question: &str,
+    config: &Config,
+    cancel: Cancellation,
+    on_text: &mut dyn FnMut(&str),
+) -> Result<(ChatResult, notetaker_core::ChatEntry)> {
+    let existing_entries = match &scope {
+        ChatScope::Meeting(meeting) | ChatScope::Live { meeting, .. } => {
+            meeting.read_chat()?.entries
+        }
+        ChatScope::Folder(folder) => library.read_global_chat(Some(folder))?,
+        ChatScope::All => library.read_global_chat(None)?,
+    };
+    let history: Vec<ChatTurn> = existing_entries
+        .iter()
+        .map(|entry| ChatTurn {
+            question: entry.question.clone(),
+            answer: entry.answer.clone(),
+            mode: entry.mode,
+        })
+        .collect();
+    let result = ask(library, scope, question, &history, config, cancel, on_text)?;
+    let history_scope = match &scope {
+        ChatScope::Meeting(meeting) | ChatScope::Live { meeting, .. } => {
+            notetaker_core::ChatHistoryScope::Meeting {
+                id: meeting.read_meta()?.id,
+            }
+        }
+        ChatScope::Folder(folder) => notetaker_core::ChatHistoryScope::Folder {
+            name: (*folder).to_owned(),
+        },
+        ChatScope::All => notetaker_core::ChatHistoryScope::All,
+    };
+    let citations = result
+        .citations
+        .iter()
+        .map(|c| notetaker_core::ChatCitation {
+            number: c.number,
+            meeting_id: c.meeting.read_meta().ok().map(|m| m.id),
+            title: c.title.clone(),
+            date: c.date.clone(),
+            anchor: c.anchor.clone(),
+        })
+        .collect();
+    let entry = notetaker_core::ChatEntry {
+        id: uuid::Uuid::now_v7(),
+        asked_at: chrono::Utc::now(),
+        question: result.turn.question.clone(),
+        answer: result.turn.answer.clone(),
+        mode: result.turn.mode,
+        provider: Some(result.provider.clone()),
+        model: (!result.model.is_empty()).then(|| result.model.clone()),
+        scope: history_scope,
+        citations,
+    };
+    match &scope {
+        ChatScope::Meeting(meeting) | ChatScope::Live { meeting, .. } => {
+            meeting.append_chat_entry(entry.clone())?;
+        }
+        ChatScope::Folder(_) | ChatScope::All => {
+            library.append_global_chat(entry.clone())?;
+        }
+    }
+    Ok((result, entry))
 }
 
 fn transcript_evidence(

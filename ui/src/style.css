@@ -1031,3 +1031,57 @@ pre {
     transition: none !important;
   }
 }
+
+.cloud-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.cloud-advanced {
+  padding: 12px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  gap: 8px;
+}
+.cloud-card {
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  gap: 10px;
+}
+.checkbox-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 8px 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+}
+.checkbox-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.checkbox-item.strong {
+  font-weight: 600;
+  grid-column: 1 / -1;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+}
+.danger-text {
+  color: var(--danger, #c62828);
+}
+.analyze-modal {
+  gap: 12px;
+  min-width: min(640px, 82vw);
+}
+.analyze-modal textarea {
+  width: 100%;
+  resize: vertical;
+}
+.analysis-result {
+  max-height: 45vh;
+  overflow: auto;
+  margin-top: 4px;
+}

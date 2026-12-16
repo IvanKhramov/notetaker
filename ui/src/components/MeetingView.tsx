@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ChevronDown,
+  CloudUpload,
   Ellipsis,
   PanelRight,
   Paperclip,
@@ -26,6 +27,7 @@ import { Editor, Find } from "./Editor";
 import { Transcript } from "./Transcript";
 import { Choices, Modal } from "./Common";
 import { Template } from "./Compare";
+import { AnalyzeModal } from "./AnalyzeModal";
 
 function withoutAttachment(markdown: string, path: string) {
   return markdown.replace(
@@ -102,6 +104,8 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
   const [split, toggle] = useState(!!segment);
   const [find, setFind] = useState(false);
   const [comparison, compare] = useState(false);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [syncingCloud, setSyncingCloud] = useState(false);
   const [confirmAudioDelete, setConfirmAudioDelete] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [oldSummary, remember] = useState<string>();
@@ -131,6 +135,30 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
       error(e);
     } finally {
       setGenerating(false);
+    }
+  }
+  async function syncMeetingToCloud() {
+    if (!api.cloudSyncNow || syncingCloud) return;
+    setSyncingCloud(true);
+    try {
+      const reports = await api.cloudSyncNow({ meetingId: m.id });
+      if (!reports.length) {
+        notify("Сначала подключите диск в «Настройки → Подключения»");
+        return;
+      }
+      const uploaded = reports.reduce((sum, r) => sum + r.uploaded, 0);
+      const skippedLocal = reports.reduce((sum, r) => sum + r.skipped_local, 0);
+      if (skippedLocal > 0 && uploaded === 0) {
+        notify(
+          "Local-встреча пропущена. Включите «Включая Local-встречи» в настройках диска.",
+        );
+      } else {
+        notify(`Выгружено на диск · файлов: ${uploaded}`);
+      }
+    } catch (e) {
+      error(e);
+    } finally {
+      setSyncingCloud(false);
     }
   }
   const title = useRef<HTMLInputElement>(null);
@@ -316,6 +344,21 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
             change={(s) => setMode(modes.indexOf(s))}
           />
           <button onClick={() => compare(true)}>Шаблон</button>
+          {api.runAnalysis && (
+            <button onClick={() => setAnalyzing(true)}>
+              <Sparkles />
+              Анализ другой моделью
+            </button>
+          )}
+          {api.cloudSyncNow && (
+            <button
+              disabled={syncingCloud}
+              onClick={() => void syncMeetingToCloud()}
+            >
+              <CloudUpload />
+              {syncingCloud ? "Выгружаю…" : "На диск"}
+            </button>
+          )}
           {canGenerateSummary && (
             <button
               className="primary"
@@ -426,6 +469,13 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
             save(m, { summary });
             setMode(0);
           }}
+        />
+      )}
+      {analyzing && (
+        <AnalyzeModal
+          scope={{ kind: "meeting", id: m.id }}
+          scopeLabel={m.title}
+          close={() => setAnalyzing(false)}
         />
       )}
       {confirmAudioDelete && (
