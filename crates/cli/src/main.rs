@@ -1,5 +1,6 @@
 //! Command-line entry point for notetaker.
 
+mod cmd_analyze;
 mod cmd_chat;
 mod cmd_enhance;
 mod cmd_export;
@@ -15,6 +16,7 @@ mod cmd_rediarize;
 mod cmd_search;
 mod cmd_self_update;
 mod cmd_show;
+mod cmd_sync;
 mod cmd_tasks;
 mod cmd_transcribe;
 mod cmd_watch;
@@ -36,6 +38,10 @@ enum Command {
     Show(cmd_show::Args),
     /// Ask a question about meetings.
     Chat(cmd_chat::Args),
+    /// Analyze meetings and chat questions with another configured LLM.
+    Analyze(cmd_analyze::Args),
+    /// Authorize and selectively sync meetings/questions to Yandex Disk or Google Drive.
+    Sync(cmd_sync::Args),
     /// Synchronize speakers with Kontur Talk.
     Ktalk(cmd_ktalk::Args),
     /// Search meetings by meaning, keywords, or both.
@@ -86,6 +92,8 @@ fn main() -> anyhow::Result<()> {
         Command::List(args) => cmd_list::run(args),
         Command::Show(args) => cmd_show::run(args),
         Command::Chat(args) => cmd_chat::run(args),
+        Command::Analyze(args) => cmd_analyze::run(args),
+        Command::Sync(args) => cmd_sync::run(args),
         Command::Ktalk(args) => cmd_ktalk::run(args),
         Command::Search(args) => cmd_search::search(args),
         Command::Reindex(args) => cmd_search::reindex(args),

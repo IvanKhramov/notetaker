@@ -3,9 +3,15 @@ import type { AppInfo, Bridge, UpdateCheck } from "./bridge";
 import {
   day,
   isIgnoredEvent,
+  type AnalysisPresetInfo,
+  type AnalysisRecord,
   type Appointment,
+  type ChatMessage,
+  type CloudTargetStatus,
+  type LlmScenarios,
   type Meeting,
   type Preferences,
+  type SyncReport,
 } from "../model";
 
 interface Detail {
@@ -412,6 +418,58 @@ export function nativeBridge(): Bridge {
     },
     async ask(question, _meetings, scope) {
       return invoke<string>("ask", { question, provider, ...scope });
+    },
+    async chatHistory(scope) {
+      return invoke<ChatMessage[]>("get_chat_history", {
+        id: scope?.id ?? null,
+        folder: scope?.folder ?? null,
+      });
+    },
+    async clearChatHistory(scope) {
+      await invoke("clear_chat_history", {
+        id: scope?.id ?? null,
+        folder: scope?.folder ?? null,
+      });
+    },
+    async llmScenarios() {
+      return invoke<LlmScenarios>("get_llm_scenarios");
+    },
+    async saveLlmScenarios(scenarios) {
+      await invoke("save_llm_scenarios", { scenarios });
+    },
+    async analysisPresets() {
+      return invoke<AnalysisPresetInfo[]>("analysis_presets");
+    },
+    async listAnalyses(id) {
+      return invoke<AnalysisRecord[]>("list_analyses", { id: id ?? null });
+    },
+    async runAnalysis(request) {
+      return invoke<AnalysisRecord>("run_analysis", { request });
+    },
+    async cloudTargets() {
+      return invoke<CloudTargetStatus[]>("cloud_list_targets");
+    },
+    async cloudConnect(params) {
+      return invoke<CloudTargetStatus>("cloud_connect_browser", {
+        provider: params.provider,
+        label: params.label ?? null,
+        remoteRoot: params.remoteRoot ?? null,
+        clientId: params.clientId ?? null,
+        clientSecret: params.clientSecret ?? null,
+        targetId: params.targetId ?? null,
+      });
+    },
+    async cloudSaveTarget(target) {
+      return invoke<CloudTargetStatus>("cloud_save_target", { target });
+    },
+    async cloudDisconnect(id) {
+      await invoke("cloud_disconnect_target", { id });
+    },
+    async cloudSyncNow(params) {
+      return invoke<SyncReport[]>("cloud_sync_now", {
+        targetId: params?.targetId ?? null,
+        meetingId: params?.meetingId ?? null,
+      });
     },
     async names(m) {
       return invoke<string[]>("ktalk_names", { id: m.id });

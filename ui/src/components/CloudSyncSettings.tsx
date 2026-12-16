@@ -1,0 +1,344 @@
+import { useEffect, useState } from "react";
+import { Cloud, RefreshCw, Trash2 } from "lucide-react";
+import { useWorkspace } from "../context";
+import {
+  everythingExportSelection,
+  type CloudProviderKind,
+  type CloudTargetConfig,
+  type CloudTargetStatus,
+  type ExportSelection,
+} from "../model";
+
+const exportFields: {
+  key: keyof ExportSelection;
+  label: string;
+  hint?: string;
+}[] = [
+  { key: "summary", label: "Конспект" },
+  { key: "transcript", label: "Транскрипт (MD + JSON)" },
+  { key: "notes", label: "Заметки" },
+  { key: "chat", label: "Вопросы и чат" },
+  { key: "tasks", label: "Задачи и решения" },
+  { key: "bookmarks", label: "Закладки" },
+  { key: "analyses", label: "Анализы другой нейронкой" },
+  { key: "attachments", label: "Вложения" },
+  { key: "audio", label: "Аудиозаписи", hint: "может занимать десятки МБ" },
+  {
+    key: "ai_bundle",
+    label: "AI-пакет (bundle.md + bundle.json)",
+    hint: "готово для внешних нейронок",
+  },
+];
+
+const providerTitle = (kind: CloudProviderKind) =>
+  kind === "yandex_disk" ? "Яндекс Диск" : "Google Drive";
+
+export function CloudSyncSettings() {
+  const { api, notify, error } = useWorkspace();
+  const [targets, setTargets] = useState<CloudTargetStatus[]>([]);
+  const [connecting, setConnecting] = useState<CloudProviderKind | null>(null);
+  const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [customClientId, setCustomClientId] = useState("");
+  const [customClientSecret, setCustomClientSecret] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .cloudTargets?.()
+      .then((list) => {
+        if (!cancelled) setTargets(list);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+
+  async function connect(provider: CloudProviderKind) {
+    if (!api.cloudConnect || connecting) return;
+    setConnecting(provider);
+    try {
+      const added = await api.cloudConnect({
+        provider,
+        clientId: customClientId.trim() || undefined,
+        clientSecret: customClientSecret.trim() || undefined,
+      });
+      setTargets((old) => [
+        ...old.filter((t) => t.target.id !== added.target.id),
+        added,
+      ]);
+      setCustomClientId("");
+      setCustomClientSecret("");
+      notify(`Подключено: ${added.target.label}`);
+    } catch (e) {
+      error(e);
+    } finally {
+      setConnecting(null);
+    }
+  }
+
+  async function updateTarget(next: CloudTargetConfig) {
+    setTargets((old) =>
+      old.map((item) =>
+        item.target.id === next.id ? { ...item, target: next } : item,
+      ),
+    );
+    try {
+      const saved = await api.cloudSaveTarget?.(next);
+      if (saved) {
+        setTargets((old) =>
+          old.map((item) => (item.target.id === next.id ? saved : item)),
+        );
+      }
+    } catch (e) {
+      error(e);
+    }
+  }
+
+  function toggleAll(target: CloudTargetConfig, checked: boolean) {
+    const selection: ExportSelection = checked
+      ? everythingExportSelection()
+      : {
+          all: false,
+          summary: false,
+          transcript: false,
+          notes: false,
+          chat: false,
+          tasks: false,
+          bookmarks: false,
+          analyses: false,
+          attachments: false,
+          audio: false,
+          ai_bundle: false,
+        };
+    void updateTarget({ ...target, selection });
+  }
+
+  function toggleField(
+    target: CloudTargetConfig,
+    key: keyof ExportSelection,
+    checked: boolean,
+  ) {
+    const base: ExportSelection = target.selection.all
+      ? everythingExportSelection()
+      : { ...target.selection };
+    const next: ExportSelection = { ...base, [key]: checked, all: false };
+    const allChecked = exportFields.every((f) => next[f.key]);
+    void updateTarget({ ...target, selection: { ...next, all: allChecked } });
+  }
+
+  async function syncNow(targetId?: string) {
+    if (!api.cloudSyncNow || syncingId) return;
+    setSyncingId(targetId ?? "all");
+    try {
+      const reports = await api.cloudSyncNow({ targetId });
+      const uploaded = reports.reduce((sum, r) => sum + r.uploaded, 0);
+      const failed = reports.reduce((sum, r) => sum + r.failed, 0);
+      const refreshed = await api.cloudTargets?.();
+      if (refreshed) setTargets(refreshed);
+      notify(
+        failed > 0
+          ? `Выгружено файлов: ${uploaded}, ошибок: ${failed}`
+          : `Выгрузка завершена · обновлено файлов: ${uploaded}`,
+      );
+    } catch (e) {
+      error(e);
+    } finally {
+      setSyncingId(null);
+    }
+  }
+
+  async function disconnect(id: string) {
+    try {
+      await api.cloudDisconnect?.(id);
+      setTargets((old) => old.filter((item) => item.target.id !== id));
+      notify("Подключение диска удалено");
+    } catch (e) {
+      error(e);
+    }
+  }
+
+  return (
+    <article className="panel detail cloud-section">
+      <div className="line wrap">
+        <Cloud />
+        <h3 className="grow">Автовыгрузка на облачный диск</h3>
+        {targets.length > 0 && (
+          <button
+            type="button"
+            disabled={syncingId !== null}
+            onClick={() => void syncNow()}
+          >
+            <RefreshCw />
+            {syncingId === "all" ? "Выгружаю…" : "Выгрузить всё сейчас"}
+          </button>
+        )}
+      </div>
+      <p className="muted">
+        Вход выполняется через браузер. Можно подключить несколько аккаунтов и
+        выбрать галочками, что именно выгружать автоматически (включая вопросы
+        из чата и пакет для внешних нейронок).
+      </p>
+
+      <div className="line wrap">
+        <button
+          type="button"
+          className="primary"
+          disabled={connecting !== null || !api.cloudConnect}
+          onClick={() => void connect("yandex_disk")}
+        >
+          {connecting === "yandex_disk"
+            ? "Ожидаю вход в браузере…"
+            : "Подключить Яндекс Диск"}
+        </button>
+        <button
+          type="button"
+          className="primary"
+          disabled={connecting !== null || !api.cloudConnect}
+          onClick={() => void connect("google_drive")}
+        >
+          {connecting === "google_drive"
+            ? "Ожидаю вход в браузере…"
+            : "Подключить Google Drive"}
+        </button>
+        <button
+          type="button"
+          onClick={() => setShowAdvanced((v) => !v)}
+        >
+          {showAdvanced ? "Скрыть доп. настройки" : "Дополнительно"}
+        </button>
+      </div>
+
+      {showAdvanced && (
+        <div className="column cloud-advanced">
+          <small className="muted">
+            Оставьте пустым для стандартного входа через браузер. Укажите свои
+            OAuth-данные только если используете собственное приложение в Яндекс
+            OAuth или Google Cloud.
+          </small>
+          <div className="line wrap">
+            <input
+              className="grow"
+              aria-label="Свой OAuth Client ID"
+              placeholder="Свой OAuth Client ID (опционально)"
+              value={customClientId}
+              onChange={(e) => setCustomClientId(e.target.value)}
+            />
+            <input
+              className="grow"
+              type="password"
+              aria-label="Свой OAuth Client Secret"
+              placeholder="Client Secret (опционально)"
+              value={customClientSecret}
+              onChange={(e) => setCustomClientSecret(e.target.value)}
+            />
+          </div>
+        </div>
+      )}
+
+      {targets.map((status) => {
+        const t = status.target;
+        const allChecked =
+          t.selection.all || exportFields.every((f) => t.selection[f.key]);
+        return (
+          <div key={t.id} className="cloud-card column">
+            <div className="line wrap">
+              <span className="tag">{providerTitle(t.provider)}</span>
+              <strong className="grow">{t.label}</strong>
+              <small className="muted">
+                {status.authorized ? "Авторизован" : "Требуется вход"}
+              </small>
+              <button
+                type="button"
+                disabled={syncingId !== null}
+                onClick={() => void syncNow(t.id)}
+              >
+                <RefreshCw />
+                {syncingId === t.id ? "Выгружаю…" : "Выгрузить"}
+              </button>
+              <button
+                type="button"
+                className="danger"
+                aria-label={`Отключить ${t.label}`}
+                onClick={() => void disconnect(t.id)}
+              >
+                <Trash2 />
+              </button>
+            </div>
+
+            <div className="line wrap">
+              <label className="grow">
+                <small className="muted">Папка на диске</small>
+                <input
+                  aria-label={`Папка на диске для ${t.label}`}
+                  value={t.remote_root}
+                  onChange={(e) =>
+                    void updateTarget({ ...t, remote_root: e.target.value })
+                  }
+                />
+              </label>
+              <label className="checkbox-item">
+                <input
+                  type="checkbox"
+                  checked={t.auto_upload}
+                  onChange={(e) =>
+                    void updateTarget({ ...t, auto_upload: e.target.checked })
+                  }
+                />
+                Выгружать автоматически
+              </label>
+              <label className="checkbox-item">
+                <input
+                  type="checkbox"
+                  checked={t.include_local}
+                  onChange={(e) =>
+                    void updateTarget({ ...t, include_local: e.target.checked })
+                  }
+                />
+                Включая Local-встречи
+              </label>
+            </div>
+
+            <div className="checkbox-grid">
+              <label className="checkbox-item strong">
+                <input
+                  type="checkbox"
+                  checked={allChecked}
+                  onChange={(e) => toggleAll(t, e.target.checked)}
+                />
+                Выгружать всё
+              </label>
+              {exportFields.map((f) => (
+                <label key={f.key} className="checkbox-item">
+                  <input
+                    type="checkbox"
+                    checked={t.selection.all || t.selection[f.key]}
+                    onChange={(e) => toggleField(t, f.key, e.target.checked)}
+                  />
+                  <span>
+                    {f.label}
+                    {f.hint && <small className="muted"> · {f.hint}</small>}
+                  </span>
+                </label>
+              ))}
+            </div>
+
+            <small className="muted">
+              Файлов синхронизировано: {status.synced_files}
+              {status.last_sync_at
+                ? ` · последняя выгрузка: ${new Date(status.last_sync_at).toLocaleString("ru")}`
+                : ""}
+              {status.last_skipped_local > 0
+                ? ` · пропущено Local: ${status.last_skipped_local}`
+                : ""}
+            </small>
+            {status.last_error && (
+              <small className="danger-text">Ошибка: {status.last_error}</small>
+            )}
+          </div>
+        );
+      })}
+    </article>
+  );
+}

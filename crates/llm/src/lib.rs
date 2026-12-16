@@ -3,6 +3,7 @@
 //! Load [`Config`], select a [`ProviderConfig`], call [`create_provider`] for the
 //! meeting mode, then call [`enhance_meeting`]. Callbacks receive final Markdown
 //! deltas only; intermediate map/reduce summaries are kept internal.
+pub mod analysis;
 pub mod calendar;
 mod chat;
 mod cli;
@@ -22,7 +23,11 @@ mod local;
 mod provider;
 mod template;
 
-pub use chat::{ChatResult, ChatScope, ChatTurn, Citation, ask};
+pub use analysis::{
+    AnalysisPreset, AnalysisPresetInfo, AnalysisRequest, AnalysisScope,
+    presets as analysis_presets, run_analysis, run_analysis_with_provider,
+};
+pub use chat::{ChatResult, ChatScope, ChatTurn, Citation, ask, ask_and_save};
 pub use config::{
     Config, Defaults, KeySource, ModelChoice, ProviderConfig, ProviderKind, Scenario, Scenarios,
 };

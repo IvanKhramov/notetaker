@@ -10,6 +10,8 @@ import {
   Send,
   Copy,
   Repeat2,
+  Sparkles,
+  Trash2,
 } from "lucide-react";
 import { clock, type ChatMessage, type Preflight } from "../model";
 import { Choices, Meter, Prose } from "./Common";
@@ -167,16 +169,36 @@ export function Chat({
   history,
   send,
   scope,
+  onAnalyze,
+  onClear,
 }: {
   history: ChatMessage[];
   send: (s: string) => void;
   scope: string;
+  onAnalyze?: () => void;
+  onClear?: () => void;
 }) {
   const { copy } = useWorkspace();
   return (
     <section className="column">
-      <h1>Чат</h1>
-      <small>{scope}</small>
+      <div className="line wrap">
+        <div className="grow">
+          <h1>Чат</h1>
+          <small>{scope}</small>
+        </div>
+        {onAnalyze && (
+          <button type="button" onClick={onAnalyze}>
+            <Sparkles />
+            Анализировать другой нейронкой
+          </button>
+        )}
+        {onClear && history.length > 0 && (
+          <button type="button" onClick={onClear}>
+            <Trash2 />
+            Очистить историю
+          </button>
+        )}
+      </div>
       {!history.length && <h2>Что найти во встречах?</h2>}
       {history.map(({ question, answer }, i) => (
         <div key={i} className="answer">

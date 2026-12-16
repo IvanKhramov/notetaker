@@ -106,7 +106,138 @@ export type Recording = {
   mic: number;
   system: number;
 };
-export type ChatMessage = { question: string; answer: string };
+export type ChatMessage = {
+  id?: string;
+  asked_at?: string;
+  question: string;
+  answer: string;
+  provider?: string;
+  model?: string;
+};
+export type ExportSelection = {
+  all: boolean;
+  summary: boolean;
+  transcript: boolean;
+  notes: boolean;
+  chat: boolean;
+  tasks: boolean;
+  bookmarks: boolean;
+  analyses: boolean;
+  attachments: boolean;
+  audio: boolean;
+  ai_bundle: boolean;
+};
+export function defaultExportSelection(): ExportSelection {
+  return {
+    all: false,
+    summary: true,
+    transcript: true,
+    notes: true,
+    chat: true,
+    tasks: true,
+    bookmarks: true,
+    analyses: true,
+    attachments: true,
+    audio: false,
+    ai_bundle: true,
+  };
+}
+export function everythingExportSelection(): ExportSelection {
+  return {
+    all: true,
+    summary: true,
+    transcript: true,
+    notes: true,
+    chat: true,
+    tasks: true,
+    bookmarks: true,
+    analyses: true,
+    attachments: true,
+    audio: true,
+    ai_bundle: true,
+  };
+}
+export type CloudProviderKind = "yandex_disk" | "google_drive";
+export type CloudTargetConfig = {
+  id: string;
+  provider: CloudProviderKind;
+  label: string;
+  account?: string;
+  remote_root: string;
+  enabled: boolean;
+  auto_upload: boolean;
+  include_local: boolean;
+  debounce_secs: number;
+  folders: string[];
+  selection: ExportSelection;
+  oauth_client_id?: string;
+};
+export type CloudTargetStatus = {
+  target: CloudTargetConfig;
+  authorized: boolean;
+  last_sync_at?: string;
+  last_error?: string;
+  synced_files: number;
+  last_uploaded: number;
+  last_skipped_local: number;
+};
+export type SyncReport = {
+  target_id: string;
+  uploaded: number;
+  skipped_unchanged: number;
+  skipped_local: number;
+  failed: number;
+  errors: string[];
+};
+export type ModelChoice = {
+  provider: string;
+  model: string;
+};
+export type LlmScenarios = {
+  summary: ModelChoice;
+  chat: ModelChoice;
+  analysis: ModelChoice;
+};
+export type AnalysisPreset =
+  | "questions_and_gaps"
+  | "risks_and_decisions"
+  | "cross_meeting_patterns"
+  | "next_meeting_prep"
+  | "custom";
+export type AnalysisPresetInfo = {
+  id: AnalysisPreset;
+  label: string;
+  default_prompt: string;
+};
+export type AnalysisScope =
+  | { kind: "meeting"; id: string }
+  | { kind: "meetings"; ids: string[] }
+  | { kind: "folder"; name: string }
+  | { kind: "all" };
+export type AnalysisRequest = {
+  scope: AnalysisScope;
+  selection: ExportSelection;
+  preset?: AnalysisPreset;
+  prompt: string;
+  title?: string;
+  provider_override?: string;
+  model_override?: string;
+  save: boolean;
+};
+export type AnalysisRecord = {
+  id: string;
+  created_at: string;
+  title: string;
+  prompt: string;
+  preset?: string;
+  provider: string;
+  model: string;
+  mode: "local" | "hybrid";
+  meeting_ids: string[];
+  included_sections: string[];
+  content: string;
+  file_name: string;
+};
 export type Task = {
   meeting: string;
   line: number;
