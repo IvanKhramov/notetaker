@@ -19,8 +19,8 @@ use crate::{
     config::{CloudConfig, CloudProviderKind, CloudTargetConfig},
     gdrive::GoogleDriveClient,
     oauth::{
-        OAuthEndpoints, authorize_via_browser, delete_tokens, has_stored_tokens,
-        resolve_client_credentials, valid_access_token,
+        DeviceCodePrompt, OAuthEndpoints, authorize_via_browser, authorize_via_device_code,
+        delete_tokens, has_stored_tokens, resolve_client_credentials, valid_access_token,
     },
     provider::{AccountInfo, CloudStorage},
     yandex::YandexDiskClient,
@@ -140,6 +140,18 @@ pub fn authorize_target_in_browser(
     cancel: &Cancellation,
     open_browser: impl FnOnce(&str) -> Result<()>,
 ) -> Result<AccountInfo> {
+    authorize_target_with_prompt(target, store, cancel, open_browser, |_| {})
+}
+
+/// Interactive browser OAuth authorization with optional device-code UI callback
+/// (invoked for Yandex Disk Device Flow before opening the browser).
+pub fn authorize_target_with_prompt(
+    target: &mut CloudTargetConfig,
+    store: &dyn CredentialStore,
+    cancel: &Cancellation,
+    open_browser: impl FnOnce(&str) -> Result<()>,
+    on_device_code: impl FnOnce(&DeviceCodePrompt),
+) -> Result<AccountInfo> {
     let endpoints = OAuthEndpoints::for_provider(target.provider);
     let creds = resolve_client_credentials(
         target.provider,
@@ -147,16 +159,23 @@ pub fn authorize_target_in_browser(
         target.oauth_client_id.as_deref(),
         store,
     )?;
-    let token = authorize_via_browser(
-        target.provider,
-        &target.id,
-        &creds,
-        &endpoints,
-        store,
-        cancel,
-        Duration::from_secs(300),
-        open_browser,
-    )?;
+    let token = if endpoints.device_code_url.is_some() {
+        authorize_via_device_code(&target.id, &creds, &endpoints, store, cancel, |prompt| {
+            on_device_code(prompt);
+            open_browser(&prompt.verification_url)
+        })?
+    } else {
+        authorize_via_browser(
+            target.provider,
+            &target.id,
+            &creds,
+            &endpoints,
+            store,
+            cancel,
+            Duration::from_secs(300),
+            open_browser,
+        )?
+    };
     let mut client = build_storage_client(target, token.access_token, None, HashMap::new(), None)?;
     let info = client.account_info()?;
     target.account = Some(info.account.clone());
@@ -567,6 +586,7 @@ mod tests {
         let endpoints = OAuthEndpoints {
             auth_url: "https://example.invalid/authorize".into(),
             token_url: format!("http://{token_addr}/token"),
+            device_code_url: None,
             scopes: "drive.file".into(),
         };
         let creds = crate::oauth::OAuthAppCredentials {
@@ -942,5 +962,103 @@ mod tests {
         assert_eq!(llm_cfg.defaults.local, "builtin");
         let reloaded = CloudConfig::load_from_path(&path).unwrap();
         assert_eq!(reloaded.targets.len(), 1);
+    }
+
+    #[test]
+    fn oauth_yandex_device_code_polls_pending_and_stores_tokens() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls_srv = polls.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body_bytes = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut body_bytes).unwrap();
+                }
+                let body_str = String::from_utf8_lossy(&body_bytes).to_string();
+                let (status, resp_body) = if line.contains("/device/code") {
+                    assert!(body_str.contains("client_id=ya-cid"));
+                    (
+                        "200 OK",
+                        r#"{"device_code":"dev-99","user_code":"abcd1234","verification_url":"https://ya.ru/device","expires_in":120,"interval":1}"#,
+                    )
+                } else {
+                    assert!(body_str.contains("grant_type=device_code"));
+                    assert!(body_str.contains("code=dev-99"));
+                    assert!(body_str.contains("client_secret=ya-sec"));
+                    let n = polls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n == 0 {
+                        (
+                            "400 Bad Request",
+                            r#"{"error":"authorization_pending","error_description":"Waiting"}"#,
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"access_token":"ya-tok-1","refresh_token":"ya-ref-1","expires_in":3600}"#,
+                        )
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let store = MemStore::default();
+        let endpoints = OAuthEndpoints {
+            auth_url: "https://oauth.yandex.ru/authorize".into(),
+            token_url: format!("http://{addr}/token"),
+            device_code_url: Some(format!("http://{addr}/device/code")),
+            scopes: "cloud_api:disk.read".into(),
+        };
+        let creds = crate::oauth::OAuthAppCredentials {
+            client_id: "ya-cid".into(),
+            client_secret: Some("ya-sec".into()),
+        };
+        let mut seen_code = String::new();
+        let stored = authorize_via_device_code(
+            "yandex-dev-test",
+            &creds,
+            &endpoints,
+            &store,
+            &Cancellation::default(),
+            |prompt| {
+                seen_code = prompt.user_code.clone();
+                assert_eq!(prompt.verification_url, "https://ya.ru/device");
+                Ok(())
+            },
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(seen_code, "abcd1234");
+        assert_eq!(stored.access_token, "ya-tok-1");
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            store
+                .read(&crate::oauth::refresh_credential_id("yandex-dev-test"))
+                .unwrap(),
+            "ya-ref-1"
+        );
     }
 }

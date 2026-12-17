@@ -1085,3 +1085,21 @@ pre {
   overflow: auto;
   margin-top: 4px;
 }
+
+.cloud-auth-banner {
+  padding: 14px;
+  border: 1px solid var(--accent, #2e7d32);
+  border-radius: 10px;
+  gap: 10px;
+  background: color-mix(in srgb, var(--accent, #2e7d32) 8%, transparent);
+}
+.cloud-auth-code {
+  font-size: 1.35rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  padding: 6px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg, #fff);
+  user-select: all;
+}

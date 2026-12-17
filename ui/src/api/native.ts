@@ -1,5 +1,11 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import type { AppInfo, Bridge, UpdateCheck } from "./bridge";
+import { listen } from "@tauri-apps/api/event";
+import type {
+  AppInfo,
+  Bridge,
+  CloudAuthCodeEvent,
+  UpdateCheck,
+} from "./bridge";
 import {
   day,
   isIgnoredEvent,
@@ -458,6 +464,12 @@ export function nativeBridge(): Bridge {
         clientSecret: params.clientSecret ?? null,
         targetId: params.targetId ?? null,
       });
+    },
+    async onCloudAuthCode(handler) {
+      return listen<CloudAuthCodeEvent>(
+        "notetaker://cloud-auth-code",
+        (event) => handler(event.payload),
+      );
     },
     async cloudSaveTarget(target) {
       return invoke<CloudTargetStatus>("cloud_save_target", { target });

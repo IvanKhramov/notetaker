@@ -8,11 +8,13 @@ pub mod yandex;
 
 pub use config::{CloudConfig, CloudProviderKind, CloudTargetConfig};
 pub use oauth::{
-    OAuthAppCredentials, OAuthEndpoints, StoredAccessToken, authorize_via_browser, delete_tokens,
-    has_stored_tokens, resolve_client_credentials, save_client_secret, valid_access_token,
+    DeviceCodePrompt, OAuthAppCredentials, OAuthEndpoints, StoredAccessToken,
+    authorize_via_browser, authorize_via_device_code, delete_tokens, has_stored_tokens,
+    resolve_client_credentials, save_client_secret, valid_access_token,
 };
 pub use provider::{AccountInfo, CloudStorage, UploadResult};
 pub use sync::{
     SyncManifest, SyncProgress, SyncReport, TargetStatusSummary, authorize_target_in_browser,
-    disconnect_target, load_manifest, sync_target, sync_target_with_client, target_status,
+    authorize_target_with_prompt, disconnect_target, load_manifest, sync_target,
+    sync_target_with_client, target_status,
 };
