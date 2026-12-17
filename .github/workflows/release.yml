@@ -85,6 +85,11 @@ jobs:
           prefix-key: tauri-v2
           workspaces: crates/desktop-tauri -> target
       - name: Build Windows applications
+        env:
+          NOTETAKER_YANDEX_CLIENT_ID: ${{ secrets.NOTETAKER_YANDEX_CLIENT_ID }}
+          NOTETAKER_YANDEX_CLIENT_SECRET: ${{ secrets.NOTETAKER_YANDEX_CLIENT_SECRET }}
+          NOTETAKER_GOOGLE_CLIENT_ID: ${{ secrets.NOTETAKER_GOOGLE_CLIENT_ID }}
+          NOTETAKER_GOOGLE_CLIENT_SECRET: ${{ secrets.NOTETAKER_GOOGLE_CLIENT_SECRET }}
         run: |
           cargo build --locked --release -p notetaker-cli -p notetaker-asr-worker -p notetaker-embed-worker
           cargo build --manifest-path crates/desktop-tauri/Cargo.toml --release --features custom-protocol -j 2
@@ -190,6 +195,11 @@ jobs:
         run: rustup target add aarch64-apple-darwin
       - name: Build and package Apple Silicon applications
         id: package
+        env:
+          NOTETAKER_YANDEX_CLIENT_ID: ${{ secrets.NOTETAKER_YANDEX_CLIENT_ID }}
+          NOTETAKER_YANDEX_CLIENT_SECRET: ${{ secrets.NOTETAKER_YANDEX_CLIENT_SECRET }}
+          NOTETAKER_GOOGLE_CLIENT_ID: ${{ secrets.NOTETAKER_GOOGLE_CLIENT_ID }}
+          NOTETAKER_GOOGLE_CLIENT_SECRET: ${{ secrets.NOTETAKER_GOOGLE_CLIENT_SECRET }}
         run: ./scripts/package-macos.sh
       - name: Upload DMG to existing draft release
         env:
@@ -230,6 +240,10 @@ jobs:
         id: package
         env:
           RELEASE_TAG: ${{ github.ref_name }}
+          NOTETAKER_YANDEX_CLIENT_ID: ${{ secrets.NOTETAKER_YANDEX_CLIENT_ID }}
+          NOTETAKER_YANDEX_CLIENT_SECRET: ${{ secrets.NOTETAKER_YANDEX_CLIENT_SECRET }}
+          NOTETAKER_GOOGLE_CLIENT_ID: ${{ secrets.NOTETAKER_GOOGLE_CLIENT_ID }}
+          NOTETAKER_GOOGLE_CLIENT_SECRET: ${{ secrets.NOTETAKER_GOOGLE_CLIENT_SECRET }}
         run: ./scripts/package-linux.sh --version "${RELEASE_TAG#v}"
       - name: Upload Linux tarball to draft release
         env:

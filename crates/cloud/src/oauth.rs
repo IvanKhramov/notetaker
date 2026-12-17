@@ -25,7 +25,15 @@ const DEFAULT_GOOGLE_CLIENT_SECRET: Option<&str> = option_env!("NOTETAKER_GOOGLE
 pub struct OAuthEndpoints {
     pub auth_url: String,
     pub token_url: String,
+    pub device_code_url: Option<String>,
     pub scopes: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCodePrompt {
+    pub user_code: String,
+    pub verification_url: String,
+    pub expires_in: u64,
 }
 
 impl OAuthEndpoints {
@@ -34,12 +42,13 @@ impl OAuthEndpoints {
             CloudProviderKind::YandexDisk => Self {
                 auth_url: "https://oauth.yandex.ru/authorize".into(),
                 token_url: "https://oauth.yandex.ru/token".into(),
-                scopes: "cloud_api:disk.read cloud_api:disk.write cloud_api:disk.info login:email"
-                    .into(),
+                device_code_url: Some("https://oauth.yandex.ru/device/code".into()),
+                scopes: "cloud_api:disk.read cloud_api:disk.write cloud_api:disk.info".into(),
             },
             CloudProviderKind::GoogleDrive => Self {
                 auth_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
                 token_url: "https://oauth2.googleapis.com/token".into(),
+                device_code_url: None,
                 scopes: "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email"
                     .into(),
             },
@@ -389,6 +398,136 @@ pub fn authorize_via_browser(
         target_id,
         store,
     )
+}
+
+#[derive(Deserialize)]
+struct DeviceCodeResponse {
+    device_code: String,
+    user_code: String,
+    verification_url: String,
+    #[serde(default = "default_device_expires")]
+    expires_in: u64,
+    #[serde(default = "default_device_interval")]
+    interval: u64,
+}
+
+fn default_device_expires() -> u64 {
+    300
+}
+
+fn default_device_interval() -> u64 {
+    5
+}
+
+#[derive(Deserialize)]
+struct OAuthErrorResponse {
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    error_description: String,
+}
+
+/// Runs OAuth 2.0 Device Code flow (used by Yandex Disk API apps where redirect_uri is fixed).
+pub fn authorize_via_device_code(
+    target_id: &str,
+    creds: &OAuthAppCredentials,
+    endpoints: &OAuthEndpoints,
+    store: &dyn CredentialStore,
+    cancel: &Cancellation,
+    on_prompt: impl FnOnce(&DeviceCodePrompt) -> Result<()>,
+) -> Result<StoredAccessToken> {
+    let device_url = endpoints
+        .device_code_url
+        .as_deref()
+        .context("Провайдер не поддерживает Device Flow")?;
+    let client = http_client()?;
+    let response = client
+        .post(device_url)
+        .form(&[("client_id", creds.client_id.as_str())])
+        .send()
+        .context("Запрос кода подтверждения OAuth")?;
+    if !response.status().is_success() {
+        bail!(
+            "Не удалось получить код подтверждения (HTTP {})",
+            response.status()
+        );
+    }
+    let started: DeviceCodeResponse = response.json().context("Разбор ответа device/code")?;
+    let prompt = DeviceCodePrompt {
+        user_code: started.user_code.clone(),
+        verification_url: started.verification_url.clone(),
+        expires_in: started.expires_in,
+    };
+    on_prompt(&prompt)?;
+
+    let mut poll_secs = started.interval.clamp(1, 30);
+    let deadline = Instant::now() + Duration::from_secs(started.expires_in.clamp(30, 600));
+    loop {
+        let mut waited = Duration::ZERO;
+        let step = Duration::from_millis(200);
+        let wait_total = Duration::from_secs(poll_secs);
+        while waited < wait_total {
+            ensure!(!cancel.is_cancelled(), "Авторизация отменена");
+            ensure!(
+                Instant::now() < deadline,
+                "Время ожидания подтверждения в браузере истекло"
+            );
+            std::thread::sleep(step);
+            waited += step;
+        }
+
+        let mut form = vec![
+            ("grant_type", "device_code"),
+            ("code", started.device_code.as_str()),
+            ("client_id", creds.client_id.as_str()),
+        ];
+        if let Some(secret) = creds.client_secret.as_deref() {
+            form.push(("client_secret", secret));
+        }
+        let resp = client
+            .post(&endpoints.token_url)
+            .form(&form)
+            .send()
+            .context("Проверка статуса авторизации в браузере")?;
+        if resp.status().is_success() {
+            let token: TokenResponse = resp.json().context("Разбор ответа OAuth token")?;
+            store_tokens(
+                store,
+                target_id,
+                &token.access_token,
+                token.refresh_token.as_deref(),
+                token.expires_in,
+            )?;
+            let expires_at = token
+                .expires_in
+                .filter(|&s| s > 0)
+                .map(|s| Utc::now() + TimeDelta::seconds(s));
+            return Ok(StoredAccessToken {
+                access_token: token.access_token,
+                expires_at,
+            });
+        }
+        let status = resp.status();
+        let err_body = resp.json::<OAuthErrorResponse>().ok();
+        match err_body.as_ref().map(|e| e.error.as_str()) {
+            Some("authorization_pending") => continue,
+            Some("slow_down") => {
+                poll_secs = (poll_secs + 5).min(30);
+                continue;
+            }
+            Some("access_denied") => bail!("Доступ отклонён пользователем в браузере"),
+            Some("expired_token") => bail!("Срок действия кода подтверждения истёк"),
+            Some(code) if !code.is_empty() => {
+                let desc = err_body
+                    .as_ref()
+                    .map(|e| e.error_description.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(code);
+                bail!("Ошибка авторизации OAuth: {desc}");
+            }
+            _ => bail!("Ошибка проверки авторизации OAuth (HTTP {status})"),
+        }
+    }
 }
 
 fn http_client() -> Result<reqwest::blocking::Client> {

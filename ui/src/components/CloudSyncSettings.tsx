@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { Cloud, RefreshCw, Trash2 } from "lucide-react";
+import { Cloud, Copy, ExternalLink, RefreshCw, Trash2 } from "lucide-react";
+import type { CloudAuthCodeEvent } from "../api/bridge";
 import { useWorkspace } from "../context";
 import {
   everythingExportSelection,
@@ -34,9 +35,10 @@ const providerTitle = (kind: CloudProviderKind) =>
   kind === "yandex_disk" ? "Яндекс Диск" : "Google Drive";
 
 export function CloudSyncSettings() {
-  const { api, notify, error } = useWorkspace();
+  const { api, copy, notify, error } = useWorkspace();
   const [targets, setTargets] = useState<CloudTargetStatus[]>([]);
   const [connecting, setConnecting] = useState<CloudProviderKind | null>(null);
+  const [authCode, setAuthCode] = useState<CloudAuthCodeEvent | null>(null);
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [customClientId, setCustomClientId] = useState("");
@@ -44,20 +46,32 @@ export function CloudSyncSettings() {
 
   useEffect(() => {
     let cancelled = false;
+    let unlisten: (() => void) | undefined;
     api
       .cloudTargets?.()
       .then((list) => {
         if (!cancelled) setTargets(list);
       })
       .catch(() => undefined);
+    api
+      .onCloudAuthCode?.((payload) => {
+        if (!cancelled) setAuthCode(payload);
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
+      unlisten?.();
     };
   }, [api]);
 
   async function connect(provider: CloudProviderKind) {
     if (!api.cloudConnect || connecting) return;
     setConnecting(provider);
+    setAuthCode(null);
     try {
       const added = await api.cloudConnect({
         provider,
@@ -75,6 +89,7 @@ export function CloudSyncSettings() {
       error(e);
     } finally {
       setConnecting(null);
+      setAuthCode(null);
     }
   }
 
@@ -209,6 +224,34 @@ export function CloudSyncSettings() {
           {showAdvanced ? "Скрыть доп. настройки" : "Дополнительно"}
         </button>
       </div>
+
+      {authCode && (
+        <div className="cloud-auth-banner column" role="status">
+          <strong>Введите код в открывшемся окне браузера:</strong>
+          <div className="line wrap">
+            <code className="cloud-auth-code">{authCode.user_code}</code>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => copy(authCode.user_code)}
+            >
+              <Copy />
+              Скопировать код
+            </button>
+            <button
+              type="button"
+              onClick={() => void api.openUrl?.(authCode.verification_url)}
+            >
+              <ExternalLink />
+              Открыть {authCode.verification_url.replace(/^https?:\/\//, "")}
+            </button>
+          </div>
+          <small className="muted">
+            После подтверждения доступа в браузере подключение завершится
+            автоматически.
+          </small>
+        </div>
+      )}
 
       {showAdvanced && (
         <div className="column cloud-advanced">

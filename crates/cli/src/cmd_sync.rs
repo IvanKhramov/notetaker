@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
 use notetaker_cloud::{
-    CloudConfig, CloudProviderKind, CloudTargetConfig, authorize_target_in_browser,
+    CloudConfig, CloudProviderKind, CloudTargetConfig, authorize_target_with_prompt,
     disconnect_target, save_client_secret, sync_target, target_status,
 };
 use notetaker_core::ExportSelection;
@@ -101,11 +101,22 @@ pub fn run(args: Args) -> Result<()> {
             if let Some(secret) = client_secret.as_deref() {
                 save_client_secret(&store, &target.id, Some(secret))?;
             }
-            let info = authorize_target_in_browser(&mut target, &store, &cancel, |url| {
-                eprintln!("Откройте ссылку в браузере для входа:\n{url}");
-                let _ = notetaker_runtime::platform::open_url(url);
-                Ok(())
-            })?;
+            let info = authorize_target_with_prompt(
+                &mut target,
+                &store,
+                &cancel,
+                |url| {
+                    eprintln!("Откройте ссылку в браузере для входа:\n{url}");
+                    let _ = notetaker_runtime::platform::open_url(url);
+                    Ok(())
+                },
+                |prompt| {
+                    eprintln!(
+                        "Введите код подтверждения в браузере ({}): {}",
+                        prompt.verification_url, prompt.user_code
+                    );
+                },
+            )?;
             let mut cfg = CloudConfig::load()?;
             cfg.upsert_target(target.clone())?;
             cfg.save()?;

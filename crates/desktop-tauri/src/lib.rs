@@ -15,7 +15,8 @@ use chrono::{Local, NaiveDate, Utc};
 use notetaker_capture::{LiveOptions, inventory, live_sources};
 use notetaker_cloud::{
     CloudConfig, CloudProviderKind, CloudTargetConfig, SyncReport, TargetStatusSummary,
-    authorize_target_in_browser, disconnect_target, save_client_secret, sync_target, target_status,
+    authorize_target_with_prompt, disconnect_target, save_client_secret, sync_target,
+    target_status,
 };
 use notetaker_core::{
     AnalysisRecord, ChatEntry, Meeting, MeetingMeta, Vocabulary,
@@ -665,6 +666,7 @@ async fn cloud_list_targets(state: State<'_, Shared>) -> Reply<Vec<TargetStatusS
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn cloud_connect_browser(
+    app: tauri::AppHandle,
     state: State<'_, Shared>,
     provider: CloudProviderKind,
     label: Option<String>,
@@ -693,11 +695,23 @@ async fn cloud_connect_browser(
         if let Some(secret) = client_secret.as_deref() {
             save_client_secret(&store, &target.id, Some(secret))?;
         }
-        authorize_target_in_browser(
+        let emit_app = app.clone();
+        authorize_target_with_prompt(
             &mut target,
             &store,
             &Cancellation::default(),
             notetaker_runtime::platform::open_url,
+            |prompt| {
+                let _ = emit_app.emit(
+                    "notetaker://cloud-auth-code",
+                    json!({
+                        "provider": provider,
+                        "user_code": prompt.user_code,
+                        "verification_url": prompt.verification_url,
+                        "expires_in": prompt.expires_in,
+                    }),
+                );
+            },
         )?;
         cfg.upsert_target(target.clone())?;
         cfg.save()?;

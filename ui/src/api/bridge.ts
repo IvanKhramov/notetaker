@@ -40,6 +40,13 @@ export interface AppInfo {
   update_error?: string;
 }
 
+export interface CloudAuthCodeEvent {
+  provider: CloudProviderKind;
+  user_code: string;
+  verification_url: string;
+  expires_in: number;
+}
+
 export interface Bridge {
   demo: boolean;
   live?: (id: string) => Promise<Meeting["segments"]>;
@@ -100,6 +107,9 @@ export interface Bridge {
     clientSecret?: string;
     targetId?: string;
   }) => Promise<CloudTargetStatus>;
+  onCloudAuthCode?: (
+    handler: (event: CloudAuthCodeEvent) => void,
+  ) => Promise<() => void>;
   cloudSaveTarget?: (target: CloudTargetConfig) => Promise<CloudTargetStatus>;
   cloudDisconnect?: (id: string) => Promise<void>;
   cloudSyncNow?: (params?: {
