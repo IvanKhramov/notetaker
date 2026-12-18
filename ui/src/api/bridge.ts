@@ -106,10 +106,9 @@ export interface Bridge {
     clientId?: string;
     clientSecret?: string;
     targetId?: string;
+    onCode?: (event: CloudAuthCodeEvent) => void;
   }) => Promise<CloudTargetStatus>;
-  onCloudAuthCode?: (
-    handler: (event: CloudAuthCodeEvent) => void,
-  ) => Promise<() => void>;
+  cloudCancelConnect?: () => Promise<void>;
   cloudSaveTarget?: (target: CloudTargetConfig) => Promise<CloudTargetStatus>;
   cloudDisconnect?: (id: string) => Promise<void>;
   cloudSyncNow?: (params?: {

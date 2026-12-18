@@ -46,25 +46,14 @@ export function CloudSyncSettings() {
 
   useEffect(() => {
     let cancelled = false;
-    let unlisten: (() => void) | undefined;
     api
       .cloudTargets?.()
       .then((list) => {
         if (!cancelled) setTargets(list);
       })
       .catch(() => undefined);
-    api
-      .onCloudAuthCode?.((payload) => {
-        if (!cancelled) setAuthCode(payload);
-      })
-      .then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
-      })
-      .catch(() => undefined);
     return () => {
       cancelled = true;
-      unlisten?.();
     };
   }, [api]);
 
@@ -77,6 +66,7 @@ export function CloudSyncSettings() {
         provider,
         clientId: customClientId.trim() || undefined,
         clientSecret: customClientSecret.trim() || undefined,
+        onCode: (payload) => setAuthCode(payload),
       });
       setTargets((old) => [
         ...old.filter((t) => t.target.id !== added.target.id),
@@ -91,6 +81,12 @@ export function CloudSyncSettings() {
       setConnecting(null);
       setAuthCode(null);
     }
+  }
+
+  function cancelConnect() {
+    void api.cloudCancelConnect?.().catch(() => undefined);
+    setConnecting(null);
+    setAuthCode(null);
   }
 
   async function updateTarget(next: CloudTargetConfig) {
@@ -223,11 +219,16 @@ export function CloudSyncSettings() {
         >
           {showAdvanced ? "Скрыть доп. настройки" : "Дополнительно"}
         </button>
+        {connecting && (
+          <button type="button" onClick={cancelConnect}>
+            Отмена
+          </button>
+        )}
       </div>
 
       {authCode && (
         <div className="cloud-auth-banner column" role="status">
-          <strong>Введите код в открывшемся окне браузера:</strong>
+          <strong>Код подтверждения для браузера:</strong>
           <div className="line wrap">
             <code className="cloud-auth-code">{authCode.user_code}</code>
             <button
@@ -243,12 +244,12 @@ export function CloudSyncSettings() {
               onClick={() => void api.openUrl?.(authCode.verification_url)}
             >
               <ExternalLink />
-              Открыть {authCode.verification_url.replace(/^https?:\/\//, "")}
+              Открыть ya.ru/device
             </button>
           </div>
           <small className="muted">
-            После подтверждения доступа в браузере подключение завершится
-            автоматически.
+            Если код не подставился в браузере автоматически, скопируйте его
+            выше и вставьте на открывшейся странице.
           </small>
         </div>
       )}

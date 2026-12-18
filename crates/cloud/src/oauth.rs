@@ -36,6 +36,20 @@ pub struct DeviceCodePrompt {
     pub expires_in: u64,
 }
 
+impl DeviceCodePrompt {
+    /// Returns the verification URL with `user_code` prefilled as a query parameter.
+    pub fn verification_url_complete(&self) -> String {
+        match Url::parse(&self.verification_url) {
+            Ok(mut url) => {
+                url.query_pairs_mut()
+                    .append_pair("user_code", &self.user_code);
+                url.into()
+            }
+            Err(_) => self.verification_url.clone(),
+        }
+    }
+}
+
 impl OAuthEndpoints {
     pub fn for_provider(provider: CloudProviderKind) -> Self {
         match provider {
