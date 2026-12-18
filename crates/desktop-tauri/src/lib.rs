@@ -663,19 +663,38 @@ async fn cloud_list_targets(state: State<'_, Shared>) -> Reply<Vec<TargetStatusS
     .await
 }
 
+#[derive(Default)]
+struct CloudAuthCancel(Mutex<Option<Cancellation>>);
+
+#[tauri::command]
+fn cloud_cancel_connect(cancel_state: State<'_, CloudAuthCancel>) {
+    if let Ok(mut guard) = cancel_state.0.lock()
+        && let Some(cancel) = guard.take()
+    {
+        cancel.cancel();
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn cloud_connect_browser(
-    app: tauri::AppHandle,
     state: State<'_, Shared>,
+    cancel_state: State<'_, CloudAuthCancel>,
     provider: CloudProviderKind,
     label: Option<String>,
     remote_root: Option<String>,
     client_id: Option<String>,
     client_secret: Option<String>,
     target_id: Option<String>,
+    on_code: tauri::ipc::Channel<Value>,
 ) -> Reply<TargetStatusSummary> {
     let lib = library(&state)?;
+    let cancel = Cancellation::default();
+    if let Ok(mut guard) = cancel_state.0.lock()
+        && let Some(prev) = guard.replace(cancel.clone())
+    {
+        prev.cancel();
+    }
     blocking(move || {
         let store = OsCredentialStore;
         let mut cfg = CloudConfig::load()?;
@@ -695,22 +714,18 @@ async fn cloud_connect_browser(
         if let Some(secret) = client_secret.as_deref() {
             save_client_secret(&store, &target.id, Some(secret))?;
         }
-        let emit_app = app.clone();
         authorize_target_with_prompt(
             &mut target,
             &store,
-            &Cancellation::default(),
+            &cancel,
             notetaker_runtime::platform::open_url,
             |prompt| {
-                let _ = emit_app.emit(
-                    "notetaker://cloud-auth-code",
-                    json!({
-                        "provider": provider,
-                        "user_code": prompt.user_code,
-                        "verification_url": prompt.verification_url,
-                        "expires_in": prompt.expires_in,
-                    }),
-                );
+                let _ = on_code.send(json!({
+                    "provider": provider,
+                    "user_code": prompt.user_code,
+                    "verification_url": prompt.verification_url_complete(),
+                    "expires_in": prompt.expires_in,
+                }));
             },
         )?;
         cfg.upsert_target(target.clone())?;
@@ -1039,6 +1054,7 @@ pub fn run() -> Result<()> {
     let watcher_state = shared.clone();
     tauri::Builder::default()
         .manage(probe::Probe::default())
+        .manage(CloudAuthCancel::default())
         .manage(shared)
         .setup(move |app| {
             let worker = cloud_worker::CloudWorker::start(
@@ -1134,6 +1150,7 @@ pub fn run() -> Result<()> {
             run_analysis,
             cloud_list_targets,
             cloud_connect_browser,
+            cloud_cancel_connect,
             cloud_save_target,
             cloud_disconnect_target,
             cloud_sync_now,

@@ -162,7 +162,7 @@ pub fn authorize_target_with_prompt(
     let token = if endpoints.device_code_url.is_some() {
         authorize_via_device_code(&target.id, &creds, &endpoints, store, cancel, |prompt| {
             on_device_code(prompt);
-            open_browser(&prompt.verification_url)
+            open_browser(&prompt.verification_url_complete())
         })?
     } else {
         authorize_via_browser(
@@ -1046,6 +1046,10 @@ mod tests {
             |prompt| {
                 seen_code = prompt.user_code.clone();
                 assert_eq!(prompt.verification_url, "https://ya.ru/device");
+                assert_eq!(
+                    prompt.verification_url_complete(),
+                    "https://ya.ru/device?user_code=abcd1234"
+                );
                 Ok(())
             },
         )

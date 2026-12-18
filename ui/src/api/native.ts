@@ -1,5 +1,4 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import type {
   AppInfo,
   Bridge,
@@ -456,6 +455,8 @@ export function nativeBridge(): Bridge {
       return invoke<CloudTargetStatus[]>("cloud_list_targets");
     },
     async cloudConnect(params) {
+      const onCode = new Channel<CloudAuthCodeEvent>();
+      onCode.onmessage = (payload) => params.onCode?.(payload);
       return invoke<CloudTargetStatus>("cloud_connect_browser", {
         provider: params.provider,
         label: params.label ?? null,
@@ -463,13 +464,11 @@ export function nativeBridge(): Bridge {
         clientId: params.clientId ?? null,
         clientSecret: params.clientSecret ?? null,
         targetId: params.targetId ?? null,
+        onCode,
       });
     },
-    async onCloudAuthCode(handler) {
-      return listen<CloudAuthCodeEvent>(
-        "notetaker://cloud-auth-code",
-        (event) => handler(event.payload),
-      );
+    async cloudCancelConnect() {
+      await invoke("cloud_cancel_connect");
     },
     async cloudSaveTarget(target) {
       return invoke<CloudTargetStatus>("cloud_save_target", { target });
