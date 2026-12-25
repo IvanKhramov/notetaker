@@ -186,6 +186,16 @@ impl NotetakerService {
         Ok(entries)
     }
 
+    pub fn export_wav(
+        &self,
+        id: Uuid,
+        channel: notetaker_core::AudioChannel,
+        output: impl std::io::Write,
+    ) -> Result<()> {
+        self.meeting(id)?.export_wav(channel, output)?;
+        Ok(())
+    }
+
     pub fn get_meeting(&self, id: Uuid) -> Result<MeetingDetail> {
         let meeting = self.meeting(id)?;
         let meta = meeting.read_meta()?;

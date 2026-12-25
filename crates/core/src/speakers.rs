@@ -62,6 +62,33 @@ impl Transcript {
             .expect("finite speaker set")
     }
 
+    /// Only an actual merge returns an undo token. The caller controls its lifetime.
+    pub fn rename_or_merge_speaker(&mut self, id: &str, name: &str) -> Result<Option<MergeUndo>> {
+        let ids = self.speaker_ids();
+        if !ids.contains(id) {
+            return Err(Error::SpeakerEdit("Неизвестный спикер встречи".into()));
+        }
+        let key = name.trim().to_lowercase();
+        if !key.is_empty()
+            && let Some(target) = ids.iter().find(|other| {
+                other.as_str() != id && self.speaker_name(other).trim().to_lowercase() == key
+            })
+        {
+            // An explicit source name would otherwise override a recognized target.
+            if self.speaker_names.contains_key(target) {
+                return self.merge_speakers(id, target).map(Some);
+            }
+            let original = self.clone();
+            let display = self.speaker_name(target).trim().to_owned();
+            self.rename_speaker(target, &display);
+            let mut undo = self.merge_speakers(id, target)?;
+            undo.before = original;
+            return Ok(Some(undo));
+        }
+        self.rename_speaker(id, name);
+        Ok(None)
+    }
+
     pub fn merge_speakers(&mut self, from: &str, into: &str) -> Result<MergeUndo> {
         let ids = self.speaker_ids();
         if from == into || !ids.contains(from) || !ids.contains(into) {
