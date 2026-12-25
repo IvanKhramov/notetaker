@@ -1,0 +1,31 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Notetaker" Manufacturer="Notetaker" Version="$(var.Version)"
+           UpgradeCode="8ED8EE0A-85C9-453A-B9CF-AE7A0823DF77" Scope="perMachine">
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Notetaker is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Notetaker" />
+    </StandardDirectory>
+    <ComponentGroup Id="Payload" Directory="INSTALLFOLDER">
+      <Component Id="Desktop" Guid="*">
+        <File Source="$(var.Payload)\notetaker-app.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="Cli" Guid="*">
+        <File Source="$(var.Payload)\notetaker.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="Asr" Guid="*">
+        <File Source="$(var.Payload)\notetaker-asr.exe" KeyPath="yes" />
+      </Component>
+      <?ifdef Embed ?>
+      <Component Id="EmbedWorker" Guid="*">
+        <File Source="$(var.Payload)\notetaker-embed.exe" KeyPath="yes" />
+      </Component>
+      <?endif?>
+      <?include extras.wxi?>
+    </ComponentGroup>
+    <Feature Id="Main" Title="Notetaker" Level="1">
+      <ComponentGroupRef Id="Payload" />
+    </Feature>
+  </Package>
+</Wix>

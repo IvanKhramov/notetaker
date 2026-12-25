@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitions revision="1.0" schemaVersion="1.0">
+  <policyNamespaces>
+    <target prefix="notetaker" namespace="Notetaker.Policies" />
+  </policyNamespaces>
+  <resources minRequiredRevision="1.0" />
+  <supportedOn>
+    <definitions>
+      <definition name="Supported" displayName="$(string.Supported)" />
+    </definitions>
+  </supportedOn>
+  <categories>
+    <category name="Notetaker" displayName="$(string.Notetaker)" />
+  </categories>
+  <policies>
+    <policy name="ForceLocalMode" class="Machine" displayName="$(string.ForceLocalMode)"
+            key="Software\Policies\Notetaker" valueName="force_local_mode">
+      <parentCategory ref="Notetaker" />
+      <supportedOn ref="Supported" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="DisableCloudSync" class="Machine" displayName="$(string.DisableCloudSync)"
+            key="Software\Policies\Notetaker" valueName="disable_cloud_sync">
+      <parentCategory ref="Notetaker" />
+      <supportedOn ref="Supported" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="DisableAutoUpdates" class="Machine" displayName="$(string.DisableAutoUpdates)"
+            key="Software\Policies\Notetaker" valueName="disable_auto_updates">
+      <parentCategory ref="Notetaker" />
+      <supportedOn ref="Supported" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="AllowedLlmProviders" class="Machine" displayName="$(string.AllowedLlmProviders)"
+            key="Software\Policies\Notetaker" presentation="$(presentation.AllowedLlmProviders)">
+      <parentCategory ref="Notetaker" />
+      <supportedOn ref="Supported" />
+      <elements>
+        <multiText id="AllowedLlmProvidersValue" valueName="allowed_llm_providers" required="true" />
+      </elements>
+    </policy>
+    <policy name="AllowedAsrModes" class="Machine" displayName="$(string.AllowedAsrModes)"
+            key="Software\Policies\Notetaker" presentation="$(presentation.AllowedAsrModes)">
+      <parentCategory ref="Notetaker" />
+      <supportedOn ref="Supported" />
+      <elements>
+        <multiText id="AllowedAsrModesValue" valueName="allowed_asr_modes" required="true" />
+      </elements>
+    </policy>
+    <policy name="OrgLlmUrl" class="Machine" displayName="$(string.OrgLlmUrl)"
+            key="Software\Policies\Notetaker" presentation="$(presentation.OrgLlmUrl)">
+      <parentCategory ref="Notetaker" />
+      <supportedOn ref="Supported" />
+      <elements>
+        <text id="OrgLlmUrlValue" valueName="org_llm_url" required="true" />
+      </elements>
+    </policy>
+    <policy name="OrgAsrUrl" class="Machine" displayName="$(string.OrgAsrUrl)"
+            key="Software\Policies\Notetaker" presentation="$(presentation.OrgAsrUrl)">
+      <parentCategory ref="Notetaker" />
+      <supportedOn ref="Supported" />
+      <elements>
+        <text id="OrgAsrUrlValue" valueName="org_asr_url" required="true" />
+      </elements>
+    </policy>
+  </policies>
+</policyDefinitions>

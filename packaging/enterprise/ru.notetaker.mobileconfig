@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PayloadContent</key>
+	<array>
+		<dict>
+			<key>PayloadContent</key>
+			<dict>
+				<key>ru.notetaker</key>
+				<dict>
+					<key>Forced</key>
+					<array>
+						<dict>
+							<key>mcx_preference_settings</key>
+							<dict>
+								<key>allowed_asr_modes</key>
+								<array>
+									<string>local</string>
+								</array>
+								<key>allowed_llm_providers</key>
+								<array>
+									<string>builtin</string>
+								</array>
+								<key>disable_auto_updates</key>
+								<true/>
+								<key>disable_cloud_sync</key>
+								<true/>
+								<key>force_local_mode</key>
+								<true/>
+								<key>org_asr_url</key>
+								<string>https://asr.example.org/v1</string>
+								<key>org_llm_url</key>
+								<string>https://llm.example.org/v1</string>
+							</dict>
+						</dict>
+					</array>
+				</dict>
+			</dict>
+			<key>PayloadDisplayName</key>
+			<string>Notetaker</string>
+			<key>PayloadIdentifier</key>
+			<string>ru.notetaker.policy.preferences</string>
+			<key>PayloadType</key>
+			<string>com.apple.ManagedClient.preferences</string>
+			<key>PayloadUUID</key>
+			<string>77140EB0-5820-4AE1-A9E9-F360B0BA01E3</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+		</dict>
+	</array>
+	<key>PayloadDisplayName</key>
+	<string>Notetaker</string>
+	<key>PayloadIdentifier</key>
+	<string>ru.notetaker.policy</string>
+	<key>PayloadScope</key>
+	<string>System</string>
+	<key>PayloadType</key>
+	<string>Configuration</string>
+	<key>PayloadUUID</key>
+	<string>74CEB71C-AE53-44F8-901D-7743C78249EB</string>
+	<key>PayloadVersion</key>
+	<integer>1</integer>
+</dict>
+</plist>
