@@ -204,7 +204,7 @@ pub fn delete_tokens(store: &dyn CredentialStore, target_id: &str) -> Result<()>
     Ok(())
 }
 
-fn random_urlsafe(bytes: usize) -> String {
+pub fn random_urlsafe(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     rand::rng().fill_bytes(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
