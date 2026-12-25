@@ -2,7 +2,9 @@
 mod asr;
 mod asr_calibration;
 mod diarization;
+pub mod dictation;
 mod voices;
+pub mod watch_inbox;
 mod work;
 pub use diarization::{DiarizationConfig, rediarize};
 pub use voices::{

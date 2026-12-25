@@ -2,6 +2,7 @@
 mod attachments;
 mod brief;
 mod chat_store;
+pub mod dictation;
 mod export_bundle;
 pub mod folders;
 mod people;
