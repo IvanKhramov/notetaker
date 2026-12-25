@@ -203,3 +203,89 @@ Auto-тест объединяет GigaAM `example.wav` (11,29 с, русски�
 Пример выше рассчитан на Linux x64. Для другой платформы скопируйте
 значение `SHERPA_ONNX_LIB_DIR`, которое напечатает скрипт. Переменная
 `SHERPA_LIBS_ROOT` меняет базовый каталог загрузки библиотек.
+
+## Сравнение GigaAM v3 и v4 без сети
+
+GigaAM v4 доступен для экспериментов в worker. В режиме «Авто» и по умолчанию
+в `bench` остаётся v3. Исходные материалы есть в
+[ai-sage/GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) и
+[salute-developers/GigaAM](https://github.com/salute-developers/GigaAM).
+Проверенного экспорта для sherpa-onnx с закреплёнными SHA-256 пока нет.
+Поэтому `download gigaam-v4` и `download-plan gigaam-v4` вернут ошибку.
+
+Подготовьте доверенный экспорт RNNT формата sherpa-onnx `nemo_transducer`
+с файлами `encoder.onnx`, `decoder.onnx`, `joiner.onnx` и `tokens.txt`.
+Поместите их в `models/gigaam-v4/` или задайте путь к каталогу ниже.
+`check-model` проверяет наличие непустых файлов и Silero. Совместимость графов
+проверяется при загрузке в `bench`. Зафиксируйте версию экспорта и хеши
+файлов вместе с результатами. Заранее установите v3 и Silero командой
+`notetaker-asr download gigaam-v3`.
+
+```sh
+export NOTETAKER_GIGAAM_V4_DIR=/opt/models/gigaam-v4
+notetaker-asr check-model gigaam-v4
+for model in gigaam-v3 gigaam-v4; do
+  notetaker-asr bench --model "$model" meeting.wav --reference ref.txt \
+    --terms terms.txt --provider cpu --threads 4 --runs 4 > "$model.log"
+done
+```
+
+Для быстрого прогона достаточно `notetaker-asr bench --model gigaam-v4 meeting.wav --reference ref.txt`.
+Используйте одни и те же монофайлы с ручной расшифровкой UTF-8. Включите
+чистую речь, шум, имена, русско-английские фразы и профильные термины.
+Сравните по каждому файлу следующие показатели.
+
+- WER равен числу замен, удалений и вставок, делённому на число слов эталона.
+  Регистр игнорируется, границами слов служат все символы кроме букв и цифр.
+- `term_hit_rate` показывает долю уникальных терминов из эталона, которые
+  нашлись в результате целиком. В `terms.txt` указывайте по слову или фразе
+  на строку. Без этого файла считаются все уникальные слова эталона.
+- RTF равен времени распознавания, делённому на длительность записи.
+  Сравните медиану трёх прогонов после первого и отдельно время загрузки.
+  `peak_rss_kib` показывает максимум RSS процесса с запуска на Linux.
+  При отсутствии `/proc/self/status` выводится `unavailable`.
+
+До смены модели по умолчанию проверьте происхождение и SHA-256 весов,
+сопоставьте WER, термины, скорость и память на целевых машинах.
+Логи содержат расшифровку. Храните их вместе с защищённым корпусом.
+
+## Корпоративный сервер ASR в Docker
+
+Модуль `notetaker_pipeline::remote_asr` доступен интеграторам через Rust API.
+В текущей версии переключателя в приложении нет. Клиенту нужен системный
+`curl`. Для проверки используйте одобренный образ сервера с поддержкой
+OpenAI Audio Transcriptions, например [Speaches](https://github.com/speaches-ai/speaches).
+Задайте `ASR_IMAGE` с закреплённым digest, `ASR_CACHE` с путём к заранее
+подготовленному кешу Hugging Face и `ASR_MODEL` с именем установленной модели.
+
+```sh
+docker run --rm -d --name meeting-asr -p 127.0.0.1:8000:8000 \
+  -v "$ASR_CACHE:/root/.cache/huggingface" -e HF_HUB_OFFLINE=1 "$ASR_IMAGE"
+curl --fail http://127.0.0.1:8000/v1/audio/transcriptions \
+  -F file=@test.wav -F model="$ASR_MODEL" -F language=ru -F response_format=verbose_json
+```
+
+Проверьте на тестовой записи текст и времена `segments[].start/end` в секундах.
+Для нескольких рабочих мест поставьте перед контейнером HTTPS-прокси
+с аутентификацией и отключите журналирование тел запросов. Ограничьте
+исходящие подключения контейнера. Не передавайте ключи в аргументах процесса.
+
+Для каждой встречи создавайте `RemoteAsr::new(mode, backend, language)`.
+В `Mode::Local` допускается только loopback. Для внешнего сервера нужны
+`Mode::Hybrid` и HTTPS. Перенаправления и системные прокси отключены.
+
+- Для `Backend::OpenAi` задайте `base_url` с префиксом API, например
+  `http://127.0.0.1:8000/v1`, имя модели, необязательный Bearer-ключ и язык
+  `ru`. Непустой словарь передаётся в поле `prompt`. Чтобы не отправлять
+  термины, передайте `Vocabulary::default()`.
+- Для `Backend::SpeechKit` используйте `SPEECHKIT_URL`, API-ключ и язык
+  `ru-RU`. Параметр `folder_id` необязателен.
+  [Синхронный API SpeechKit](https://yandex.cloud/ru/docs/speechkit/stt/api/request-api)
+  получает моно LPCM 16 бит, 16 кГц. Время сегмента соответствует всему фрагменту.
+
+Оба клиента делят запись на фрагменты до 30 секунд. Обёртка
+`FallbackAsr::new(remote, WorkerAsr::new(config))` при сетевом сбое,
+тайм-ауте, HTTP 408, 429 или 5xx повторяет весь вход локально.
+Заранее установите локальную модель. После распознавания вызовите
+`take_notice()` для показа уведомления. Следующая запись снова начнётся
+с сервера. Ошибки авторизации возвращаются вызывающему коду.

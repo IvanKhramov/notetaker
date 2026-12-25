@@ -22,6 +22,7 @@ pub use prosody::{
 mod recover;
 pub use echo::suppress_echo;
 pub mod live_speakers;
+pub mod remote_asr;
 mod session;
 
 pub use asr::{Asr, AsrConfig, WorkerAsr};

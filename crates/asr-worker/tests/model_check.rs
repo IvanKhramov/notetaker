@@ -74,3 +74,37 @@ fn diarization_check_needs_both_models_and_no_asr_or_vad() {
     fs::write(root.path().join("pyannote-3.0/model.int8.onnx"), []).unwrap();
     assert!(!check(root.path(), "diarization"));
 }
+
+#[test]
+fn v4_is_external_only_and_requires_vad() {
+    let root = tempfile::tempdir().unwrap();
+    let run = |cmd: &str, external: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_notetaker-asr"))
+            .args([cmd, "gigaam-v4"])
+            .env("NOTETAKER_MODELS_DIR", root.path())
+            .env("NOTETAKER_GIGAAM_V4_DIR", external)
+            .output()
+            .unwrap()
+    };
+    let external = root.path().join("custom");
+    legacy_install(
+        root.path(),
+        "custom",
+        &[
+            ("encoder.onnx", 1),
+            ("decoder.onnx", 1),
+            ("joiner.onnx", 1),
+            ("tokens.txt", 1),
+        ],
+    );
+    assert!(!run("check-model", &external).status.success());
+    legacy_install(root.path(), "silero-vad", &[("silero_vad.onnx", 643854)]);
+    assert!(run("check-model", &external).status.success());
+    for cmd in ["download", "download-plan"] {
+        let output = run(cmd, &external);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("SHA-256"));
+    }
+    fs::write(external.join("tokens.txt"), []).unwrap();
+    assert!(!run("check-model", &external).status.success());
+}

@@ -27,6 +27,19 @@ pub struct ModelManifest {
     pub unpack: Option<(&'static str, &'static str)>,
 }
 
+/// External sherpa-compatible RNNT export only. Empty pins prohibit downloads.
+pub const GIGAAM_V4: ModelManifest = ModelManifest {
+    id: "gigaam-v4",
+    root: "",
+    files: &[
+        ("encoder.onnx", 0, ""),
+        ("decoder.onnx", 0, ""),
+        ("joiner.onnx", 0, ""),
+        ("tokens.txt", 0, ""),
+    ],
+    unpack: None,
+};
+
 pub const GIGAAM: ModelManifest = ModelManifest {
     id: "gigaam-v3",
     root: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-transducer-punct-giga-am-v3-russian-2025-12-16/resolve/a6039be7cee829a9044a69ac0ebaf1c191217c97",
@@ -222,7 +235,7 @@ pub fn check(id: &str) -> Result<()> {
         installed(&root, &LOCAL_LLM)?;
     } else {
         installed(&root, manifest(id)?)?;
-        if id == GIGAAM.id || id == PARAKEET.id {
+        if id == GIGAAM.id || id == GIGAAM_V4.id || id == PARAKEET.id {
             installed(&root, &SILERO)?;
         }
     }
@@ -232,13 +245,14 @@ pub fn check(id: &str) -> Result<()> {
 pub fn manifest(id: &str) -> Result<&'static ModelManifest> {
     match id {
         "gigaam-v3" => Ok(&GIGAAM),
+        "gigaam-v4" => Ok(&GIGAAM_V4),
         "whisper-tiny" => Ok(&WHISPER_TINY),
         "parakeet-v3" => Ok(&PARAKEET),
         "silero-vad" => Ok(&SILERO),
         "pyannote-3.0" => Ok(&PYANNOTE),
         "eres2net-base" => Ok(&ERES2NET),
         _ => bail!(
-            "unknown model {id:?}; choose gigaam-v3, parakeet-v3, whisper-tiny, silero-vad, pyannote-3.0 or eres2net-base"
+            "unknown model {id:?}; choose gigaam-v3, gigaam-v4, parakeet-v3, whisper-tiny, silero-vad, pyannote-3.0 or eres2net-base"
         ),
     }
 }
@@ -255,6 +269,24 @@ pub fn models_dir() -> Result<PathBuf> {
 }
 
 pub fn installed(root: &Path, model: &ModelManifest) -> Result<PathBuf> {
+    if model.id == GIGAAM_V4.id {
+        let path = std::env::var_os("NOTETAKER_GIGAAM_V4_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join(model.id));
+        ensure!(
+            !path.as_os_str().is_empty(),
+            "NOTETAKER_GIGAAM_V4_DIR is empty"
+        );
+        for (file, _, _) in model.files {
+            let file = path.join(file);
+            ensure!(
+                file.metadata().is_ok_and(|m| m.is_file() && m.len() > 0),
+                "gigaam-v4 SHA-256 pins unavailable; supply a trusted ONNX export via NOTETAKER_GIGAAM_V4_DIR (missing or empty {})",
+                file.display()
+            );
+        }
+        return Ok(path);
+    }
     let path = root.join(model.id);
     check_files(&path, model)?;
     Ok(path)
@@ -380,6 +412,14 @@ fn downloads(id: &str) -> Result<Vec<&'static ModelManifest>> {
         "local-llm" => vec![llama_server()?, &LOCAL_LLM],
         _ => {
             let model = manifest(id)?;
+            ensure!(
+                !model.root.is_empty()
+                    && model
+                        .files
+                        .iter()
+                        .all(|(_, size, hash)| *size > 0 && hash.len() == 64),
+                "{id} manifest has no pinned SHA-256 hashes; download disabled. Set NOTETAKER_GIGAAM_V4_DIR"
+            );
             if id == GIGAAM.id || id == PARAKEET.id {
                 vec![model, &SILERO]
             } else {
