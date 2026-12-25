@@ -370,3 +370,38 @@ fn merge_moves_tolk_source_and_undo_protects_intervening_edits() {
     text.ktalk_sources.clear();
     assert!(text.undo_merge(&undo).is_err());
 }
+
+#[test]
+fn rename_merges_only_matching_display_names_and_restores_original() {
+    let mut t = transcript();
+    assert!(
+        t.rename_or_merge_speaker("s1", "  Анна М ")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(t.speaker_name("s1"), "Анна М");
+    let undo = t
+        .rename_or_merge_speaker("s1", "  АННА  ")
+        .unwrap()
+        .unwrap();
+    assert!(t.segments.iter().all(|s| s.speaker.0 == "s2"));
+    assert_eq!(t.speaker_name("s2"), "Анна");
+    t.undo_merge(&undo).unwrap();
+    assert_eq!(t.speaker_name("s1"), "Анна М");
+    assert_eq!(t.segments[0].speaker.0, "s1");
+    assert!(t.rename_or_merge_speaker("missing", "Анна").is_err());
+}
+
+#[test]
+fn txt_has_plain_names_and_elapsed_minutes() {
+    let mut t = transcript();
+    t.segments.truncate(1);
+    t.segments[0].start_ms = 3_665_999;
+    t.segments[0].end_ms = 3_666_999;
+    t.segments[0].text = "<имя> & x_y\n*test*".into();
+    t.rename_speaker("s1", "Иван [A]");
+    assert_eq!(
+        t.export("txt".parse().unwrap()).unwrap(),
+        "[61:05] Иван [A]: <имя> & x_y *test*\n"
+    );
+}

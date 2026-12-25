@@ -2,6 +2,7 @@
 mod attachments;
 mod brief;
 mod chat_store;
+pub mod dictation;
 mod export_bundle;
 pub mod folders;
 mod people;
@@ -11,11 +12,14 @@ mod relationships;
 pub use relationships::{CarryOver, MeetingSummary, PersonPage, Series, decisions};
 mod digest;
 pub use digest::{Digest, DigestFilter, DigestPeriod};
+mod audio_export;
 pub mod calendar;
 pub mod embedding;
 mod excerpt;
 mod export;
+pub use audio_export::AudioChannel;
 pub mod local_llm;
+pub mod policy;
 pub use excerpt::plain_excerpt;
 mod identity;
 mod index;
@@ -45,7 +49,7 @@ pub use export_bundle::{
 };
 pub use model::{SpeakerIdentity, SpeakerNameSource, VoiceRecognition};
 pub use speakers::{MergeUndo, SpeakerStats, SpeakerTimeline, TimelineSegment};
-pub use vocabulary::Vocabulary;
+pub use vocabulary::{Vocabulary, VocabularyPreset, builtin_presets, normalize_russian_itn};
 pub use voices::{
     AUTOMATIC_MARGIN, AUTOMATIC_THRESHOLD, SpeakerEdit, SpeakerEditResult, SpeakerUndo,
 };

@@ -1,6 +1,12 @@
 //! Shared app.toml schema and defaults.
 pub use notetaker_asr_proto::Provider;
 
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct DictationSnippet {
+    pub trigger: String,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RecordingSource {
@@ -115,6 +121,15 @@ macro_rules! app_settings_schema {
             pub last_recording: Option<$crate::app_config::RecordingOptions>,
             pub auto_summary: bool,
             pub vocabulary: String,
+            pub vocabulary_presets: Vec<String>,
+            #[serde(skip)]
+            pub managed_policy: $crate::policy::ManagedPolicy,
+            pub enable_itn: bool,
+            pub auto_record_apps: Vec<String>,
+            pub mic_mute_hotkey: String,
+            pub dictation_enabled: bool,
+            pub dictation_hotkey: String,
+            pub dictation_snippets: Vec<$crate::app_config::DictationSnippet>,
             pub diarize: bool,
             pub semantic_search: bool,
             pub speakers: Option<u32>,
@@ -194,6 +209,14 @@ macro_rules! app_settings_schema {
                     last_recording: None,
                     auto_summary: true,
                     vocabulary: String::new(),
+                    vocabulary_presets: Vec::new(),
+                    managed_policy: Default::default(),
+                    enable_itn: false,
+                    auto_record_apps: Vec::new(),
+                    mic_mute_hotkey: String::new(),
+                    dictation_enabled: false,
+                    dictation_hotkey: String::new(),
+                    dictation_snippets: Vec::new(),
                     diarize: true,
                     semantic_search: false,
                     speakers: None,
@@ -300,5 +323,27 @@ mod recording_option_tests {
         assert!(settings.stop_on_call_end);
         assert!(settings.last_recording.is_none());
         assert_eq!(settings.auto_stop_minutes, 9);
+    }
+}
+
+#[cfg(test)]
+mod feature_settings_tests {
+    use super::*;
+
+    #[test]
+    fn optional_features_are_off_by_default_and_round_trip() {
+        let mut settings: AppSettings = toml::from_str("").unwrap();
+        assert!(!settings.enable_itn && !settings.dictation_enabled);
+        assert!(settings.vocabulary_presets.is_empty() && settings.auto_record_apps.is_empty());
+        assert!(settings.mic_mute_hotkey.is_empty() && settings.dictation_hotkey.is_empty());
+        assert!(settings.dictation_snippets.is_empty());
+        settings.vocabulary_presets.push("ru-vcs".into());
+        settings.dictation_snippets.push(DictationSnippet {
+            trigger: "адрес".into(),
+            text: "Москва".into(),
+        });
+        let loaded: AppSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(loaded.dictation_snippets, settings.dictation_snippets);
+        assert_eq!(loaded.vocabulary_presets, settings.vocabulary_presets);
     }
 }

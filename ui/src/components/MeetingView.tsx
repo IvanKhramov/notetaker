@@ -25,7 +25,8 @@ import {
 } from "../model";
 import { Editor, Find } from "./Editor";
 import { Transcript } from "./Transcript";
-import { Choices, Modal } from "./Common";
+import type { QuickKind } from "../api/desktop";
+import { Choices, Modal, Prose } from "./Common";
 import { Template } from "./Compare";
 import { AnalyzeModal } from "./AnalyzeModal";
 
@@ -83,6 +84,10 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
   const {
     api,
     library,
+    templates,
+    enqueue,
+    replace,
+    policy,
     save,
     person,
     copy,
@@ -98,6 +103,24 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
     notify,
     error,
   } = useWorkspace();
+  const [quick, view] = useState<QuickKind>();
+  const [cache, setCache] = useState<Partial<Record<QuickKind, string>>>({});
+  const [pending, setPending] = useState(false);
+  const [recovering, recover] = useState(false);
+  async function selectQuick(kind?: QuickKind) {
+    view(kind);
+    if (!kind || cache[kind] !== undefined) return;
+    setPending(true);
+    try {
+      const result = await api.quick(m.id, kind);
+      setCache((old) => ({ ...old, [kind]: result.content }));
+    } catch (e) {
+      view(undefined);
+      error(e);
+    } finally {
+      setPending(false);
+    }
+  }
   const [mode, setMode] = useState(m.summary ? 0 : 1);
   const [menu, setMenu] = useState("");
   const [target, setTarget] = useState(segment);
@@ -127,7 +150,10 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
     if (generating) return;
     setGenerating(true);
     try {
-      const summary = await api.generate(m, "Обычный");
+      const summary = await api.generate(
+        m,
+        templates.find((t) => t.id === "general")?.id ?? templates[0]?.id ?? "",
+      );
       save(m, { summary });
       setMode(0);
       notify("Конспект создан");
@@ -184,6 +210,30 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
     setMenu(menu === name ? "" : name);
   }
   const stage = m.stage;
+  const recovery = (
+    <button
+      disabled={!!recording || recovering}
+      onClick={() => {
+        setMenu("");
+        recover(true);
+        enqueue(async () => {
+          const result = await api.recover(m.id);
+          replace(result, m);
+          view(undefined);
+          setCache({});
+          notify("Распознавание завершено");
+        })
+          .catch(() => {})
+          .finally(() => recover(false));
+      }}
+    >
+      {recovering ? "Распознавание…" : "Распознать из аудио"}
+    </button>
+  );
+  function exported(result: Promise<{ path: string }>) {
+    setMenu("");
+    result.then(({ path }) => notify("Экспорт · " + path)).catch(error);
+  }
   return (
     <section
       className="workspace"
@@ -240,6 +290,14 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
               </button>
               {menu === "copy" && (
                 <div className="menu panel">
+                  <button
+                    onClick={() => {
+                      setMenu("");
+                      api.clean(m.id).then(copy).catch(error);
+                    }}
+                  >
+                    Очистить текст для отправки
+                  </button>
                   {formats.map((s, i) => (
                     <button
                       key={s}
@@ -254,12 +312,59 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
                 </div>
               )}
             </div>
+            <div className="popup">
+              <button
+                aria-expanded={menu === "export"}
+                onClick={() => show("export")}
+              >
+                Экспорт
+              </button>
+              {menu === "export" && (
+                <div className="menu panel">
+                  {["TXT", "Markdown", "SRT", "VTT", "CSV", "JSON"].map((f) => (
+                    <button
+                      key={f}
+                      onClick={() =>
+                        exported(
+                          api.exportText(
+                            m.id,
+                            f === "Markdown" ? "md" : f.toLowerCase(),
+                          ),
+                        )
+                      }
+                    >
+                      {f}
+                    </button>
+                  ))}
+                  <strong className="menu-label">Аудио WAV</strong>
+                  {(["all", "system", "mic"] as const).map((channel, i) => (
+                    <button
+                      key={channel}
+                      disabled={
+                        !api.demo &&
+                        !m.audioTracks?.mic &&
+                        !m.audioTracks?.system &&
+                        m.audio !== "available"
+                      }
+                      onClick={() => exported(api.exportWav(m.id, channel))}
+                    >
+                      {["Все", "Собеседники", "Я"][i]}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
             <button aria-pressed={split} onClick={() => toggle(!split)}>
               <PanelRight />
               Транскрипт
             </button>
             <div className="popup">
-              <button aria-label="Ещё" onClick={() => show("more")}>
+              <button
+                className="icon-pill"
+                aria-label="Ещё"
+                aria-expanded={menu === "more"}
+                onClick={() => show("more")}
+              >
                 <Ellipsis />
               </button>
               {menu === "more" && (
@@ -272,6 +377,8 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
                   >
                     Переименовать
                   </button>
+                  {recovery}
+                  <hr />
                   {hasAudio && api.deleteAudio && (
                     <button
                       className="danger"
@@ -322,115 +429,150 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
               Конфликт синхронизации
             </button>
           )}
+          <div className="segmented quick-views" role="tablist">
+            {([undefined, "brief", "protocol", "tasks"] as const).map(
+              (k, i) => (
+                <button
+                  role="tab"
+                  aria-selected={quick === k}
+                  aria-pressed={quick === k}
+                  key={i}
+                  disabled={pending && !!k}
+                  onClick={() => selectQuick(k)}
+                >
+                  {["Конспект", "Кратко", "Протокол", "Задачи"][i]}
+                </button>
+              ),
+            )}
+          </div>
         </header>
-        {stage !== undefined && (
-          <div className="steps line wrap" role="status">
-            {steps.map((s, i) => (
-              <span key={s} className={i <= stage ? "green" : ""}>
-                {i ? " → " : ""}
-                {s}
-              </span>
-            ))}
-            {stage < 4 && (api.demo || m.eta !== undefined) && (
-              <span>≈ {m.eta ?? (4 - stage) * 5} с</span>
+        {m.unfinished && (
+          <div className="item wrap">Встреча не завершена {recovery}</div>
+        )}
+        {quick && (
+          <div>
+            {pending ? (
+              "Создаю…"
+            ) : (
+              <>
+                <button onClick={() => copy(cache[quick] ?? "")}>
+                  Копировать
+                </button>
+                <Prose text={cache[quick] ?? ""} />
+              </>
             )}
           </div>
         )}
-        <div className="line wrap modes">
-          <Choices
-            label="Режим документа"
-            options={modes}
-            value={modes[mode]}
-            change={(s) => setMode(modes.indexOf(s))}
-          />
-          <button onClick={() => compare(true)}>Шаблон</button>
-          {api.runAnalysis && (
-            <button onClick={() => setAnalyzing(true)}>
-              <Sparkles />
-              Анализ другой моделью
-            </button>
+        <div hidden={!!quick}>
+          {stage !== undefined && (
+            <div className="steps line wrap" role="status">
+              {steps.map((s, i) => (
+                <span key={s} className={i <= stage ? "green" : ""}>
+                  {i ? " → " : ""}
+                  {s}
+                </span>
+              ))}
+              {stage < 4 && (api.demo || m.eta !== undefined) && (
+                <span>≈ {m.eta ?? (4 - stage) * 5} с</span>
+              )}
+            </div>
           )}
-          {api.cloudSyncNow && (
-            <button
-              disabled={syncingCloud}
-              onClick={() => void syncMeetingToCloud()}
-            >
-              <CloudUpload />
-              {syncingCloud ? "Выгружаю…" : "На диск"}
-            </button>
+          <div className="line wrap modes">
+            <Choices
+              label="Режим документа"
+              options={modes}
+              value={modes[mode]}
+              change={(s) => setMode(modes.indexOf(s))}
+            />
+            <button onClick={() => compare(true)}>Шаблон</button>
+            {api.runAnalysis && (
+              <button onClick={() => setAnalyzing(true)}>
+                <Sparkles />
+                Анализ другой моделью
+              </button>
+            )}
+            {api.cloudSyncNow && !policy?.disable_cloud_sync && (
+              <button
+                disabled={syncingCloud}
+                onClick={() => void syncMeetingToCloud()}
+              >
+                <CloudUpload />
+                {syncingCloud ? "Выгружаю…" : "На диск"}
+              </button>
+            )}
+            {canGenerateSummary && (
+              <button
+                className="primary"
+                disabled={generating}
+                onClick={() => void generateSummary()}
+              >
+                <Sparkles />
+                {generating ? "Создаю конспект…" : "Создать конспект"}
+              </button>
+            )}
+            {oldSummary !== undefined && (
+              <button
+                onClick={() => {
+                  save(m, { summary: oldSummary });
+                  remember(undefined);
+                }}
+              >
+                Вернуть прежний
+              </button>
+            )}
+          </div>
+          {mode !== 2 && (
+            <Editor
+              key={"notes" + mode}
+              label="Мои заметки"
+              text={m.notes}
+              update={(notes) => save(m, { notes })}
+              readOnly={!mode}
+            />
           )}
-          {canGenerateSummary && (
-            <button
-              className="primary"
-              disabled={generating}
-              onClick={() => void generateSummary()}
-            >
-              <Sparkles />
-              {generating ? "Создаю конспект…" : "Создать конспект"}
-            </button>
-          )}
-          {oldSummary !== undefined && (
-            <button
-              onClick={() => {
-                save(m, { summary: oldSummary });
-                remember(undefined);
-              }}
-            >
-              Вернуть прежний
-            </button>
+          {mode !== 1 && (
+            <div className={!mode ? "ai" : ""}>
+              {!mode &&
+              !m.summary.trim() &&
+              !m.notes.trim() &&
+              (stage === undefined || stage >= 4) ? (
+                <p className="muted">
+                  Конспект ещё не создан. Нажмите «Создать конспект» выше.
+                </p>
+              ) : (
+                <Editor
+                  key={"summary" + mode}
+                  label="Конспект"
+                  text={m.summary}
+                  update={(summary) => save(m, { summary })}
+                  readOnly={!mode}
+                />
+              )}
+              {evidence && !mode && (
+                <div className="popup source">
+                  <button onClick={() => show("quote")}>
+                    <Quote />
+                    Источник
+                  </button>
+                  {menu === "quote" && (
+                    <div className="panel">
+                      <p>{evidence.text}</p>
+                      <button
+                        onClick={() => {
+                          setTarget(evidence.id);
+                          toggle(true);
+                          setMenu("");
+                        }}
+                      >
+                        К реплике · {clock(evidence.seconds)}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           )}
         </div>
-        {mode !== 2 && (
-          <Editor
-            key={"notes" + mode}
-            label="Мои заметки"
-            text={m.notes}
-            update={(notes) => save(m, { notes })}
-            readOnly={!mode}
-          />
-        )}
-        {mode !== 1 && (
-          <div className={!mode ? "ai" : ""}>
-            {!mode &&
-            !m.summary.trim() &&
-            !m.notes.trim() &&
-            (stage === undefined || stage >= 4) ? (
-              <p className="muted">
-                Конспект ещё не создан. Нажмите «Создать конспект» выше.
-              </p>
-            ) : (
-              <Editor
-                key={"summary" + mode}
-                label="Конспект"
-                text={m.summary}
-                update={(summary) => save(m, { summary })}
-                readOnly={!mode}
-              />
-            )}
-            {evidence && !mode && (
-              <div className="popup source">
-                <button onClick={() => show("quote")}>
-                  <Quote />
-                  Источник
-                </button>
-                {menu === "quote" && (
-                  <div className="panel">
-                    <p>{evidence.text}</p>
-                    <button
-                      onClick={() => {
-                        setTarget(evidence.id);
-                        toggle(true);
-                        setMenu("");
-                      }}
-                    >
-                      К реплике · {clock(evidence.seconds)}
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
         <div className="line wrap">
           {m.attachments.map((a) => (
             <span className="line tag" key={a}>

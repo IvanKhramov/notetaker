@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitionResources revision="1.0" schemaVersion="1.0">
+  <displayName>Notetaker</displayName>
+  <description>Notetaker</description>
+  <resources>
+    <stringTable>
+      <string id="Notetaker">Notetaker</string>
+      <string id="Supported">Notetaker x64</string>
+      <string id="ForceLocalMode">Force local mode</string>
+      <string id="DisableCloudSync">Disable cloud sync</string>
+      <string id="DisableAutoUpdates">Disable automatic updates</string>
+      <string id="AllowedLlmProviders">Allowed LLM providers</string>
+      <string id="AllowedAsrModes">Allowed ASR modes</string>
+      <string id="OrgLlmUrl">Organization LLM URL</string>
+      <string id="OrgAsrUrl">Organization ASR URL</string>
+    </stringTable>
+    <presentationTable>
+      <presentation id="AllowedLlmProviders">
+        <multiTextBox refId="AllowedLlmProvidersValue">Allowed LLM providers (one per line)</multiTextBox>
+      </presentation>
+      <presentation id="AllowedAsrModes">
+        <multiTextBox refId="AllowedAsrModesValue">Allowed ASR modes (one per line)</multiTextBox>
+      </presentation>
+      <presentation id="OrgLlmUrl">
+        <textBox refId="OrgLlmUrlValue"><label>Organization LLM URL</label></textBox>
+      </presentation>
+      <presentation id="OrgAsrUrl">
+        <textBox refId="OrgAsrUrlValue"><label>Organization ASR URL</label></textBox>
+      </presentation>
+    </presentationTable>
+  </resources>
+</policyDefinitionResources>

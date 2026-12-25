@@ -294,6 +294,98 @@ fn split_remote_path(root: &str, rel: &str) -> (String, String, String) {
     }
 }
 
+/// Counts physical export files (including each representation and global rollups).
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct PreviewCategory {
+    pub count: usize,
+    pub bytes: u64,
+}
+
+/// Full first-sync disclosure, before manifest deduplication.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct SyncPreviewDto {
+    pub meetings: usize,
+    pub included_local: usize,
+    pub skipped_local: usize,
+    pub sample_titles: Vec<String>,
+    pub total_bytes: u64,
+    pub total_files: usize,
+    pub summaries: PreviewCategory,
+    pub transcripts: PreviewCategory,
+    pub notes: PreviewCategory,
+    pub chats: PreviewCategory,
+    pub tasks: PreviewCategory,
+    pub analyses: PreviewCategory,
+    pub attachments: PreviewCategory,
+    pub audio_files: PreviewCategory,
+    pub ai_bundles: PreviewCategory,
+    pub bookmarks: PreviewCategory,
+    pub metadata: PreviewCategory,
+}
+
+/// Build the exact upload payload locally. No credentials, network or sync state required.
+pub fn preview_sync_plan(
+    library: &Library,
+    target: &CloudTargetConfig,
+    user_name: &str,
+) -> Result<SyncPreviewDto> {
+    let (files, skipped_local) = collect_artifacts(library, target, user_name, None)?;
+    let mut preview = SyncPreviewDto {
+        skipped_local,
+        total_files: files.len(),
+        ..Default::default()
+    };
+    for file in files {
+        let path = file.relative_path.as_str();
+        if path == "manifest.json" {
+            #[derive(Deserialize)]
+            struct Manifest {
+                meetings: Vec<notetaker_core::LibraryManifestEntry>,
+            }
+            let notetaker_core::ArtifactContent::Bytes(bytes) = &file.content else {
+                anyhow::bail!("Expected an in-memory export manifest");
+            };
+            let manifest: Manifest = serde_json::from_slice(bytes)?;
+            preview.meetings = manifest.meetings.len();
+            preview.included_local = manifest
+                .meetings
+                .iter()
+                .filter(|m| m.mode == Mode::Local)
+                .count();
+            preview.sample_titles = manifest
+                .meetings
+                .into_iter()
+                .take(5)
+                .map(|m| m.title)
+                .collect();
+        }
+        // Classify directories first, so an attachment called tasks.json stays an attachment.
+        let mut parts = path.split('/');
+        let kind = match parts.next() {
+            Some("meetings") => parts.nth(1),
+            Some("_global") => parts.next(),
+            _ => None,
+        };
+        let category = match kind.unwrap_or_default() {
+            "summary.md" => &mut preview.summaries,
+            "transcript.md" | "transcript.json" => &mut preview.transcripts,
+            "notes.md" => &mut preview.notes,
+            "chat.md" | "chat.json" | "chats.md" | "chats.json" => &mut preview.chats,
+            "tasks.md" | "tasks.json" => &mut preview.tasks,
+            "analyses" => &mut preview.analyses,
+            "attachments" => &mut preview.attachments,
+            "audio" => &mut preview.audio_files,
+            "bundle.md" | "bundle.json" => &mut preview.ai_bundles,
+            "bookmarks.md" => &mut preview.bookmarks,
+            _ => &mut preview.metadata,
+        };
+        category.count += 1;
+        category.bytes += file.size;
+        preview.total_bytes += file.size;
+    }
+    Ok(preview)
+}
+
 fn collect_artifacts(
     library: &Library,
     target: &CloudTargetConfig,
@@ -539,6 +631,113 @@ mod tests {
 
     use notetaker_core::{ExportSelection, MeetingMeta};
     use notetaker_llm::CredentialNotFound;
+    #[test]
+    fn preview_matches_first_sync_without_leaking_local_titles() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        library
+            .create_meeting(MeetingMeta::new("Private", Utc::now()))
+            .unwrap();
+        let mut meta = MeetingMeta::new("Public", Utc::now());
+        meta.mode = Mode::Hybrid;
+        meta.folder = Some("team".into());
+        let meeting = library.create_meeting(meta).unwrap();
+        use notetaker_core::{
+            AnalysisRecord, Channel, ChatEntry, ChatHistoryScope, Segment, Source, SpeakerId,
+        };
+        let id = meeting.read_meta().unwrap().id;
+        let mut transcript = meeting.read_transcript().unwrap();
+        transcript.segments.push(Segment {
+            id: Uuid::now_v7(),
+            speaker: SpeakerId("s1".into()),
+            channel: Channel::Mic,
+            start_ms: 0,
+            end_ms: 300,
+            text: "Hello".into(),
+            source: Source::Final,
+            edited: false,
+            lang: None,
+        });
+        meeting.write_transcript(&transcript).unwrap();
+        meeting
+            .append_chat_entry(ChatEntry {
+                id: Uuid::now_v7(),
+                asked_at: Utc::now(),
+                question: "Who?".into(),
+                answer: "Alice".into(),
+                mode: Mode::Hybrid,
+                provider: None,
+                model: None,
+                scope: ChatHistoryScope::Meeting { id },
+                citations: vec![],
+            })
+            .unwrap();
+        meeting
+            .save_analysis(&AnalysisRecord {
+                id: Uuid::now_v7(),
+                created_at: Utc::now(),
+                title: "Actions".into(),
+                prompt: "List".into(),
+                preset: None,
+                provider: "test".into(),
+                model: String::new(),
+                mode: Mode::Hybrid,
+                scope: ChatHistoryScope::Meeting { id },
+                meeting_ids: vec![id],
+                included_sections: vec![],
+                content: "Review".into(),
+                file_name: String::new(),
+            })
+            .unwrap();
+        meeting.write_notes("notes").unwrap();
+        meeting
+            .write_enhanced("- [ ] Task - Alice - завтра\n")
+            .unwrap();
+        fs::create_dir_all(meeting.path().join("attachments")).unwrap();
+        fs::write(meeting.path().join("attachments/tasks.json"), b"123").unwrap();
+        fs::write(meeting.mic_audio_path(), b"audio").unwrap();
+        let mut target = CloudTargetConfig::new(CloudProviderKind::YandexDisk, None);
+        target.selection = ExportSelection::everything();
+        target.include_local = false;
+        let p = preview_sync_plan(&library, &target, "").unwrap();
+        assert_eq!((p.meetings, p.included_local, p.skipped_local), (1, 0, 1));
+        assert_eq!(p.sample_titles, ["Public"]);
+        assert_eq!((p.notes.count, p.notes.bytes), (1, 5));
+        assert_eq!(p.summaries.count, 1);
+        assert_eq!(p.tasks.count, 3);
+        assert_eq!(p.ai_bundles.count, 2);
+        assert_eq!(p.attachments.bytes, 3);
+        assert_eq!(p.audio_files.bytes, 5);
+        assert_eq!(p.metadata.count, 2);
+        assert_eq!(p.transcripts.count, 2);
+        assert_eq!(p.chats.count, 2);
+        assert_eq!(p.analyses.count, 2);
+        assert_eq!(p.total_files, 17);
+        assert_eq!(
+            p.total_bytes,
+            p.summaries.bytes
+                + p.chats.bytes
+                + p.transcripts.bytes
+                + p.analyses.bytes
+                + p.notes.bytes
+                + p.tasks.bytes
+                + p.ai_bundles.bytes
+                + p.attachments.bytes
+                + p.audio_files.bytes
+                + p.metadata.bytes
+        );
+        assert!(!library.local_state_dir().join("cloud-sync").exists());
+        target.include_local = true;
+        let p = preview_sync_plan(&library, &target, "").unwrap();
+        assert_eq!((p.meetings, p.included_local, p.skipped_local), (2, 1, 0));
+        target.folders = vec!["team".into()];
+        assert_eq!(
+            preview_sync_plan(&library, &target, "")
+                .unwrap()
+                .sample_titles,
+            ["Public"]
+        );
+    }
 
     #[derive(Default)]
     struct MemStore(Mutex<HashMap<String, String>>);

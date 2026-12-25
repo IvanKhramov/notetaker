@@ -173,6 +173,21 @@ export function seed(): Library {
 
 export function preview(): Bridge {
   let data = seed();
+  const lookup = (id: string) => data.meetings.find((m) => m.id === id)!;
+  const undo = new Map<string, Meeting["segments"]>();
+  let remote: import("./desktop").Remote = {
+    enabled: false,
+    provider: "openai",
+    base_url: "",
+    model: "whisper-1",
+    language: "ru",
+  };
+  let feeds: import("./desktop").Feed[] = [];
+  let keys = { hotkey: "", recap_hotkey: "", bookmark_hotkey: "" };
+  let installed = false,
+    cancelled = false,
+    importCancelled = false;
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 120));
   const key = "notetaker.preview.preferences";
   data.preferences = {
     ...data.preferences,
@@ -200,8 +215,7 @@ export function preview(): Bridge {
     {
       id: "risks_and_decisions",
       label: "Решения, риски и противоречия",
-      default_prompt:
-        "Проведи аудит принятых решений, задач и скрытых рисков.",
+      default_prompt: "Проведи аудит принятых решений, задач и скрытых рисков.",
     },
     {
       id: "cross_meeting_patterns",
@@ -220,6 +234,255 @@ export function preview(): Bridge {
     scope?.id ? "meeting:" + scope.id : "folder:" + (scope?.folder ?? "");
   return {
     demo: true,
+    async saveDictation(dictationEnabled, dictationHotkey) {
+      data.preferences = {
+        ...data.preferences,
+        dictationEnabled,
+        dictationHotkey,
+      };
+    },
+    async remote() {
+      return remote;
+    },
+    async saveRemote(config) {
+      remote = config;
+    },
+    async plan() {
+      return {
+        model: "Demo ASR",
+        total_bytes: 100000000,
+        missing_bytes: installed ? 0 : 100000000,
+        files: [{ name: "ASR", bytes: 100000000, installed }],
+      };
+    },
+    async download(update) {
+      cancelled = false;
+      for (let i = 1; i <= 10; i++) {
+        await tick();
+        if (cancelled) return;
+        update({ percent: i * 10 });
+      }
+      installed = true;
+    },
+    async cancelDownload() {
+      cancelled = true;
+    },
+    async importMedia({ sources, folder, mode, autoSummary }, update) {
+      importCancelled = false;
+      const results = [];
+      for (const source of sources) {
+        update({ source, stage: "Распознавание" });
+        await tick();
+        if (importCancelled) break;
+        const m = {
+          ...example(),
+          id: crypto.randomUUID(),
+          folder: folder ?? "",
+          hybrid: mode === "hybrid",
+          title: source.split(/[\\/]/).pop() || "Импорт",
+          summary: autoSummary ? example().summary : "",
+        };
+        data = { ...data, meetings: [m, ...data.meetings] };
+        results.push({ source, meeting_id: m.id, title: m.title });
+      }
+      return results;
+    },
+    async cancelImport() {
+      importCancelled = true;
+    },
+    async recover(id) {
+      const m = {
+        ...lookup(id),
+        unfinished: false,
+        segments: lookup(id).segments.length
+          ? lookup(id).segments
+          : example().segments,
+      };
+      await this.save(m, lookup(id));
+      return m;
+    },
+    async getMeeting(id) {
+      return lookup(id);
+    },
+    async preflight() {
+      return {
+        effective_mode:
+          data.preferences.provider === "Локальная модель" ? "local" : "hybrid",
+        warnings: [],
+        locked_by_policy: [],
+      };
+    },
+    async saveCalls(detectCalls, autoRecordApps) {
+      data.preferences = { ...data.preferences, detectCalls, autoRecordApps };
+    },
+    async feeds() {
+      return feeds;
+    },
+    async addFeed(name) {
+      feeds = [...feeds, { name, id: crypto.randomUUID() }];
+    },
+    async removeFeed(id) {
+      feeds = feeds.filter((f) => f.id !== id);
+    },
+    async testFeed(url) {
+      new URL(url);
+    },
+    async addTerm() {},
+    async presets() {
+      return ["IT", "Dev", "Product", "RU-VKS"].map((name) => ({
+        id: name,
+        name,
+        enabled: data.preferences.vocabularyPresets?.includes(name),
+      }));
+    },
+    async saveVocabulary(vocabularyPresets, enableItn) {
+      data.preferences = { ...data.preferences, vocabularyPresets, enableItn };
+    },
+    async clean(id) {
+      return lookup(id)
+        .segments.map((s) =>
+          s.text.replace(/(^|\s)(ну|ээ+|типа)[, ]+/giu, "$1"),
+        )
+        .join("\n");
+    },
+    async exportText(id, format) {
+      return {
+        path: "Демо · " + id + "." + format,
+        content: await this.clean(id),
+      };
+    },
+    async exportWav(id) {
+      return { path: "Демо · " + id + ".wav" };
+    },
+    async renameSpeaker(id, speakerId, name) {
+      const m = lookup(id),
+        merged = m.segments.some((s) => s.speaker === name),
+        token = crypto.randomUUID();
+      if (merged) undo.set(token, m.segments);
+      await this.save(
+        {
+          ...m,
+          segments: m.segments.map((s) =>
+            (s.speakerId ?? s.speaker) === speakerId
+              ? { ...s, speaker: name, speakerId: name }
+              : s,
+          ),
+        },
+        m,
+      );
+      return { merged, undo_token: merged ? token : undefined };
+    },
+    async undoMerge(id, token) {
+      const m = lookup(id),
+        before = undo.get(token);
+      if (before)
+        await this.save(
+          {
+            ...m,
+            segments: m.segments.map((s, i) => ({
+              ...s,
+              speaker: before[i].speaker,
+              speakerId: before[i].speakerId,
+            })),
+          },
+          m,
+        );
+      undo.delete(token);
+    },
+    async templates() {
+      return ["Обычный", "Кратко", "Протокол", "План действий"].map((name) => ({
+        id: name,
+        name,
+        builtin: true,
+        description: "",
+      }));
+    },
+    async quick(id, kind) {
+      const m = lookup(id);
+      return {
+        id: crypto.randomUUID(),
+        title: kind,
+        created_at: new Date().toISOString(),
+        prompt: "",
+        model: "demo",
+        provider: "demo",
+        mode: "local",
+        meeting_ids: [id],
+        included_sections: [],
+        file_name: "",
+        content:
+          kind === "tasks"
+            ? m.summary
+                .split("\n")
+                .filter((line) => line.includes("] "))
+                .join("\n") || "Нет задач"
+            : kind === "brief"
+              ? m.summary.slice(0, 140)
+              : m.summary || m.notes,
+      };
+    },
+    async disclosure(targetId) {
+      const t = targets.find((t) => t.target.id === targetId)!.target;
+      const local = data.meetings.filter((m) => !m.hybrid).length;
+      const rows = data.meetings.filter((m) => m.hybrid || t.include_local);
+      const categories = Object.entries(t.selection)
+        .filter(([key, v]) => key !== "all" && v)
+        .map(([key]) => ({
+          key,
+          label: key,
+          files: rows.length,
+          bytes: rows.length * 1024,
+        }));
+      return {
+        target_label: t.label,
+        total_meetings: rows.length,
+        local_included: t.include_local ? local : 0,
+        local_skipped: t.include_local ? 0 : local,
+        total_files: rows.length * categories.length,
+        total_bytes: rows.length * categories.length * 1024,
+        categories,
+        sample_titles: rows.slice(0, 3).map((m) => m.title),
+      };
+    },
+    async hotkeys() {
+      return keys;
+    },
+    async saveHotkeys(next) {
+      keys = next;
+    },
+    async indicator() {},
+    async mute(muted) {
+      if (recording) recording = { ...recording, mic_muted: muted };
+      return muted;
+    },
+    async discard() {
+      const id = recording?.id;
+      recording = undefined;
+      if (id) await this.trash(id);
+      return id ?? null;
+    },
+    async bookmark() {},
+    async mcp(client, scopeFolder) {
+      return {
+        snippet: JSON.stringify({
+          client,
+          command: "notetaker",
+          args: [
+            "mcp",
+            ...(scopeFolder ? ["--scope-folder", scopeFolder] : []),
+          ],
+        }),
+        skill_install: "notetaker skill install",
+      };
+    },
+    async policy() {
+      return {
+        locked_fields: [],
+        force_local_mode: false,
+        disable_cloud_sync: false,
+        disable_auto_updates: false,
+      };
+    },
     async load() {
       return data;
     },
@@ -230,7 +493,11 @@ export function preview(): Bridge {
       };
     },
     async preferences(preferences) {
-      localStorage.setItem(key, JSON.stringify(preferences));
+      const { name, dark, onboarded, calendar, provider } = preferences;
+      localStorage.setItem(
+        key,
+        JSON.stringify({ name, dark, onboarded, calendar, provider }),
+      );
       data = { ...data, preferences };
     },
     async folder(folder) {
@@ -319,7 +586,9 @@ export function preview(): Bridge {
         ...recording,
         elapsed,
         mic:
-          config.mic === "Без сигнала" || recording.paused
+          recording.mic_muted ||
+          config.mic === "Без сигнала" ||
+          recording.paused
             ? 0
             : 0.58 + Math.sin(now / 240) * 0.35,
         system:
@@ -405,8 +674,7 @@ export function preview(): Bridge {
         provider: providerName,
         model: request.model_override || scenarios.analysis.model || "",
         mode: "hybrid",
-        meeting_ids:
-          request.scope.kind === "meeting" ? [request.scope.id] : [],
+        meeting_ids: request.scope.kind === "meeting" ? [request.scope.id] : [],
         included_sections: sections,
         content:
           `## Анализ (${providerName})\n\n` +
@@ -440,7 +708,7 @@ export function preview(): Bridge {
           remote_root:
             params.remoteRoot || (isYandex ? "/notetaker" : "notetaker"),
           enabled: true,
-          auto_upload: true,
+          auto_upload: false,
           include_local: false,
           debounce_secs: 45,
           folders: [],

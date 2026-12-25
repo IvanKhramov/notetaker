@@ -25,8 +25,12 @@ pub struct CloudWorker {
 }
 
 impl CloudWorker {
-    pub fn start(app: AppHandle, library: Library, user_name: String) -> Self {
+    pub fn start(app: AppHandle, library: Library, user_name: String, disabled: bool) -> Self {
         let inner = Arc::new((Mutex::new(PendingJobs::default()), Condvar::new()));
+        if disabled {
+            inner.0.lock().unwrap().shutdown = true;
+            return Self { inner };
+        }
         let state = inner.clone();
         std::thread::spawn(move || {
             let (lock, cvar) = &*state;
@@ -142,4 +146,49 @@ fn run_auto_sync(app: &AppHandle, library: &Library, user_name: &str, meeting_id
             }
         }
     }
+}
+
+#[tauri::command]
+pub async fn cloud_preview_sync(
+    state: tauri::State<'_, super::Shared>,
+    target_id: String,
+) -> super::Reply<serde_json::Value> {
+    use anyhow::Context;
+    let (lib, s) = super::snapshot(&state)?;
+    super::blocking(move || {
+        let cfg = CloudConfig::load()?;
+        let target = cfg
+            .find_target(&target_id)
+            .context("Облачное подключение не найдено")?;
+        let plan = notetaker_cloud::preview_sync_plan(&lib, target, &s.user_name)?;
+        let mut value = serde_json::to_value(&plan)?;
+        value["target_label"] = json!(target.label);
+        value["total_meetings"] = json!(plan.meetings);
+        value["local_included"] = json!(plan.included_local);
+        value["local_skipped"] = json!(plan.skipped_local);
+        let categories = [
+            ("summaries", "Итоги"),
+            ("transcripts", "Транскрипты"),
+            ("notes", "Заметки"),
+            ("chats", "Чаты"),
+            ("tasks", "Задачи"),
+            ("analyses", "Анализы"),
+            ("attachments", "Вложения"),
+            ("audio_files", "Аудио"),
+            ("ai_bundles", "ИИ"),
+            ("bookmarks", "Закладки"),
+            ("metadata", "Метаданные"),
+        ]
+        .map(|(key, label)| {
+            json!({
+                "key":key,
+                "label":label,
+                "files":value[key]["count"],
+                "bytes":value[key]["bytes"]
+            })
+        });
+        value["categories"] = json!(categories);
+        Ok(value)
+    })
+    .await
 }

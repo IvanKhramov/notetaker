@@ -3,16 +3,25 @@ use crate::{Result, Transcript};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportFormat {
     Md,
+    Txt,
     Srt,
     Vtt,
     Csv,
     Json,
 }
 impl ExportFormat {
-    pub const ALL: [Self; 5] = [Self::Md, Self::Srt, Self::Vtt, Self::Csv, Self::Json];
+    pub const ALL: [Self; 6] = [
+        Self::Md,
+        Self::Txt,
+        Self::Srt,
+        Self::Vtt,
+        Self::Csv,
+        Self::Json,
+    ];
     pub fn extension(self) -> &'static str {
         match self {
             Self::Md => "md",
+            Self::Txt => "txt",
             Self::Srt => "srt",
             Self::Vtt => "vtt",
             Self::Csv => "csv",
@@ -26,7 +35,7 @@ impl std::str::FromStr for ExportFormat {
         Self::ALL
             .into_iter()
             .find(|f| f.extension() == value)
-            .ok_or_else(|| "Формат: md|srt|vtt|csv|json".into())
+            .ok_or_else(|| "Формат: md|txt|srt|vtt|csv|json".into())
     }
 }
 
@@ -77,6 +86,13 @@ impl Transcript {
             let start = format_timestamp(segment.start_ms, '.');
             let end = format_timestamp(segment.end_ms, '.');
             match format {
+                ExportFormat::Txt => output.push_str(&format!(
+                    "[{:02}:{:02}] {}: {}\n",
+                    segment.start_ms / 60_000,
+                    segment.start_ms / 1000 % 60,
+                    segment.name.replace(['\r', '\n'], " "),
+                    segment.text.replace(['\r', '\n'], " ")
+                )),
                 ExportFormat::Md => output.push_str(&format!(
                     "[{start} - {end}] **{}**: {}\n\n",
                     markdown_text(&segment.name),

@@ -175,6 +175,9 @@ pub fn run(args: Args) -> Result<()> {
             dry_run,
             json,
         } => {
+            if notetaker_core::policy::ManagedPolicy::load()?.disable_cloud_sync == Some(true) {
+                bail!("Облачная синхронизация запрещена политикой организации.");
+            }
             let cancel = crate::cancellation()?;
             let (lib, meeting_id) = if let Some(ref spec) = meeting {
                 let (lib, m) = crate::cmd_show::resolve(library, spec)?;

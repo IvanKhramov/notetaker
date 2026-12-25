@@ -2,6 +2,7 @@
 
 mod cmd_analyze;
 mod cmd_chat;
+mod cmd_dictate;
 mod cmd_enhance;
 mod cmd_export;
 mod cmd_import;
@@ -18,8 +19,10 @@ mod cmd_self_update;
 mod cmd_show;
 mod cmd_sync;
 mod cmd_tasks;
+mod cmd_telegram_bridge;
 mod cmd_transcribe;
 mod cmd_watch;
+mod cmd_watch_inbox;
 
 use clap::{Parser, Subcommand};
 
@@ -32,6 +35,12 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Dictate privately or edit a selection by voice.
+    Dictate(cmd_dictate::Args),
+    /// Import completed recordings from a directory.
+    WatchInbox(cmd_watch_inbox::Args),
+    /// Run a self-hosted Telegram recording importer.
+    TelegramBridge(cmd_telegram_bridge::Args),
     /// List meetings, newest first.
     List(cmd_list::Args),
     /// Inspect a meeting by ID or directory.
@@ -92,6 +101,9 @@ fn main() -> anyhow::Result<()> {
         Command::List(args) => cmd_list::run(args),
         Command::Show(args) => cmd_show::run(args),
         Command::Chat(args) => cmd_chat::run(args),
+        Command::Dictate(args) => cmd_dictate::run(args),
+        Command::WatchInbox(args) => cmd_watch_inbox::run(args),
+        Command::TelegramBridge(args) => cmd_telegram_bridge::run(args),
         Command::Analyze(args) => cmd_analyze::run(args),
         Command::Sync(args) => cmd_sync::run(args),
         Command::Ktalk(args) => cmd_ktalk::run(args),

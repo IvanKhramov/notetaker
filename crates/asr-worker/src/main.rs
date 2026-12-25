@@ -38,7 +38,7 @@ fn run() -> Result<()> {
         }
         [flag] if flag == "--help" || flag == "-h" => {
             eprintln!(
-                "Usage: notetaker-asr [download <auto|gigaam-v3|parakeet-v3|whisper-tiny|silero-vad|diarization> | check-model <model_id> | check-provider <cpu|coreml|cuda|directml>]\nbench <wav> [--model auto|gigaam-v3|parakeet-v3] [--provider cpu|coreml|cuda|directml] [--threads 0..8] [--runs 1..10]\nWithout arguments: JSON-lines worker on stdin/stdout."
+                "Usage: notetaker-asr [download <auto|gigaam-v3|parakeet-v3|whisper-tiny|silero-vad|diarization> | check-model <model_id> | check-provider <cpu|coreml|cuda|directml>]\nbench <wav> [--reference ref.txt] [--terms terms.txt] [--model auto|gigaam-v3|gigaam-v4|parakeet-v3] [--provider cpu|coreml|cuda|directml] [--threads 0..8] [--runs 1..10]\nWithout arguments: JSON-lines worker on stdin/stdout."
             );
             Ok(())
         }

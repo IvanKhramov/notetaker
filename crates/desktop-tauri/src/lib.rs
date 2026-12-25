@@ -31,7 +31,7 @@ use notetaker_pipeline::{AsrConfig, DiarizationConfig, RecordingConfig, Recordin
 use notetaker_runtime::diagnostics;
 use notetaker_service::{
     AppSettings, AudioDeviceDto, DigestDto, Library, MeetingDetail, MeetingEntry, MeetingListItem,
-    Mode, NotetakerService, PrivacySummaryDto, ReadinessItem, RecordingPhase, RecordingStateDto,
+    Mode, NotetakerService, PrivacySummaryDto, RecordingPhase, RecordingStateDto,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -53,6 +53,12 @@ struct Backend {
     settings: AppSettings,
     library: Library,
     trash: HashMap<Uuid, PathBuf>,
+    undo: HashMap<Uuid, (Uuid, notetaker_core::MergeUndo)>,
+    feed_errors: HashMap<String, String>,
+    import: Option<(notetaker_pipeline::StopHandle, Cancellation)>,
+    completed: Option<RecordingStateDto>,
+    itn: bool,
+    hotkey_error: Option<String>,
     events: HashMap<String, EventLink>,
 }
 type Shared = Arc<Mutex<Backend>>;
@@ -69,10 +75,10 @@ async fn blocking<T: Send + 'static>(
 
 // Service revision snapshots and the recording session are owned by one instance.
 macro_rules! command {
-    ($name:ident($($arg:ident:$ty:ty),* $(,)?) -> $output:ty, |$b:ident| { $($body:tt)* }) => {
+    ($vis:vis $name:ident($($arg:ident:$ty:ty),* $(,)?) -> $output:ty, |$b:ident| { $($body:tt)* }) => {
         #[tauri::command]
         #[allow(clippy::too_many_arguments)]
-        async fn $name(state: State<'_, Shared>, $($arg: $ty),*) -> Reply<$output> {
+        $vis async fn $name(state: State<'_, Shared>, $($arg: $ty),*) -> Reply<$output> {
             let shared = state.inner().clone();
             blocking(move || {
                 let mut guard = shared
@@ -86,6 +92,41 @@ macro_rules! command {
     };
 }
 
+mod calendar;
+mod detect_worker;
+mod documents;
+mod downloads;
+mod import_worker;
+mod settings;
+mod tray;
+use settings::{effective_config, policy_config};
+
+fn snapshot(state: &Shared) -> Reply<(Library, AppSettings)> {
+    state
+        .lock()
+        .map(|b| (b.library.clone(), b.settings.clone()))
+        .map_err(|_| "Сервис недоступен".into())
+}
+impl Backend {
+    // Service completion is a one-shot snapshot. Internal polls must preserve it for the UI.
+    fn poll(&mut self) -> RecordingStateDto {
+        let mut status = self.service.recording_status();
+        if status.phase == RecordingPhase::Idle
+            && let Some(id) = status.meeting_id
+        {
+            if self.itn
+                && let Err(e) = lookup(&self.library, id).and_then(|m| import_worker::normalize(&m))
+            {
+                status.channel_warnings.push(e.to_string());
+            }
+            self.completed = Some(status.clone());
+        }
+        status
+    }
+    fn phase(&mut self) -> RecordingPhase {
+        self.poll().phase
+    }
+}
 fn lookup(library: &Library, id: Uuid) -> Result<Meeting> {
     let mut matches = library
         .list_meetings_with_meta()?
@@ -247,28 +288,67 @@ command!(
     build_digest(start: NaiveDate, end: NaiveDate, folder: Option<String>) -> DigestDto,
     |b| { b.service.build_digest(start, end, folder.as_deref()) }
 );
-command!(privacy_summary()->PrivacySummaryDto,|b|{Ok(b.service.privacy_summary())});
-command!(readiness_checklist()->Vec<ReadinessItem>,|b|{Ok(b.service.readiness_checklist())});
+command!(privacy_summary()->PrivacySummaryDto,|b|{
+    let mut summary = b.service.privacy_summary();
+    if let Some(desc) = settings::remote_asr_disclosure(&b.settings) {
+        summary.transcription = desc;
+    }
+    Ok(summary)
+});
+#[tauri::command]
+async fn readiness_checklist(state: State<'_, Shared>) -> Reply<Vec<Value>> {
+    let (lib, s) = snapshot(&state)?;
+    blocking(move || {
+        Ok(NotetakerService::new(lib, s)
+            .readiness_checklist()
+            .into_iter()
+            .map(|r| {
+                let (kind, hint) = match r.label.as_str() {
+                    "Место для записи" => ("disk", "Освободите место на диске"),
+                    "Модель распознавания" => ("model", "Скачайте модель"),
+                    "Микрофон" | "Системный звук" => {
+                        ("permission", "Проверьте разрешения и устройства")
+                    }
+                    _ => ("other", "Проверьте настройки"),
+                };
+                json!({
+                    "label":r.label,
+                    "detail":r.detail,
+                    "ready":r.ready,
+                    "kind":kind,
+                    "action_hint":(!r.ready).then_some(hint)
+                })
+            })
+            .collect())
+    })
+    .await
+}
 command!(preferences()->Value,|b|{
     let s=&b.settings;
     let mut providers=vec!["По умолчанию".to_string()];
-    if let Ok(config)=Config::load(){
+    if let Ok(config)=policy_config(s){
         providers.extend(config.providers.iter().filter(|p|p.validate(s.mode).is_ok()).map(|p|p.id.clone()));
     }
     let onboarded = s.onboarding_complete.unwrap_or_else(|| {
         AppSettings::config_path().is_ok_and(|p| p.is_file())
             || !b.library.list_meetings().unwrap_or_default().is_empty()
     });
-    Ok(json!({"name":s.user_name,"dark":s.theme.as_str()==Some("dark"),"onboarded":onboarded,
+    Ok(json!({
+        "dictationEnabled":s.dictation_enabled,
+        "dictationHotkey":s.dictation_hotkey,
+        "detectCalls":s.detect_calls,"autoRecordApps":s.auto_record_apps,"enableItn":s.enable_itn,"vocabularyPresets":s.vocabulary_presets,"name":s.user_name,"dark":s.theme.as_str()==Some("dark"),"onboarded":onboarded,
         "calendar":!s.calendars.is_empty(),"calendarIgnored":s.calendar_ignored,"retentionDays":s.retention_days,"provider":"По умолчанию","providers":providers,"hybrid":s.mode==Mode::Hybrid}))
 });
 command!(
     set_retention_days(days: Option<u32>) -> PrivacySummaryDto,
     |b| {
         b.service.set_retention_days(days)?;
-        b.settings.retention_days = days;
-        b.settings.save()?;
-        Ok(b.service.privacy_summary())
+        b.configure(|s| s.retention_days = days)?;
+        let mut summary = b.service.privacy_summary();
+        if let Some(desc) = settings::remote_asr_disclosure(&b.settings) {
+            summary.transcription = desc;
+        }
+        Ok(summary)
     }
 );
 command!(
@@ -279,14 +359,14 @@ command!(
         calendar_ignored: Option<Vec<String>>,
     ) -> (),
     |b| {
-        b.settings.user_name = name;
-        b.settings.theme = toml::Value::String(if dark { "dark" } else { "light" }.into());
-        b.settings.onboarding_complete = Some(onboarded);
-        if let Some(patterns) = calendar_ignored {
-            b.settings.calendar_ignored =
-                notetaker_core::calendar::normalize_ignored_patterns(patterns);
-        }
-        b.settings.save()?;
+        b.configure(|s| {
+            s.user_name = name;
+            s.theme = toml::Value::String(if dark { "dark" } else { "light" }.into());
+            s.onboarding_complete = Some(onboarded);
+            if let Some(patterns) = calendar_ignored {
+                s.calendar_ignored = notetaker_core::calendar::normalize_ignored_patterns(patterns);
+            }
+        })?;
         Ok(())
     }
 );
@@ -365,16 +445,50 @@ command!(live_transcript(id: Uuid) -> Vec<Value>, |b| {
         })
         .collect())
 });
-command!(recording_status()->RecordingStateDto,|b|{Ok(b.service.recording_status())});
+#[tauri::command]
+async fn recording_status(
+    window: tauri::WebviewWindow,
+    state: State<'_, Shared>,
+) -> Reply<RecordingStateDto> {
+    let main = window.label() == "main";
+    let shared = state.inner().clone();
+    blocking(move || {
+        let mut b = shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Сервис недоступен"))?;
+        let status = b.poll();
+        Ok(if main {
+            b.completed.take().unwrap_or(status)
+        } else {
+            status
+        })
+    })
+    .await
+}
+command!(set_mic_muted(muted: bool) -> bool, |b| {
+    b.service.set_mic_muted(muted)
+});
+command!(discard_recording()->Option<String>,|b|{
+    Ok(b.service.discard_recording()?.map(|r|{b.trash.insert(r.meeting_id,r.trash_path);r.meeting_id.to_string()}))
+});
+command!(add_bookmark()->(),|b|{
+    let status=b.poll();
+    ensure!(matches!(status.phase,RecordingPhase::Recording|RecordingPhase::Paused),"Нет активной записи");
+    let m=lookup(&b.library,status.meeting_id.context("Нет активной встречи")?)?;
+    let mark=notetaker_core::Bookmark{id:Uuid::new_v4(),at_ms:status.elapsed_ms,label:None};
+    m.update_transcript(|t|t.bookmarks.push(mark.clone()))?;
+    Ok(())
+});
 command!(pause_recording()->(),|b|{b.service.pause_recording()});
 command!(resume_recording()->(),|b|{b.service.resume_recording()});
 command!(stop_recording()->(),|b|{b.service.stop_recording()});
 
-fn template_id(label: &str) -> &'static str {
+fn template_id(label: &str) -> &str {
     match label {
         "Кратко" => "standup",
         "План действий" => "followup-team",
-        _ => "general",
+        "Обычный" | "" => "general",
+        _ => label,
     }
 }
 
@@ -409,7 +523,7 @@ command!(
     ) -> MeetingDetail,
     |b| {
         ensure!(
-            b.service.recording_status().phase == RecordingPhase::Idle,
+            b.import.is_none() && b.phase() == RecordingPhase::Idle,
             "Запись уже идёт"
         );
         let preflight =
@@ -450,35 +564,25 @@ command!(
             microphone_id: microphone.or(preflight.microphone_id),
             ..Default::default()
         })?;
-        let mut asr = AsrConfig::new(&b.settings.model)?;
-        asr.provider = b.settings.asr_acceleration;
-        asr.num_threads = b.settings.asr_threads;
-        asr.vocabulary = Vocabulary::with_library(&b.settings.vocabulary, b.library.root())?;
-        let options = RecordingConfig {
-            diarization: DiarizationConfig {
-                enabled: b.settings.diarize,
-                speakers: b.settings.speakers,
-                voice_library: b.settings.voice_library,
-                automatic_voice_names: b.settings.automatic_voice_names,
-            },
-            retention: b
-                .settings
-                .retention_days
-                .map(|d| Duration::from_secs(u64::from(d) * 86400)),
-            auto_stop_after_silence: (b.settings.auto_stop_minutes > 0)
-                .then(|| Duration::from_secs(u64::from(b.settings.auto_stop_minutes) * 60)),
-            ..Default::default()
-        };
+        let (asr, options) =
+            import_worker::options(&b.settings, &b.library, meta.folder.as_deref(), meta.mode)?;
+        let remote = settings::remote(&b.settings, meta.mode, &asr)?;
+        b.itn = b.settings.enable_itn;
+        b.completed = None;
         if let Some(url) = link.filter(|_| open_call_link.unwrap_or(false)) {
             notetaker_runtime::platform::open_url(&url)?;
         }
-        let session = RecordingSession::start(
-            b.library.clone(),
-            meta,
-            [Box::new(mic), Box::new(system)],
-            asr,
-            options,
-        )?;
+        let inputs: [Box<dyn notetaker_capture::AudioSource + Send>; 2] =
+            [Box::new(mic), Box::new(system)];
+        let session = if let Some(remote) = remote {
+            let provider = notetaker_pipeline::remote_asr::FallbackAsr::new(
+                remote,
+                notetaker_pipeline::WorkerAsr::new(asr),
+            );
+            RecordingSession::start_with_asr(b.library.clone(), meta, inputs, provider, options)?
+        } else {
+            RecordingSession::start(b.library.clone(), meta, inputs, asr, options)?
+        };
         b.service.attach_recording(session)?;
 
         b.service.get_meeting(id)
@@ -522,6 +626,7 @@ async fn ask(
     folder: Option<String>,
 ) -> Reply<String> {
     let lib = library(&state)?;
+    let cfg = effective_config(&state)?;
     let worker = cloud.inner().clone();
     blocking(move || {
         let meeting = id.map(|id| lookup(&lib, id)).transpose()?;
@@ -530,7 +635,7 @@ async fn ask(
             (_, Some(f)) => llm::ChatScope::Folder(f),
             _ => llm::ChatScope::All,
         };
-        let mut config = Config::load()?;
+        let mut config = cfg;
         if let Some(provider) = provider {
             config.scenarios.chat = llm::ModelChoice {
                 provider,
@@ -626,13 +731,14 @@ async fn run_analysis(
     request: AnalysisRequest,
 ) -> Reply<AnalysisRecord> {
     let lib = library(&state)?;
+    let cfg = effective_config(&state)?;
     let worker = cloud.inner().clone();
     let meeting_id = match &request.scope {
         llm::AnalysisScope::Meeting { id } => Some(*id),
         _ => None,
     };
     blocking(move || {
-        let config = Config::load()?;
+        let config = cfg;
         let record = llm::run_analysis(
             &lib,
             &request,
@@ -701,7 +807,12 @@ async fn cloud_connect_browser(
         let mut target = target_id
             .as_deref()
             .and_then(|id| cfg.find_target(id).cloned())
-            .unwrap_or_else(|| CloudTargetConfig::new(provider, label.clone()));
+            .unwrap_or_else(|| {
+                let mut created = CloudTargetConfig::new(provider, label.clone());
+                // Require explicit disclosure preview confirmation (#150) before auto-uploading.
+                created.auto_upload = false;
+                created
+            });
         if let Some(label) = label.filter(|s| !s.trim().is_empty()) {
             target.label = label;
         }
@@ -769,6 +880,9 @@ async fn cloud_sync_now(
     target_id: Option<String>,
     meeting_id: Option<Uuid>,
 ) -> Reply<Vec<SyncReport>> {
+    if snapshot(&state)?.1.managed_policy.disable_cloud_sync == Some(true) {
+        return Err("Синхронизация запрещена политикой".into());
+    }
     let (lib, user_name) = state
         .lock()
         .map(|b| (b.library.clone(), b.settings.user_name.clone()))
@@ -823,14 +937,12 @@ async fn summary_candidate(
     provider: Option<String>,
 ) -> Reply<String> {
     let lib = library(&state)?;
+    let cfg = effective_config(&state)?;
     blocking(move || {
         let m = lookup(&lib, id)?;
         let meta = m.read_meta()?;
-        let selected = Config::load()?.select_scenario(
-            meta.mode,
-            llm::Scenario::Summary,
-            provider.as_deref(),
-        )?;
+        let selected =
+            cfg.select_scenario(meta.mode, llm::Scenario::Summary, provider.as_deref())?;
         let provider = llm::create_provider(selected, meta.mode, Cancellation::default())?;
         let tpl_id = if template == "Обычный" {
             meta.template.as_deref().unwrap_or("general")
@@ -860,11 +972,15 @@ async fn auto_summarize(
     let shared = state.inner().clone();
     let worker = cloud.inner().clone();
     blocking(move || {
-        let (auto_summary, lib) = {
+        let (auto_summary, lib, settings) = {
             let b = shared
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Сервис недоступен"))?;
-            (b.settings.auto_summary, b.library.clone())
+            (
+                b.settings.auto_summary,
+                b.library.clone(),
+                b.settings.clone(),
+            )
         };
         if !auto_summary {
             worker.schedule(Some(id), Duration::from_secs(2));
@@ -880,7 +996,7 @@ async fn auto_summarize(
         }
         let tpl_id = meta.template.as_deref().unwrap_or("general");
         let tpl = llm::Template::load(lib.root(), tpl_id)?;
-        let selected = Config::load()?.select_scenario(
+        let selected = policy_config(&settings)?.select_scenario(
             meta.mode,
             llm::Scenario::Summary,
             provider.as_deref(),
@@ -959,29 +1075,35 @@ async fn calendar_events(state: State<'_, Shared>) -> Reply<Vec<Value>> {
             return Ok(vec![]);
         }
         let now = Utc::now();
-        let mut events = llm::calendar::refresh(
+        let statuses = llm::calendar::refresh(
             &subscriptions,
             &settings.calendar_timezone,
             now,
             &OsCredentialStore,
             &Cancellation::default(),
-        )?
-        .into_iter()
-        .flat_map(|s| s.events)
-        .filter(|e| {
-            !e.all_day
-                && e.end > now
-                && !notetaker_core::calendar::is_ignored_event(
-                    &e.link.title,
-                    &settings.calendar_ignored,
-                )
-        })
-        .collect::<Vec<_>>();
+        )?;
+        let errors = statuses
+            .iter()
+            .filter_map(|s| Some((s.id.clone(), s.error.clone()?)))
+            .collect();
+        let mut events = statuses
+            .into_iter()
+            .flat_map(|s| s.events)
+            .filter(|e| {
+                !e.all_day
+                    && e.end > now
+                    && !notetaker_core::calendar::is_ignored_event(
+                        &e.link.title,
+                        &settings.calendar_ignored,
+                    )
+            })
+            .collect::<Vec<_>>();
         events.sort_by_key(|e| e.start);
         events.truncate(3);
         let mut b = shared
             .lock()
             .map_err(|_| anyhow::anyhow!("Сервис недоступен"))?;
+        b.feed_errors = errors;
         b.service
             .set_calendar_events(events.iter().map(|e| e.link.clone()));
         b.events = events
@@ -1009,15 +1131,21 @@ async fn calendar_events(state: State<'_, Shared>) -> Reply<Vec<Value>> {
 }
 
 #[tauri::command]
-async fn check_updates() -> Reply<updates::UpdateCheck> {
+async fn check_updates(state: State<'_, Shared>) -> Reply<updates::UpdateCheck> {
+    if snapshot(&state)?.1.managed_policy.disable_auto_updates == Some(true) {
+        return Err("Обновления запрещены политикой".into());
+    }
     blocking(updates::check).await
 }
 
 #[tauri::command]
 async fn install_update(app: tauri::AppHandle, state: State<'_, Shared>) -> Reply<String> {
+    if snapshot(&state)?.1.managed_policy.disable_auto_updates == Some(true) {
+        return Err("Обновления запрещены политикой".into());
+    }
     let idle = state
         .lock()
-        .map(|mut b| b.service.recording_status().phase == RecordingPhase::Idle)
+        .map(|mut b| b.import.is_none() && b.phase() == RecordingPhase::Idle)
         .map_err(|_| "Сервис недоступен".to_owned())?;
     if !idle {
         return Err("Завершите запись и обработку перед установкой обновления.".into());
@@ -1040,7 +1168,9 @@ pub fn run() -> Result<()> {
     if let Err(error) = notetaker_runtime::platform::refresh_autostart() {
         diagnostics::event(&format!("autostart refresh failed: {error:#}"));
     }
-    let settings = AppSettings::load()?;
+    let mut settings = AppSettings::load()?;
+    notetaker_core::policy::ManagedPolicy::load()?.apply_to(&mut settings);
+    let cloud_disabled = settings.managed_policy.disable_cloud_sync == Some(true);
     let library = Library::open(&settings.library)?;
     let cloud_library = library.clone();
     let cloud_user_name = settings.user_name.clone();
@@ -1049,20 +1179,30 @@ pub fn run() -> Result<()> {
         library,
         settings,
         trash: HashMap::new(),
+        undo: HashMap::new(),
+        feed_errors: HashMap::new(),
+        import: None,
+        completed: None,
+        itn: false,
+        hotkey_error: None,
         events: HashMap::new(),
     }));
     let watcher_state = shared.clone();
     tauri::Builder::default()
         .manage(probe::Probe::default())
         .manage(CloudAuthCancel::default())
+        .manage(downloads::Download::default())
         .manage(shared)
         .setup(move |app| {
             let worker = cloud_worker::CloudWorker::start(
                 app.handle().clone(),
                 cloud_library,
                 cloud_user_name,
+                cloud_disabled,
             );
             app.manage(worker);
+            tray::setup(app)?;
+            detect_worker::start(app.handle().clone());
             let handle = app.handle().clone();
             let state = watcher_state.clone();
             std::thread::spawn(move || {
@@ -1072,7 +1212,7 @@ pub fn run() -> Result<()> {
                     if quit {
                         let busy = state
                             .lock()
-                            .is_ok_and(|mut b| b.service.recording_status().phase != RecordingPhase::Idle);
+                            .is_ok_and(|mut b| b.import.is_some() || b.phase() != RecordingPhase::Idle);
                         if busy {
                             notetaker_runtime::platform::Instance::refuse_quit();
                             if let Some(window) = handle.get_webview_window("main") {
@@ -1100,6 +1240,41 @@ pub fn run() -> Result<()> {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            add_bookmark,
+            set_mic_muted,
+            discard_recording,
+            calendar::test_calendar_feed,
+            calendar::list_calendar_feeds,
+            calendar::add_calendar_feed,
+            calendar::remove_calendar_feed,
+            documents::add_vocabulary_term,
+            documents::list_vocabulary_presets,
+            documents::save_vocabulary_options,
+            documents::clean_transcript_text,
+            documents::export_meeting,
+            documents::export_meeting_wav,
+            documents::rename_or_merge_speaker,
+            documents::undo_speaker_merge,
+            documents::list_templates,
+            documents::run_quick_view,
+            downloads::asr_download_plan,
+            downloads::asr_download_start,
+            downloads::asr_download_cancel,
+            import_worker::pick_import_files,
+            import_worker::import_media,
+            import_worker::cancel_import,
+            import_worker::recover_meeting_audio,
+            settings::managed_policy_status,
+            settings::preflight_recording,
+            settings::save_call_detection,
+            settings::save_dictation_config,
+            settings::mcp_config_snippet,
+            settings::get_remote_asr_config,
+            settings::save_remote_asr_config,
+            tray::toggle_indicator,
+            tray::hotkey_status,
+            tray::save_hotkeys,
+            cloud_worker::cloud_preview_sync,
             probe::rehearse,
             probe::cancel_rehearsal,
             list_meetings,

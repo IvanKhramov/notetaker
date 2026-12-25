@@ -11,6 +11,7 @@ use crate::{Asr, PipelineEvent, RecordingConfig, StopHandle, decode, session::co
 pub(crate) fn run(
     meeting: &Meeting,
     file: &Path,
+    remote: bool,
     mut asr: impl Asr,
     config: RecordingConfig,
     stop: StopHandle,
@@ -30,11 +31,17 @@ pub(crate) fn run(
         });
     };
     progress(0);
-    let count = decode::decode(file, &wav, |fraction| {
+    let mut decoding = |fraction: f32| {
         ensure!(!stop.is_stopped(), "Импорт отменён");
         progress((fraction * 100.0) as usize);
         Ok(())
-    })?;
+    };
+    // Never let a downloaded playlist instruct ffmpeg to open other URLs or files.
+    let count = if remote {
+        decode::decode_native(file, &wav, &mut decoding)?
+    } else {
+        decode::decode(file, &wav, decoding)?
+    };
     let mut reader = hound::WavReader::open(&wav)?;
     let mut opus = TrackWriter::create(meeting.system_audio_path())?;
     let mut samples = reader.samples::<f32>();

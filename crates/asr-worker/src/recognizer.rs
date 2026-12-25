@@ -65,7 +65,9 @@ impl Recognizer {
             .canonicalize()
             .context("model directory missing; run notetaker-asr download <model_id>")?;
         let vad_directory = models::installed(&root, &models::SILERO)?;
-        let auto = id == "auto";
+        use notetaker_asr_proto::AsrModel;
+        let model = id.parse::<AsrModel>().map_err(anyhow::Error::msg)?;
+        let auto = model == AsrModel::Auto;
         let primary = if auto { models::GIGAAM.id } else { id };
         let asr = load_asr(&root, primary, provider, hotwords, threads)?;
         let (english, language_id) = if auto {
@@ -108,7 +110,7 @@ impl Recognizer {
             english,
             language_id,
             vad,
-            language: (id == models::GIGAAM.id).then_some("ru"),
+            language: matches!(model, AsrModel::GigaAm | AsrModel::GigaAmV4).then_some("ru"),
         })
     }
 
@@ -228,7 +230,7 @@ fn load_asr(
     threads: i32,
 ) -> Result<OfflineRecognizer> {
     ensure!(
-        id == models::GIGAAM.id || id == models::PARAKEET.id,
+        id == models::GIGAAM.id || id == models::GIGAAM_V4.id || id == models::PARAKEET.id,
         "not an ASR model: {id}"
     );
     let model = models::manifest(id)?;

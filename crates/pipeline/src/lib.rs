@@ -2,7 +2,9 @@
 mod asr;
 mod asr_calibration;
 mod diarization;
+pub mod dictation;
 mod voices;
+pub mod watch_inbox;
 mod work;
 pub use diarization::{DiarizationConfig, rediarize};
 pub use voices::{
@@ -13,6 +15,8 @@ mod audio;
 mod decode;
 mod echo;
 mod import;
+pub mod url_import;
+pub use url_import::{DownloadOptions, ImportOptions, ImportProgress, ImportSource, import_batch};
 mod prosody;
 pub use prosody::{
     ProsodyStage, has_prosody_audio, recompute_prosody, recompute_prosody_cancellable,
@@ -20,9 +24,12 @@ pub use prosody::{
 mod recover;
 pub use echo::suppress_echo;
 pub mod live_speakers;
+pub mod remote_asr;
 mod session;
 
 pub use asr::{Asr, AsrConfig, WorkerAsr};
 pub use asr_calibration::AsrCalibration;
 pub use audio::ChunkConfig;
-pub use session::{PauseHandle, PipelineEvent, RecordingConfig, RecordingSession, StopHandle};
+pub use session::{
+    MicMuteHandle, PauseHandle, PipelineEvent, RecordingConfig, RecordingSession, StopHandle,
+};

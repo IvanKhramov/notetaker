@@ -1,5 +1,5 @@
 mod pause;
-pub use pause::PauseHandle;
+pub use pause::{MicMuteHandle, PauseHandle};
 
 use std::{
     fs,
@@ -87,6 +87,8 @@ pub enum PipelineEvent {
 #[derive(Clone, Default)]
 pub struct StopHandle {
     stopped: Arc<AtomicBool>,
+    // Exactly one of discard and finalization may claim a recording.
+    completion_claimed: Arc<AtomicBool>,
     cancel: CancellationHandle,
     // Preloaded clients (e.g. the desktop app) can have their own token.
     active: Arc<Mutex<Option<CancellationHandle>>>,
@@ -160,6 +162,30 @@ impl RecordingSession {
         asr: impl Asr,
         config: RecordingConfig,
     ) -> Result<Self> {
+        Self::import_source(
+            library,
+            file,
+            mode,
+            asr,
+            config,
+            StopHandle::default(),
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_source(
+        library: Library,
+        file: &Path,
+        mode: notetaker_core::Mode,
+        asr: impl Asr,
+        config: RecordingConfig,
+        stop: StopHandle,
+        download: Option<tempfile::TempDir>,
+        untrusted: bool,
+    ) -> Result<Self> {
+        anyhow::ensure!(!stop.is_stopped(), "Импорт отменён");
         let file = file.canonicalize().context("Не удалось открыть запись")?;
         let metadata = fs::metadata(&file)?;
         anyhow::ensure!(metadata.is_file(), "Ожидается файл записи");
@@ -179,7 +205,7 @@ impl RecordingSession {
         }
         let meeting = library.create_meeting(meta)?;
         let (events_tx, events) = mpsc::channel();
-        let stop = StopHandle::default();
+        stop.completion_claimed.store(true, Ordering::Release);
         let worker_stop = stop.clone();
         let worker_meeting = meeting.clone();
         let handle = thread::Builder::new()
@@ -188,11 +214,26 @@ impl RecordingSession {
                 let result = crate::import::run(
                     &worker_meeting,
                     &file,
+                    untrusted || download.is_some(),
                     asr,
                     config,
                     worker_stop,
                     &events_tx,
                 );
+                drop(download);
+                if result.is_err()
+                    && !worker_meeting.system_audio_path().exists()
+                    && !worker_meeting.mic_audio_path().exists()
+                    && worker_meeting
+                        .read_transcript()
+                        .map_or(true, |t| t.segments.is_empty())
+                {
+                    let _ = fs::remove_dir_all(worker_meeting.path());
+                    if let Err(error) = &result {
+                        let _ = events_tx.send(PipelineEvent::Error(format!("{error:#}")));
+                    }
+                    return result;
+                }
                 finish(&worker_meeting, &events_tx, result)
             })?;
         Ok(Self {
@@ -212,6 +253,7 @@ impl RecordingSession {
     ) -> Result<Self> {
         let (events_tx, events) = mpsc::channel();
         let stop = StopHandle::default();
+        stop.completion_claimed.store(true, Ordering::Release);
         let worker_stop = stop.clone();
         let worker_meeting = meeting.clone();
         let handle = thread::Builder::new()
@@ -306,6 +348,23 @@ impl RecordingSession {
     pub fn events(&self) -> &Receiver<PipelineEvent> {
         &self.events
     }
+    pub fn mic_mute_handle(&self) -> MicMuteHandle {
+        self.pause.mic.clone()
+    }
+    pub fn set_mic_muted(&self, muted: bool) {
+        self.pause.mic.set_mic_muted(muted);
+    }
+    pub fn is_mic_muted(&self) -> bool {
+        self.pause.mic.is_mic_muted()
+    }
+    pub fn discard(self) -> Result<()> {
+        anyhow::ensure!(
+            !self.stop.completion_claimed.swap(true, Ordering::AcqRel),
+            "Запись уже завершается"
+        );
+        self.stop();
+        self.wait().map(drop)
+    }
     pub fn pause_handle(&self) -> PauseHandle {
         self.pause.clone()
     }
@@ -337,8 +396,8 @@ impl RecordingSession {
 
 impl Drop for RecordingSession {
     fn drop(&mut self) {
-        self.stop();
         if let Some(handle) = self.handle.take() {
+            self.stop();
             let _ = handle.join();
         }
     }
@@ -582,6 +641,9 @@ fn record(
             if let Err(error) = track.finish() {
                 failure.get_or_insert(error);
             }
+        }
+        if stop.completion_claimed.swap(true, Ordering::AcqRel) {
+            return failure.map_or(Ok(()), Err);
         }
         let expires = config
             .retention

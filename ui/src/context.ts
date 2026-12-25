@@ -12,6 +12,16 @@ import type {
 
 export interface Workspace {
   api: Bridge;
+  templates: import("./api/desktop").Template[];
+  policy?: import("./api/desktop").Policy;
+  saveCalls: (detect: boolean, apps: string[]) => Promise<void>;
+  importRecording: () => void;
+  enqueue: (work: () => Promise<void>) => Promise<void>;
+  replace: (m: Meeting, before?: Meeting) => void;
+  undo: (text: string, action: () => void) => void;
+  discard: () => void;
+  mute: () => void;
+  refreshDiagnostics: () => void;
   library: Library;
   tasks: Task[];
   page: Page;

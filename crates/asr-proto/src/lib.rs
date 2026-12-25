@@ -27,6 +27,28 @@ pub enum Provider {
     Auto,
 }
 
+/// Recognizer IDs. The wire protocol keeps string IDs for forward compatibility.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AsrModel {
+    #[default]
+    #[serde(rename = "gigaam-v3")]
+    GigaAm,
+    #[serde(rename = "gigaam-v4")]
+    GigaAmV4,
+    #[serde(rename = "parakeet-v3")]
+    Parakeet,
+    #[serde(rename = "auto")]
+    Auto,
+}
+
+impl std::str::FromStr for AsrModel {
+    type Err = &'static str;
+    fn from_str(id: &str) -> Result<Self, Self::Err> {
+        Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(id))
+            .map_err(|_| "unknown ASR model")
+    }
+}
+
 /// ORT version pinned by the packaged CoreML and CUDA SDK archives.
 pub const CALIBRATION_ORT_VERSION: &str = "1.28.2";
 
@@ -258,6 +280,21 @@ pub fn clean_ranges(turns: &[SpeakerTurn], id: &str) -> Vec<TimeRange> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_ids() {
+        assert_eq!(AsrModel::default(), AsrModel::GigaAm);
+        for (id, model) in [
+            ("gigaam-v3", AsrModel::GigaAm),
+            ("gigaam-v4", AsrModel::GigaAmV4),
+            ("auto", AsrModel::Auto),
+            ("parakeet-v3", AsrModel::Parakeet),
+        ] {
+            assert_eq!(id.parse(), Ok(model));
+            assert_eq!(serde_json::to_value(model).unwrap(), id);
+        }
+        assert!("gigaam".parse::<AsrModel>().is_err());
+    }
+
     use super::*;
     #[test]
     fn protocol_roundtrips() {

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowDown, Pause, Play, X, Copy } from "lucide-react";
+import { ArrowDown, BookPlus, Pause, Play, X, Copy } from "lucide-react";
 import type { AudioChannel } from "../api/bridge";
 import { clock, type Meeting, type Segment } from "../model";
 import { useWorkspace } from "../context";
@@ -19,9 +19,36 @@ export function Transcript({
   target?: Segment;
   close: () => void;
 }) {
-  const { api, save, error, copy } = useWorkspace();
+  const { api, save, error, copy, enqueue, replace, undo, notify } =
+    useWorkspace();
   const speakers = [...new Set(m.segments.map((s) => s.speaker))];
   const [renaming, rename] = useState("");
+  const [term, suggest] = useState<{ id: string; text: string }>();
+  function changeName(name: string, next: string) {
+    const speaker = m.segments.find((s) => s.speaker === name)!;
+    replace({
+      ...m,
+      segments: m.segments.map((s) =>
+        s.speaker === name ? { ...s, speaker: next } : s,
+      ),
+    });
+    enqueue(async () => {
+      const result = await api.renameSpeaker(
+        m.id,
+        speaker.speakerId ?? name,
+        next,
+      );
+      replace(await api.getMeeting(m.id), m);
+      const token = result.undo_token;
+      if (result.merged && token)
+        undo("Спикеры объединены", () => {
+          void enqueue(async () => {
+            await api.undoMerge(m.id, token);
+            replace(await api.getMeeting(m.id), m);
+          }).catch(() => {});
+        });
+    }).catch(() => replace(m, m));
+  }
   const [editing, edit] = useState("");
   const [selected, select] = useState<string[]>([]);
   const [time, seek] = useState(0);
@@ -139,12 +166,7 @@ export function Transcript({
               }}
               onBlur={(e) => {
                 const next = e.target.value.trim();
-                if (next && next !== name)
-                  setNames(
-                    m.segments.map((s) =>
-                      s.speaker === name ? next : s.speaker,
-                    ),
-                  );
+                if (next && next !== name) changeName(name, next);
                 rename("");
               }}
             />
@@ -210,12 +232,21 @@ export function Transcript({
                   }}
                   onBlur={(e) => {
                     const text = e.target.value;
-                    if (text !== s.text)
+                    if (text !== s.text) {
+                      suggest({
+                        id: s.id,
+                        text:
+                          text
+                            .split(/\s+/)
+                            .filter((w) => !s.text.split(/\s+/).includes(w))
+                            .join(" ") || text,
+                      });
                       save(m, {
                         segments: m.segments.map((t) =>
                           s.id === t.id ? { ...t, text } : t,
                         ),
                       });
+                    }
                     edit("");
                   }}
                 />
@@ -225,6 +256,31 @@ export function Transcript({
                 </button>
               )}
             </div>
+            {term?.id === s.id && (
+              <div className="line wrap term-editor">
+                <input
+                  className="grow"
+                  aria-label="Термин"
+                  value={term.text}
+                  onChange={(e) => suggest({ ...term, text: e.target.value })}
+                />
+                <button
+                  className="outline"
+                  disabled={!term.text.trim()}
+                  onClick={() =>
+                    api
+                      .addTerm(term.text.trim())
+                      .then(() => {
+                        suggest(undefined);
+                        notify("Термин добавлен");
+                      })
+                      .catch(error)
+                  }
+                >
+                  <BookPlus /> Добавить в словарь
+                </button>
+              </div>
+            )}
           </div>
         ))}
         {!m.segments.length && (

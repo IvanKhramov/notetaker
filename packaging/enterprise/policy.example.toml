@@ -1,0 +1,9 @@
+# /etc/notetaker/policy.toml
+force_local_mode = true
+disable_cloud_sync = true
+disable_auto_updates = true
+allowed_llm_providers = ["builtin"]
+allowed_asr_modes = ["local"]
+# Reserved endpoints for a hybrid deployment. Replace before enabling.
+org_llm_url = "https://llm.example.org/v1"
+org_asr_url = "https://asr.example.org/v1"

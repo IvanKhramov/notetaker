@@ -14,7 +14,7 @@ pub use oauth::{
 };
 pub use provider::{AccountInfo, CloudStorage, UploadResult};
 pub use sync::{
-    SyncManifest, SyncProgress, SyncReport, TargetStatusSummary, authorize_target_in_browser,
-    authorize_target_with_prompt, disconnect_target, load_manifest, sync_target,
-    sync_target_with_client, target_status,
+    PreviewCategory, SyncManifest, SyncPreviewDto, SyncProgress, SyncReport, TargetStatusSummary,
+    authorize_target_in_browser, authorize_target_with_prompt, disconnect_target, load_manifest,
+    preview_sync_plan, sync_target, sync_target_with_client, target_status,
 };

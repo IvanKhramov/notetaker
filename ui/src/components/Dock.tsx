@@ -1,8 +1,10 @@
+import { TemplateSelect, useMode, ModeInfo } from "./Preflight";
 import { useState, type RefObject } from "react";
 import {
   AudioLines,
   ChevronUp,
   Mic,
+  MicOff,
   Pause,
   Play,
   Square,
@@ -14,7 +16,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { clock, type ChatMessage, type Preflight } from "../model";
-import { Choices, Meter, Prose } from "./Common";
+import { Choices, Meter, Prose, Modal } from "./Common";
 import { useWorkspace } from "../context";
 
 export function Recorder({
@@ -30,59 +32,126 @@ export function Recorder({
   stop: () => void;
   busy: boolean;
 }) {
-  const { library, recording: r, current, create, open, api } = useWorkspace();
+  const {
+    library,
+    recording: r,
+    current,
+    create,
+    open,
+    api,
+    mute,
+    discard,
+    error,
+  } = useWorkspace();
   const [expanded, expand] = useState(false);
   const [pill, show] = useState(false);
-  const mode =
-    (library.hybrid ?? library.preferences.provider !== "Локальная модель")
-      ? "Гибрид"
-      : "Локально";
+  const [confirmId, confirm] = useState<string>();
+  const mode = useMode(options.folder, options.app, options.template);
   if (r) {
+    const inputs = (
+      <div className="line dock-group">
+        <strong className="record-clock">
+          <span className={r.paused ? "live-dot paused" : "live-dot"} />
+          {clock(r.elapsed)}
+        </strong>
+        <div className="levels">
+          <Meter name="Микрофон" value={r.mic} />
+          <Meter name="Система" value={r.system} />
+        </div>
+        <button
+          className="mute"
+          disabled={busy}
+          aria-pressed={!!r.mic_muted}
+          onClick={mute}
+        >
+          {r.mic_muted ? <MicOff /> : <Mic />}
+          {r.mic_muted ? "Включить микрофон" : "Выключить микрофон"}
+        </button>
+      </div>
+    );
     const controls = (
       <>
-        <AudioLines className="green" />
-        <strong>{clock(r.elapsed)}</strong>
+        <button
+          className="muted"
+          disabled={busy}
+          onClick={() => (r.elapsed > 15 ? confirm(r.id) : discard())}
+        >
+          Отменить запись
+        </button>
         <button disabled={busy} onClick={pause}>
           {r.paused ? <Play /> : <Pause />}
           {r.paused ? "Продолжить" : "Пауза"}
         </button>
-        <button disabled={busy} className="danger" onClick={stop}>
-          <Square />
+        <button disabled={busy} className="stop" onClick={stop}>
+          <Square fill="currentColor" />
           Стоп
         </button>
       </>
     );
     return (
-      <div className="line wrap active">
-        {pill && (
-          <div className="pill line" aria-label="Плавающий индикатор">
-            {controls}
+      <div className="record-dock">
+        {confirmId === r.id && (
+          <Modal
+            title="Отменить запись и удалить аудио?"
+            close={() => confirm(undefined)}
+          >
+            <button onClick={() => confirm(undefined)}>Оставить запись</button>
+            <button
+              className="danger"
+              onClick={() => {
+                confirm(undefined);
+                discard();
+              }}
+            >
+              Удалить запись
+            </button>
+          </Modal>
+        )}
+        {api.demo && pill && (
+          <div className="pill line wrap" aria-label="Плавающий индикатор">
+            {inputs}
+            <div className="line dock-group">{controls}</div>
           </div>
         )}
-        <Meter name="Микрофон" value={r.mic} />
-        <Meter name="Система" value={r.system} />
         {r.warning && (
           <small role="alert" className="danger">
             {r.warning}
           </small>
         )}
-        {!r.warning && !r.paused && r.elapsed > 2 && (!r.mic || !r.system) && (
-          <small className="danger" role="alert">
-            Нет сигнала · {!r.mic ? "микрофон" : "система"}
-          </small>
-        )}
+        {!r.warning &&
+          !r.paused &&
+          r.elapsed > 2 &&
+          ((!r.mic && !r.mic_muted) || !r.system) && (
+            <small className="danger" role="alert">
+              Нет сигнала · {!r.mic && !r.mic_muted ? "микрофон" : "система"}
+            </small>
+          )}
+        <div className="line wrap active">
+          {inputs}
+          <div className="line dock-group">
+            {controls}
+            <button
+              className="icon-pill"
+              aria-label="Плавающий индикатор"
+              aria-pressed={pill}
+              onClick={() =>
+                api.demo
+                  ? show(!pill)
+                  : api
+                      .indicator(!pill)
+                      .then(() => show(!pill))
+                      .catch(error)
+              }
+            >
+              <PanelTop />
+            </button>
+          </div>
+        </div>
         {current?.id !== r.id && (
-          <button onClick={() => open(r.id)}>К записи</button>
+          <button className="return-recording" onClick={() => open(r.id)}>
+            К записи
+          </button>
         )}
-        <span className="grow" />
-        {controls}
-        <button
-          aria-label="Плавающий индикатор"
-          aria-pressed={pill}
-          onClick={() => show(!pill)}
-        >
-          <PanelTop />
-        </button>
       </div>
     );
   }
@@ -123,9 +192,8 @@ export function Recorder({
           </label>
           <label>
             Шаблон
-            <Choices
+            <TemplateSelect
               label="Шаблон"
-              options={["Обычный", "Кратко", "Протокол", "План действий"]}
               value={options.template}
               change={(template) => change({ ...options, template })}
             />
@@ -137,14 +205,15 @@ export function Recorder({
           </span>
         </div>
       )}
-      <div className="line">
+      <div className="line ready-dock">
         <button
           className="muted"
           onClick={() => expand(!expanded)}
           aria-expanded={expanded}
         >
           <Mic />
-          {options.app} · {options.folder || "Без папки"} · {mode} ·{" "}
+          {options.app} · {options.folder || "Без папки"} ·{" "}
+          <ModeInfo {...mode} /> ·{" "}
           {options.mic === "Без сигнала" ? "Нет сигнала" : "Готово"}
           <ChevronUp />
         </button>

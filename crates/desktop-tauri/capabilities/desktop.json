@@ -1,0 +1,5 @@
+{
+  "identifier": "desktop-events",
+  "windows": ["main", "indicator"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}
