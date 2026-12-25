@@ -115,9 +115,11 @@ pub async fn export_meeting_wav(
         };
         let service = NotetakerService::new(lib, settings);
         let path = dest_path.map(PathBuf::from).unwrap_or_else(|| {
+            // Keep default WAV exports inside `audio/` so delete_audio and retention sweep remove them too.
             meeting
                 .path()
-                .join(format!("audio-{name}-{}.wav", Uuid::new_v4()))
+                .join("audio")
+                .join(format!("export-{name}-{}.wav", Uuid::new_v4()))
         });
         write_new(&path, "wav", |f| service.export_wav(id, track, f))?;
         Ok(json!({"path":path}))

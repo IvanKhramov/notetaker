@@ -17,6 +17,7 @@ pub struct ManagedPolicy {
 
 impl ManagedPolicy {
     pub fn load() -> io::Result<Self> {
+        #[cfg(any(test, debug_assertions))]
         if let Some(path) = std::env::var_os("NOTETAKER_POLICY_PATH") {
             return Self::from_path(Path::new(&path));
         }

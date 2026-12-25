@@ -288,7 +288,13 @@ command!(
     build_digest(start: NaiveDate, end: NaiveDate, folder: Option<String>) -> DigestDto,
     |b| { b.service.build_digest(start, end, folder.as_deref()) }
 );
-command!(privacy_summary()->PrivacySummaryDto,|b|{Ok(b.service.privacy_summary())});
+command!(privacy_summary()->PrivacySummaryDto,|b|{
+    let mut summary = b.service.privacy_summary();
+    if let Some(desc) = settings::remote_asr_disclosure(&b.settings) {
+        summary.transcription = desc;
+    }
+    Ok(summary)
+});
 #[tauri::command]
 async fn readiness_checklist(state: State<'_, Shared>) -> Reply<Vec<Value>> {
     let (lib, s) = snapshot(&state)?;
@@ -338,7 +344,11 @@ command!(
     |b| {
         b.service.set_retention_days(days)?;
         b.configure(|s| s.retention_days = days)?;
-        Ok(b.service.privacy_summary())
+        let mut summary = b.service.privacy_summary();
+        if let Some(desc) = settings::remote_asr_disclosure(&b.settings) {
+            summary.transcription = desc;
+        }
+        Ok(summary)
     }
 );
 command!(

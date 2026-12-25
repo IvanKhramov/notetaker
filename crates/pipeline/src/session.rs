@@ -170,9 +170,11 @@ impl RecordingSession {
             config,
             StopHandle::default(),
             None,
+            false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn import_source(
         library: Library,
         file: &Path,
@@ -181,6 +183,7 @@ impl RecordingSession {
         config: RecordingConfig,
         stop: StopHandle,
         download: Option<tempfile::TempDir>,
+        untrusted: bool,
     ) -> Result<Self> {
         anyhow::ensure!(!stop.is_stopped(), "Импорт отменён");
         let file = file.canonicalize().context("Не удалось открыть запись")?;
@@ -211,13 +214,26 @@ impl RecordingSession {
                 let result = crate::import::run(
                     &worker_meeting,
                     &file,
-                    download.is_some(),
+                    untrusted || download.is_some(),
                     asr,
                     config,
                     worker_stop,
                     &events_tx,
                 );
                 drop(download);
+                if result.is_err()
+                    && !worker_meeting.system_audio_path().exists()
+                    && !worker_meeting.mic_audio_path().exists()
+                    && worker_meeting
+                        .read_transcript()
+                        .map_or(true, |t| t.segments.is_empty())
+                {
+                    let _ = fs::remove_dir_all(worker_meeting.path());
+                    if let Err(error) = &result {
+                        let _ = events_tx.send(PipelineEvent::Error(format!("{error:#}")));
+                    }
+                    return result;
+                }
                 finish(&worker_meeting, &events_tx, result)
             })?;
         Ok(Self {

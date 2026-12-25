@@ -5,10 +5,14 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { preview } from "./api/preview";
 import { nativeBridge } from "./api/native";
+
+beforeEach(() => {
+  localStorage.clear();
+});
 
 const click = (name: string) =>
   fireEvent.click(screen.getByRole("button", { name }));
@@ -141,6 +145,15 @@ it("keeps auto-upload off until explicit disclosure approval", async () => {
   );
   expect(save).toHaveBeenCalledWith(
     expect.objectContaining({ auto_upload: true }),
+  );
+  const localToggle = screen.getByLabelText("Включая Local-встречи");
+  fireEvent.click(localToggle);
+  await screen.findByRole("dialog", { name: /Проверка выгрузки/ });
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Разрешить выгрузку Local" }),
+  );
+  expect(save).toHaveBeenCalledWith(
+    expect.objectContaining({ include_local: true }),
   );
 });
 it("mutes independently and confirms discard after fifteen seconds", async () => {

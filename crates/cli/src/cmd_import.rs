@@ -28,7 +28,12 @@ pub struct Args {
 }
 
 pub fn run(args: Args) -> Result<()> {
-    let settings = notetaker_core::app_config::AppSettings::load()?;
+    let mut settings = notetaker_core::app_config::AppSettings::load()?;
+    let policy = notetaker_core::policy::ManagedPolicy::load()?;
+    policy.apply_to(&mut settings);
+    if policy.force_local_mode == Some(true) && args.mode.as_deref() == Some("hybrid") {
+        anyhow::bail!("Режим Hybrid запрещён политикой организации.");
+    }
     let library = Library::open(args.library.unwrap_or(settings.library))?;
     let folder_defaults = args
         .folder

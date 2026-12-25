@@ -67,6 +67,11 @@ command!(pub(crate)
         {
             p.warnings.push("Шаблон недоступен".into());
         }
+        if p.effective_mode == Mode::Hybrid
+            && let Some(desc) = remote_asr_disclosure(&b.settings)
+        {
+            p.warnings.push(desc);
+        }
         Ok(
             json!({
                 "effective_mode":p.effective_mode,
@@ -86,22 +91,29 @@ command!(pub(crate)
         })
     }
 );
-command!(pub(crate)
-    save_dictation_config(
-        enabled: bool,
-        hotkey: String,
-        snippets: Option<Vec<notetaker_core::app_config::DictationSnippet>>,
-    ) -> (),
-    |b| {
-        b.configure(|s| {
-            s.dictation_enabled = enabled;
-            s.dictation_hotkey = hotkey;
-            if let Some(items) = snippets {
-                s.dictation_snippets = items;
-            }
-        })
-    }
-);
+#[tauri::command]
+pub(crate) fn save_dictation_config(
+    app: tauri::AppHandle,
+    state: State<'_, Shared>,
+    enabled: bool,
+    hotkey: String,
+    snippets: Option<Vec<notetaker_core::app_config::DictationSnippet>>,
+) -> Reply<()> {
+    let mut b = state.lock().map_err(|_| "Сервис недоступен")?;
+    b.configure(|s| {
+        s.dictation_enabled = enabled;
+        s.dictation_hotkey = hotkey;
+        if let Some(items) = snippets {
+            s.dictation_snippets = items;
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    let err = tray::register_from_settings(&app, &b.settings)
+        .err()
+        .map(|e| e.to_string());
+    b.hotkey_error = err;
+    Ok(())
+}
 command!(pub(crate)
     mcp_config_snippet(client: String, scope_folder: Option<String>) -> Value,
     |b| {
@@ -198,6 +210,31 @@ impl RemoteConfig {
             Sha256::digest(self.base_url.as_bytes())
         )
     }
+}
+pub fn remote_asr_disclosure(s: &AppSettings) -> Option<String> {
+    let p = &s.managed_policy;
+    if p.force_local_mode == Some(true) {
+        return None;
+    }
+    let cfg = RemoteConfig::load().ok()?;
+    let allowed = |name: &str| {
+        p.allowed_asr_modes
+            .as_ref()
+            .is_none_or(|list| list.iter().any(|x| x == name))
+    };
+    if !cfg.enabled || !(allowed("remote") || allowed(&cfg.provider)) {
+        return None;
+    }
+    let host = if cfg.provider == "speechkit" {
+        "Yandex SpeechKit"
+    } else if cfg.base_url.trim().is_empty() {
+        "внешний сервер ASR"
+    } else {
+        cfg.base_url.trim()
+    };
+    Some(format!(
+        "Для Hybrid-встреч звук отправляется на внешний ASR ({host}) с откатом на локальную модель. Local-встречи распознаются только на этом устройстве."
+    ))
 }
 pub fn remote(s: &AppSettings, mode: Mode, asr: &AsrConfig) -> Result<Option<RemoteAsr>> {
     let p = &s.managed_policy;

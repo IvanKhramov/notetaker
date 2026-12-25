@@ -261,6 +261,8 @@ impl DownloadOptions {
             "--no-cache-dir",
             "--proxy",
             "",
+            "--proto",
+            "https,-http,-file,-ftp,-rtsp,-mms,-rtmp",
             "--quiet",
             "--no-progress",
             "--use-extractors",
@@ -396,6 +398,8 @@ fn drive_url(url: &str) -> Result<String> {
 #[derive(Clone, Debug)]
 pub enum ImportSource {
     File(PathBuf),
+    /// Downloaded or externally supplied file restricted to native-only decoding.
+    UntrustedFile(PathBuf),
     Url(String),
 }
 
@@ -424,6 +428,7 @@ impl RecordingSession {
             options.recording.clone(),
             stop,
             Some(dir),
+            true,
         )
     }
 }
@@ -471,6 +476,17 @@ fn batch_with_asr<A: crate::Asr>(
                 options.recording.clone(),
                 stop.clone(),
                 None,
+                false,
+            ),
+            ImportSource::UntrustedFile(file) => RecordingSession::import_source(
+                options.library.clone(),
+                &file,
+                options.mode,
+                asr(),
+                options.recording.clone(),
+                stop.clone(),
+                None,
+                true,
             ),
         };
         results.push(session.and_then(|session| {
@@ -644,6 +660,7 @@ mod tests {
                 Default::default(),
                 StopHandle::default(),
                 Some(temp),
+                true,
             )?;
             assert_eq!(session.wait().is_ok(), valid);
             assert!(!path.parent().unwrap().exists());

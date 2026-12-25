@@ -62,6 +62,9 @@ async fn dispatch(app: &AppHandle, key: &str) -> Reply<()> {
             let record = documents::run_quick_view(state, app.state(), id, "brief".into()).await?;
             let _ = app.emit("notetaker://notice", record.content);
         }
+        "dictate" => {
+            let _ = app.emit("notetaker://dictation-trigger", json!({"source": "hotkey"}));
+        }
         _ => open(app),
     }
     Ok(())
@@ -94,10 +97,24 @@ pub async fn toggle_indicator(app: AppHandle, show: bool) -> Reply<()> {
 thread_local! {
     static KEYS:RefCell<Option<(GlobalHotKeyManager,Vec<HotKey>)>>=const{RefCell::new(None)};
 }
-fn register(app: &AppHandle, values: [&str; 3]) -> Result<()> {
+pub(crate) fn register_from_settings(app: &AppHandle, s: &AppSettings) -> Result<()> {
+    let dictate = if s.dictation_enabled {
+        s.dictation_hotkey.as_str()
+    } else {
+        ""
+    };
+    register(
+        app,
+        [&s.hotkey, &s.recap_hotkey, &s.bookmark_hotkey, dictate],
+    )
+}
+fn register(app: &AppHandle, values: [&str; 4]) -> Result<()> {
     let mut keys = Vec::new();
     let mut actions = HashMap::new();
-    for (value, action) in values.into_iter().zip(["toggle", "recap", "bookmark"]) {
+    for (value, action) in values
+        .into_iter()
+        .zip(["toggle", "recap", "bookmark", "dictate"])
+    {
         if value.trim().is_empty() {
             continue;
         }
@@ -157,14 +174,20 @@ pub fn save_hotkeys(
     bookmark_hotkey: String,
 ) -> Reply<()> {
     let mut b = state.lock().map_err(|_| "Сервис недоступен")?;
-    register(&app, [&hotkey, &recap_hotkey, &bookmark_hotkey]).map_err(|e| e.to_string())?;
+    let dictate = if b.settings.dictation_enabled {
+        b.settings.dictation_hotkey.clone()
+    } else {
+        String::new()
+    };
+    register(&app, [&hotkey, &recap_hotkey, &bookmark_hotkey, &dictate])
+        .map_err(|e| e.to_string())?;
     if let Err(e) = b.configure(|s| {
         s.hotkey = hotkey;
         s.recap_hotkey = recap_hotkey;
         s.bookmark_hotkey = bookmark_hotkey
     }) {
         let s = &b.settings;
-        let _ = register(&app, [&s.hotkey, &s.recap_hotkey, &s.bookmark_hotkey]);
+        let _ = register_from_settings(&app, s);
         return Err(e.to_string());
     }
     b.hotkey_error = None;
@@ -225,12 +248,9 @@ pub fn setup(app: &mut tauri::App) -> Result<()> {
     }));
     let state = app.state::<Shared>();
     let mut b = state.lock().unwrap();
-    let s = &b.settings;
-    b.hotkey_error = register(
-        app.handle(),
-        [&s.hotkey, &s.recap_hotkey, &s.bookmark_hotkey],
-    )
-    .err()
-    .map(|e| e.to_string());
+    let err = register_from_settings(app.handle(), &b.settings)
+        .err()
+        .map(|e| e.to_string());
+    b.hotkey_error = err;
     Ok(())
 }

@@ -6,12 +6,14 @@ use notetaker_core::Mode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
     thread,
     time::{Duration, SystemTime},
 };
+
+const MAX_FAILURES: u32 = 3;
 
 #[derive(Clone, Debug)]
 pub struct WatchInboxConfig {
@@ -27,6 +29,10 @@ pub struct WatchInboxConfig {
 #[derive(Default, Serialize, Deserialize)]
 pub struct WatchInboxState {
     pub hashes: BTreeSet<String>,
+    #[serde(default)]
+    pub failed_hashes: BTreeSet<String>,
+    #[serde(default)]
+    pub failure_counts: BTreeMap<String, u32>,
 }
 /// Keep temporary bridge media outside the library, with automatic cleanup.
 pub fn staged_media(bytes: &[u8]) -> Result<tempfile::TempPath> {
@@ -137,6 +143,14 @@ fn scan(
     }
     pending.sort();
     wait(Duration::from_millis(config.stability_ms));
+    let failed_dir = config.watch_dir.join("failed");
+    let save_state = |state: &WatchInboxState| -> Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new_in(state_dir)?;
+        serde_json::to_writer(&mut tmp, state)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&manifest)?;
+        Ok(())
+    };
     let mut count = 0;
     let mut failure = None;
     for (path, before) in pending {
@@ -150,13 +164,29 @@ fn scan(
                 return Ok(());
             }
             let hash = format!("{:x}", digest.finalize());
+            if state.failed_hashes.contains(&hash) {
+                if stamp(&path)? == before {
+                    fs::create_dir_all(&failed_dir)?;
+                    let _ = archive(&path, &failed_dir);
+                }
+                return Ok(());
+            }
             if !state.hashes.contains(&hash) {
-                import(&path, config)?;
+                if let Err(err) = import(&path, config) {
+                    let attempts = state.failure_counts.entry(hash.clone()).or_insert(0);
+                    *attempts += 1;
+                    if *attempts >= MAX_FAILURES {
+                        state.failed_hashes.insert(hash);
+                        if stamp(&path)? == before && fs::create_dir_all(&failed_dir).is_ok() {
+                            let _ = archive(&path, &failed_dir);
+                        }
+                    }
+                    let _ = save_state(&state);
+                    return Err(err);
+                }
+                state.failure_counts.remove(&hash);
                 state.hashes.insert(hash);
-                let mut tmp = tempfile::NamedTempFile::new_in(state_dir)?;
-                serde_json::to_writer(&mut tmp, &state)?;
-                tmp.as_file().sync_all()?;
-                tmp.persist(&manifest)?;
+                save_state(&state)?;
                 count += 1;
             }
             if stamp(&path)? == before {
@@ -243,6 +273,35 @@ mod tests {
             fs::read_to_string(root.join("watch-inbox.json"))?
                 .contains("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn quarantines_permanent_failures_after_retry_budget() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let cfg = WatchInboxConfig {
+            watch_dir: root.into(),
+            processed_dir: None,
+            folder: None,
+            mode: Mode::Local,
+            template: None,
+            auto_summary: false,
+            stability_ms: 1,
+        };
+        let bad = root.join("broken.mp3");
+        fs::write(&bad, "corrupt-bytes")?;
+        for attempt in 1..MAX_FAILURES {
+            assert!(scan_once(&cfg, root, |_, _| anyhow::bail!("bad media")).is_err());
+            assert!(bad.exists(), "attempt {attempt} should keep file for retry");
+        }
+        assert!(scan_once(&cfg, root, |_, _| anyhow::bail!("bad media")).is_err());
+        assert!(!bad.exists());
+        assert!(root.join("failed/broken.mp3").exists());
+        // Re-dropping the same corrupt payload quarantines immediately without invoking import.
+        fs::write(root.join("broken-again.mp3"), "corrupt-bytes")?;
+        assert_eq!(scan_once(&cfg, root, |_, _| panic!("must not retry"))?, 0);
+        assert!(root.join("failed/broken-again.mp3").exists());
         Ok(())
     }
 }

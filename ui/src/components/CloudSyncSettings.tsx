@@ -41,6 +41,7 @@ export function CloudSyncSettings() {
   const [preview, show] = useState<{
     target: CloudTargetConfig;
     data: Disclosure;
+    action: "auto_upload" | "include_local" | "sync_now";
   }>();
   const [targets, setTargets] = useState<CloudTargetStatus[]>([]);
   const [connecting, setConnecting] = useState<CloudProviderKind | null>(null);
@@ -211,11 +212,22 @@ export function CloudSyncSettings() {
           <button
             className="primary"
             onClick={() => {
-              void updateTarget({ ...preview.target, auto_upload: true });
+              const current = preview;
               show(undefined);
+              if (current.action === "auto_upload") {
+                void updateTarget({ ...current.target, auto_upload: true });
+              } else if (current.action === "include_local") {
+                void updateTarget({ ...current.target, include_local: true });
+              } else {
+                void syncNow(current.target.id);
+              }
             }}
           >
-            Включить автовыгрузку
+            {preview.action === "auto_upload"
+              ? "Включить автовыгрузку"
+              : preview.action === "include_local"
+                ? "Разрешить выгрузку Local"
+                : "Выгрузить сейчас"}
           </button>
         </Modal>
       )}
@@ -340,7 +352,18 @@ export function CloudSyncSettings() {
               <button
                 type="button"
                 disabled={syncingId !== null}
-                onClick={() => void syncNow(t.id)}
+                onClick={() => {
+                  if (status.synced_files === 0 && !status.last_sync_at) {
+                    api
+                      .disclosure(t.id)
+                      .then((data) =>
+                        show({ target: t, data, action: "sync_now" }),
+                      )
+                      .catch(error);
+                  } else {
+                    void syncNow(t.id);
+                  }
+                }}
               >
                 <RefreshCw />
                 {syncingId === t.id ? "Выгружаю…" : "Выгрузить"}
@@ -374,7 +397,9 @@ export function CloudSyncSettings() {
                     e.target.checked
                       ? api
                           .disclosure(t.id)
-                          .then((data) => show({ target: t, data }))
+                          .then((data) =>
+                            show({ target: t, data, action: "auto_upload" }),
+                          )
                           .catch(error)
                       : void updateTarget({ ...t, auto_upload: false })
                   }
@@ -386,7 +411,14 @@ export function CloudSyncSettings() {
                   type="checkbox"
                   checked={t.include_local}
                   onChange={(e) =>
-                    void updateTarget({ ...t, include_local: e.target.checked })
+                    e.target.checked
+                      ? api
+                          .disclosure(t.id)
+                          .then((data) =>
+                            show({ target: t, data, action: "include_local" }),
+                          )
+                          .catch(error)
+                      : void updateTarget({ ...t, include_local: false })
                   }
                 />
                 Включая Local-встречи

@@ -87,7 +87,7 @@ impl Library {
             .iter()
             .filter(relevant)
             .filter(|m| m.meta.started_at.with_timezone(zone).date_naive() < period.end)
-            .map(|m| (m.meta.id, m.meta.mode))
+            .map(|m| ((m.meta.id, m.path.clone()), m.meta.mode))
             .collect();
         let meetings: Vec<_> = all
             .iter()
@@ -95,11 +95,14 @@ impl Library {
             .filter(|m| period.contains(m.meta.started_at, zone))
             .cloned()
             .collect();
-        let ids: BTreeSet<_> = meetings.iter().map(|m| m.meta.id).collect();
+        let keys: BTreeSet<_> = meetings
+            .iter()
+            .map(|m| (m.meta.id, m.path.clone()))
+            .collect();
         let tasks = self.list_tasks(None, None, exclude_local)?;
         let new_tasks = tasks
             .iter()
-            .filter(|t| ids.contains(&t.meeting_id))
+            .filter(|t| keys.contains(&(t.meeting_id, t.path.clone())))
             .cloned()
             .collect();
         let cutoff = period
@@ -109,16 +112,16 @@ impl Library {
             .into_iter()
             .filter(|t| {
                 !t.completed
-                    && eligible.contains_key(&t.meeting_id)
+                    && eligible.contains_key(&(t.meeting_id, t.path.clone()))
                     && t.due.is_some_and(|due| due < cutoff)
             })
             .collect();
         let mut digest = Digest {
             period,
             folder: filter.folder.clone(),
-            local_overdue: overdue_tasks
-                .iter()
-                .any(|task| eligible.get(&task.meeting_id) == Some(&Mode::Local)),
+            local_overdue: overdue_tasks.iter().any(|task| {
+                eligible.get(&(task.meeting_id, task.path.clone())) == Some(&Mode::Local)
+            }),
             meetings,
             new_tasks,
             overdue_tasks,

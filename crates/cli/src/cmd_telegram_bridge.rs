@@ -176,7 +176,7 @@ impl Bot {
                 let info = self.api("getFile", json!({"file_id":id}))?;
                 let path = info["file_path"].as_str().context("Missing file path")?;
                 temp = staged_media(&self.request(path, None)?)?;
-                ImportSource::File(temp.to_path_buf())
+                ImportSource::UntrustedFile(temp.to_path_buf())
             }
         };
         let meeting = importer.import(source, None, importer.auto_summary)?;
