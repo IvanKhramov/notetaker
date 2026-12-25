@@ -13,6 +13,7 @@ use notetaker_pipeline::{Asr, ChunkConfig, PipelineEvent, RecordingConfig, Recor
 
 #[derive(Debug)]
 struct Call {
+    wave: Vec<i16>,
     channel: Channel,
     offset: u64,
     len: usize,
@@ -48,6 +49,7 @@ impl Asr for Fake {
         if self.crashes.contains(&stats.attempts) {
             bail!("worker exited");
         }
+        let mut wave = Vec::new();
         let (len, final_pass) = match input {
             AudioInput::Pcm {
                 samples_f32_16k_mono,
@@ -56,13 +58,17 @@ impl Asr for Fake {
                 false,
             ),
             AudioInput::WavPath(path) => {
-                let wav = hound::WavReader::open(path)?;
+                let mut wav = hound::WavReader::open(path)?;
+                if wav.spec().bits_per_sample == 16 {
+                    wave = wav.samples::<i16>().collect::<Result<_, _>>()?;
+                }
                 assert_eq!(wav.spec().sample_rate, 16000);
                 assert!(matches!(wav.spec().bits_per_sample, 16 | 32));
                 (wav.duration() as usize, true)
             }
         };
         stats.calls.push(Call {
+            wave,
             channel,
             offset,
             len,
@@ -1238,4 +1244,38 @@ fn stopping_import_and_recovery_interrupts_a_worker_blocked_before_ready() {
         assert!(!meeting.path().join("audio/.work").exists());
         previous = Some(meeting);
     }
+}
+
+#[test]
+fn discard_joins_without_a_final_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let (session, stats) = start(dir.path(), config(), vec![], None);
+    let path = session.meeting().path().to_owned();
+    session.discard().unwrap();
+    assert!(stats.lock().unwrap().calls.iter().all(|c| !c.final_pass));
+    std::fs::rename(path, dir.path().join("discarded")).unwrap();
+}
+
+#[test]
+fn muted_file_source_preserves_system_samples_and_both_timelines() {
+    let dir = tempfile::tempdir().unwrap();
+    let (session, stats) = start(dir.path(), config(), vec![], None);
+    session.set_mic_muted(true);
+    assert!(session.is_mic_muted());
+    session.wait().unwrap();
+    let stats = stats.lock().unwrap();
+    let final_wave = |channel| {
+        stats
+            .calls
+            .iter()
+            .find(|c| c.final_pass && c.channel == channel)
+            .unwrap()
+    };
+    let mic = final_wave(Channel::Mic);
+    let system = final_wave(Channel::System);
+    assert_eq!(mic.len, 6400);
+    assert_eq!(system.len, mic.len);
+    // Allow the first frame to precede the mute request.
+    assert!(mic.wave[1600..].iter().all(|&s| s == 0));
+    assert!(system.wave[1600..2560].iter().any(|&s| s != 0));
 }

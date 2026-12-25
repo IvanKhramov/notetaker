@@ -4,11 +4,17 @@ use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 use notetaker_core::{Library, Mode, Vocabulary};
 use notetaker_llm::{Cancellation, Config, Template, create_provider, enhance_meeting_if_unedited};
-use notetaker_pipeline::{AsrConfig, PipelineEvent, RecordingConfig, RecordingSession};
+use notetaker_pipeline::{
+    AsrConfig, ImportOptions, ImportProgress, ImportSource, PipelineEvent, RecordingConfig,
+    StopHandle, import_batch,
+};
 
 #[derive(ClapArgs)]
 pub struct Args {
-    pub file: PathBuf,
+    #[arg(value_name = "FILES", required_unless_present = "url")]
+    pub files: Vec<PathBuf>,
+    #[arg(long, value_name = "URL")]
+    pub url: Vec<String>,
     #[arg(long)]
     pub library: Option<PathBuf>,
     #[arg(long, value_parser = ["auto", "gigaam-v3", "parakeet-v3"])]
@@ -40,12 +46,18 @@ pub fn run(args: Args) -> Result<()> {
         Some("local") => Mode::Local,
         _ => settings.mode,
     };
-    let session = RecordingSession::import(
-        library.clone(),
-        &args.file,
+    let sources: Vec<_> = args
+        .files
+        .into_iter()
+        .map(ImportSource::File)
+        .chain(args.url.into_iter().map(ImportSource::Url))
+        .collect();
+    let options = ImportOptions {
+        library: library.clone(),
         mode,
         asr,
-        RecordingConfig {
+        download: Default::default(),
+        recording: RecordingConfig {
             folder: args.folder,
             mode_override: args.mode.as_ref().map(|_| mode),
             diarization: notetaker_pipeline::DiarizationConfig {
@@ -61,58 +73,81 @@ pub fn run(args: Args) -> Result<()> {
                 .map(|days| Duration::from_secs(u64::from(days) * 86400)),
             ..RecordingConfig::default()
         },
-    )?;
-    let stop = session.stop_handle();
+    };
+    let stop = StopHandle::default();
+    let interrupt = stop.clone();
     let cancel = Cancellation::default();
     let signal = cancel.clone();
     ctrlc::set_handler(move || {
         signal.cancel();
-        stop.stop();
+        interrupt.stop();
     })
     .context("install Ctrl+C handler")?;
-    eprintln!("Импорт: {}", session.meeting().path().display());
-    for event in session.events() {
+    let total_items = sources.len();
+    let results = import_batch(&options, sources, &stop, |index, event| {
+        let item = index + 1;
         match event {
-            PipelineEvent::FinalPassProgress { completed, total } => {
-                eprintln!("Импорт: {}%", completed * 100 / total.max(1))
+            ImportProgress::Downloaded(bytes) => {
+                eprintln!("[{item}/{total_items}] Загружено {bytes} байт")
             }
-            PipelineEvent::Warning(message) => eprintln!("Предупреждение: {message}"),
-            PipelineEvent::Error(error) => eprintln!("Ошибка: {error}"),
-            PipelineEvent::Finished { .. } => break,
+            ImportProgress::Pipeline(PipelineEvent::FinalPassProgress { completed, total }) => {
+                eprintln!(
+                    "[{item}/{total_items}] Импорт: {}%",
+                    completed * 100 / (*total).max(1)
+                )
+            }
+            ImportProgress::Pipeline(PipelineEvent::Warning(message)) => {
+                eprintln!("[{item}/{total_items}] {message}")
+            }
             _ => {}
         }
-    }
-    let meeting = session.wait()?;
-    library.reindex_incremental()?;
-    println!("{}", meeting.path().display());
-    if settings.auto_summary && !args.no_summary && !cancel.is_cancelled() {
-        let summary = (|| -> Result<()> {
-            let meta = meeting.read_meta()?;
-            let mode = meta.mode;
-            let template_id = meta.template.as_deref().unwrap_or("general");
-            let template = Template::load(library.root(), template_id)?;
-            let config = Config::load()?;
-            let provider = create_provider(
-                config.select_scenario(mode, notetaker_llm::Scenario::Summary, None)?,
-                mode,
-                cancel,
-            )?;
-            let result = enhance_meeting_if_unedited(
-                &meeting,
-                template_id,
-                &template,
-                provider.as_ref(),
-                &mut |_| {},
-            )?;
-            for warning in result.warnings {
-                eprintln!("{warning}");
+    });
+    let mut failed = 0;
+    for (index, result) in results.into_iter().enumerate() {
+        let meeting = match result {
+            Ok(meeting) => meeting,
+            Err(error) => {
+                failed += 1;
+                eprintln!("[{}/{total_items}] Ошибка: {error:#}", index + 1);
+                continue;
             }
-            Ok(())
-        })();
-        if let Err(error) = summary {
-            eprintln!("Запись импортирована, конспект не создан: {error:#}");
+        };
+        println!("{}", meeting.path().display());
+        if settings.auto_summary && !args.no_summary && !cancel.is_cancelled() {
+            let summary = (|| -> Result<()> {
+                let meta = meeting.read_meta()?;
+                let mode = meta.mode;
+                let template_id = meta.template.as_deref().unwrap_or("general");
+                let template = Template::load(library.root(), template_id)?;
+                let config = Config::load()?;
+                let provider = create_provider(
+                    config.select_scenario(mode, notetaker_llm::Scenario::Summary, None)?,
+                    mode,
+                    cancel.clone(),
+                )?;
+                let result = enhance_meeting_if_unedited(
+                    &meeting,
+                    template_id,
+                    &template,
+                    provider.as_ref(),
+                    &mut |_| {},
+                )?;
+                for warning in result.warnings {
+                    eprintln!("{warning}");
+                }
+                Ok(())
+            })();
+            if let Err(error) = summary {
+                eprintln!("Запись импортирована, конспект не создан: {error:#}");
+            }
         }
     }
+    library.reindex_incremental()?;
+    anyhow::ensure!(!cancel.is_cancelled(), "Импорт отменён");
+    anyhow::ensure!(
+        failed == 0,
+        "Не удалось импортировать {failed} из {total_items}"
+    );
     Ok(())
 }
 
@@ -127,6 +162,20 @@ mod tests {
     }
     #[test]
     fn accepts_file_without_required_flags_and_validates_model() {
+        assert!(Cli::try_parse_from(["import"]).is_err());
+        assert!(Cli::try_parse_from(["import", "--url", "https://example.org/a"]).is_ok());
+        let args = Cli::try_parse_from([
+            "import",
+            "one.wav",
+            "two.wav",
+            "--url",
+            "https://example.org/a",
+            "--url",
+            "https://example.org/b",
+        ])
+        .unwrap()
+        .args;
+        assert_eq!((args.files.len(), args.url.len()), (2, 2));
         assert!(Cli::try_parse_from(["import", "Встреча.mp4"]).is_ok());
         assert!(
             Cli::try_parse_from([

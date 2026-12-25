@@ -167,6 +167,8 @@ pub struct RecordingStateDto {
     pub meeting_id: Option<Uuid>,
     pub meeting_title: Option<String>,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub mic_muted: bool,
     pub mic_level: f32,
     pub system_level: f32,
     pub channel_warnings: Vec<String>,

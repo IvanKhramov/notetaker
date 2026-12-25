@@ -13,6 +13,8 @@ mod audio;
 mod decode;
 mod echo;
 mod import;
+pub mod url_import;
+pub use url_import::{DownloadOptions, ImportOptions, ImportProgress, ImportSource, import_batch};
 mod prosody;
 pub use prosody::{
     ProsodyStage, has_prosody_audio, recompute_prosody, recompute_prosody_cancellable,
@@ -25,4 +27,6 @@ mod session;
 pub use asr::{Asr, AsrConfig, WorkerAsr};
 pub use asr_calibration::AsrCalibration;
 pub use audio::ChunkConfig;
-pub use session::{PauseHandle, PipelineEvent, RecordingConfig, RecordingSession, StopHandle};
+pub use session::{
+    MicMuteHandle, PauseHandle, PipelineEvent, RecordingConfig, RecordingSession, StopHandle,
+};

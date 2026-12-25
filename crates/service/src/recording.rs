@@ -269,6 +269,7 @@ impl NotetakerService {
             state.milestones.push(Milestone::Ready);
         }
         state.phase = RecordingPhase::Idle;
+        state.mic_muted = false;
         state.eta_secs = None;
         state
     }
@@ -279,6 +280,73 @@ impl NotetakerService {
             .as_mut()
             .filter(|r| r.state.phase != RecordingPhase::Finalizing)
             .context("Нет активной записи")
+    }
+
+    pub fn set_mic_muted(&mut self, muted: bool) -> Result<bool> {
+        let active = self.live()?;
+        active.session.set_mic_muted(muted);
+        active.state.mic_muted = active.session.is_mic_muted();
+        Ok(active.state.mic_muted)
+    }
+
+    pub fn discard_recording(&mut self) -> Result<Option<TrashReceipt>> {
+        if self.recording.is_none() {
+            return Ok(None);
+        }
+        let id = self.live()?.id();
+        self.recording
+            .take()
+            .expect("live recording")
+            .session
+            .discard()?;
+        self.trash_meeting(id).map(Some)
+    }
+
+    /// Synchronous so the exclusive service borrow covers the entire recovery.
+    pub fn recover_meeting_audio(&mut self, id: Uuid) -> Result<()> {
+        ensure!(self.recording.is_none(), "Запись уже идёт");
+        let mut config = AsrConfig::new(&self.settings.model)?;
+        config.provider = self.settings.asr_acceleration;
+        config.num_threads = self.settings.asr_threads;
+        config.vocabulary = notetaker_core::Vocabulary::load(self.library.root())?;
+        self.recover_with_asr(id, notetaker_pipeline::WorkerAsr::new(config))
+    }
+
+    fn recover_with_asr(&mut self, id: Uuid, asr: impl notetaker_pipeline::Asr) -> Result<()> {
+        ensure!(self.recording.is_none(), "Запись уже идёт");
+        let mut matches = self
+            .library
+            .list_meetings_with_meta()?
+            .into_iter()
+            .filter(|(_, meta)| meta.id == id);
+        let (meeting, meta) = matches.next().context("Встреча не найдена")?;
+        ensure!(
+            matches.next().is_none(),
+            "В библиотеке несколько встреч с одним идентификатором"
+        );
+        meeting.validate_source_paths()?;
+        let folder = meta
+            .folder
+            .as_ref()
+            .and_then(|name| self.library.load_folders().ok()?.value.get(name).cloned());
+        let config = notetaker_pipeline::RecordingConfig {
+            diarization: notetaker_pipeline::DiarizationConfig {
+                enabled: self.settings.diarize,
+                speakers: folder
+                    .and_then(|f| f.speaker_hint)
+                    .or(self.settings.speakers),
+                voice_library: self.settings.voice_library,
+                automatic_voice_names: self.settings.automatic_voice_names,
+            },
+            retention: self
+                .settings
+                .retention_days
+                .map(|days| Duration::from_secs(u64::from(days) * 86400)),
+            ..Default::default()
+        };
+        RecordingSession::retranscribe_with_asr(meeting, asr, config)?.wait()?;
+        self.library.reindex_incremental()?;
+        Ok(())
     }
 
     pub fn pause_recording(&mut self) -> Result<()> {
@@ -341,10 +409,11 @@ impl RecordingHandle {
     }
 
     fn refresh(&mut self) -> bool {
+        self.state.mic_muted = self.session.is_mic_muted();
         loop {
             match self.session.events().try_recv() {
                 Ok(PipelineEvent::Levels { mic, system }) => {
-                    self.state.mic_level = mic;
+                    self.state.mic_level = if self.state.mic_muted { 0. } else { mic };
                     self.state.system_level = system;
                 }
                 Ok(PipelineEvent::CaptureIssue(issue)) => {
@@ -401,5 +470,115 @@ impl RecordingHandle {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notetaker_asr_proto::{AudioInput, Segment};
+    use notetaker_capture::{AudioSource, CaptureMessage, TrackWriter};
+    use notetaker_pipeline::{Asr, RecordingConfig};
+
+    struct Fake;
+    impl Asr for Fake {
+        fn start(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn transcribe(&mut self, _: AudioInput, _: Input, _: u64) -> Result<Vec<Segment>> {
+            Ok(vec![Segment {
+                start_ms: 0,
+                end_ms: 100,
+                text: "restored".into(),
+                lang: None,
+            }])
+        }
+    }
+
+    #[test]
+    fn recovery_keeps_the_original_meeting_and_user_content() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = crate::Library::open(root.path())?;
+        let mut service = NotetakerService::new(library.clone(), Default::default());
+        let mut meta = MeetingMeta::new("Исходная встреча", Utc::now());
+        meta.ended_at = Some(meta.started_at + chrono::TimeDelta::seconds(1));
+        let meeting = library.create_meeting(meta.clone())?;
+        meeting.write_notes("Мои заметки")?;
+        let attachment = meeting.path().join("attachments/test.txt");
+        std::fs::create_dir_all(attachment.parent().unwrap())?;
+        std::fs::write(&attachment, "file")?;
+        let mut track = TrackWriter::create(meeting.system_audio_path())?;
+        track.write_samples(&[0.25; 16000])?;
+        track.finish()?;
+        meeting.update_transcript(|t| {
+            t.segments.push(notetaker_core::Segment {
+                id: Uuid::now_v7(),
+                channel: Channel::System,
+                start_ms: 120,
+                end_ms: 250,
+                speaker: notetaker_core::SpeakerId("user".into()),
+                text: "edited".into(),
+                edited: true,
+                source: notetaker_core::Source::Final,
+                lang: None,
+            })
+        })?;
+        service.recover_with_asr(meta.id, Fake)?;
+        assert_eq!(library.list_meetings_with_meta()?.len(), 1);
+        assert_eq!(meeting.read_meta()?.id, meta.id);
+        assert_eq!(meeting.read_meta()?.title, meta.title);
+        assert_eq!(meeting.read_notes()?, "Мои заметки");
+        assert_eq!(std::fs::read_to_string(attachment)?, "file");
+        let t = meeting.read_transcript()?;
+        assert_eq!(
+            t.segments
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>(),
+            ["restored", "edited"]
+        );
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct Quiet(Option<std::sync::mpsc::SyncSender<CaptureMessage>>);
+    impl AudioSource for Quiet {
+        fn start(&mut self, sender: std::sync::mpsc::SyncSender<CaptureMessage>) -> Result<()> {
+            self.0 = Some(sender);
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<()> {
+            self.0 = None;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn discard_moves_a_paused_recording_to_trash() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = crate::Library::open(root.path())?;
+        let mut service = NotetakerService::new(library.clone(), Default::default());
+        let meta = MeetingMeta::new("Draft", Utc::now());
+        let id = meta.id;
+        let session = RecordingSession::start_with_asr(
+            library,
+            meta,
+            [Box::<Quiet>::default(), Box::<Quiet>::default()],
+            Fake,
+            RecordingConfig::default(),
+        )?;
+        let path = session.meeting().path().to_owned();
+        service.attach_recording(session)?;
+        assert!(service.set_mic_muted(true)?);
+        assert!(service.recording_status().mic_muted);
+        service.pause_recording()?;
+        assert!(service.recover_meeting_audio(id).is_err());
+        let receipt = service.discard_recording()?.unwrap();
+        assert_eq!(receipt.meeting_id, id);
+        assert!(receipt.trash_path.is_dir());
+        assert!(!path.exists());
+        assert!(!service.recording_status().mic_muted);
+        assert!(service.discard_recording()?.is_none());
+        Ok(())
     }
 }
