@@ -797,7 +797,12 @@ async fn cloud_connect_browser(
         let mut target = target_id
             .as_deref()
             .and_then(|id| cfg.find_target(id).cloned())
-            .unwrap_or_else(|| CloudTargetConfig::new(provider, label.clone()));
+            .unwrap_or_else(|| {
+                let mut created = CloudTargetConfig::new(provider, label.clone());
+                // Require explicit disclosure preview confirmation (#150) before auto-uploading.
+                created.auto_upload = false;
+                created
+            });
         if let Some(label) = label.filter(|s| !s.trim().is_empty()) {
             target.label = label;
         }
