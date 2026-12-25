@@ -1,3 +1,4 @@
+import type { Desktop, Check } from "./desktop";
 import type {
   AnalysisPresetInfo,
   AnalysisRecord,
@@ -47,7 +48,8 @@ export interface CloudAuthCodeEvent {
   expires_in: number;
 }
 
-export interface Bridge {
+export interface Bridge extends Desktop {
+  pickImportFiles?: () => Promise<string[]>;
   demo: boolean;
   live?: (id: string) => Promise<Meeting["segments"]>;
   rehearse?: (update: (levels: number[]) => void) => Promise<boolean[]>;
@@ -55,7 +57,7 @@ export interface Bridge {
   calendar?: () => Promise<Library["calendar"]>;
   diagnostics?: () => Promise<{
     privacy: string[];
-    ready: [string, boolean][];
+    ready: Check[];
   }>;
   example?: () => Promise<Meeting>;
   processing?: () => Promise<Partial<Meeting>>;
@@ -91,8 +93,14 @@ export interface Bridge {
     meetings: Meeting[],
     scope?: { id?: string; folder?: string },
   ): Promise<string>;
-  chatHistory?: (scope?: { id?: string; folder?: string }) => Promise<ChatMessage[]>;
-  clearChatHistory?: (scope?: { id?: string; folder?: string }) => Promise<void>;
+  chatHistory?: (scope?: {
+    id?: string;
+    folder?: string;
+  }) => Promise<ChatMessage[]>;
+  clearChatHistory?: (scope?: {
+    id?: string;
+    folder?: string;
+  }) => Promise<void>;
   llmScenarios?: () => Promise<LlmScenarios>;
   saveLlmScenarios?: (scenarios: LlmScenarios) => Promise<void>;
   analysisPresets?: () => Promise<AnalysisPresetInfo[]>;

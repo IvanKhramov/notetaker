@@ -160,6 +160,7 @@ export function LibraryView() {
     recording,
     calendarBusy,
     refreshCalendar,
+    importRecording,
     ignoreCalendarEvent,
   } = useWorkspace();
   const searching = page === "Поиск";
@@ -274,6 +275,7 @@ export function LibraryView() {
     <section className="column">
       <div className="line">
         <h1 className="grow">{folder || "Встречи"}</h1>
+        <button onClick={importRecording}>Импортировать запись…</button>
         <button
           className="outline"
           onClick={() => create(undefined, "", false)}

@@ -1103,3 +1103,55 @@ pre {
   background: var(--bg, #fff);
   user-select: all;
 }
+.drop-zone {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: var(--mint);
+  border: 4px dashed var(--green);
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  font-size: 1.5rem;
+}
+fieldset.column,
+fieldset.settings-lock {
+  min-width: 0;
+  border: none;
+  padding: 0;
+  margin: 0;
+}
+.indicator {
+  padding: 4px;
+  font-size: 12px;
+  align-content: center;
+  overflow: auto;
+}
+.indicator button {
+  padding: 3px;
+  font-size: 12px;
+}
+dialog .item,
+.column code {
+  overflow-wrap: anywhere;
+}
+dialog textarea {
+  min-height: 5rem;
+  width: 100%;
+}
+.indicator.line {
+  gap: 5px;
+  justify-content: center;
+}
+.indicator meter {
+  width: 60px;
+  display: block;
+}
+.indicator button {
+  min-width: 26px;
+  min-height: 26px;
+}
+.actions .menu {
+  max-height: 55dvh;
+  overflow: auto;
+}

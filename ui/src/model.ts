@@ -11,6 +11,7 @@ export type Page =
 export type Segment = {
   id: string;
   seconds: number;
+  speakerId?: string;
   speaker: string;
   text: string;
 };
@@ -47,6 +48,12 @@ export type Appointment = {
   url?: string;
 };
 export type Preferences = {
+  detectCalls?: boolean;
+  autoRecordApps?: string[];
+  vocabularyPresets?: string[];
+  enableItn?: boolean;
+  dictationEnabled?: boolean;
+  dictationHotkey?: string;
   name: string;
   provider: string;
   calendar: boolean;
@@ -84,7 +91,7 @@ export type Library = {
   sources?: string[];
   hybrid?: boolean;
   privacy?: string[];
-  ready?: [string, boolean][];
+  ready?: import("./api/desktop").Check[];
   meetings: Meeting[];
   folders: string[];
   calendar: Appointment[];
@@ -102,6 +109,7 @@ export type Recording = {
   elapsed: number;
   warning?: string;
   finalizing?: boolean;
+  mic_muted?: boolean;
   paused: boolean;
   mic: number;
   system: number;

@@ -1,3 +1,5 @@
+import { Modal } from "./Common";
+import type { Disclosure } from "../api/desktop";
 import { useEffect, useState } from "react";
 import { Cloud, Copy, ExternalLink, RefreshCw, Trash2 } from "lucide-react";
 import type { CloudAuthCodeEvent } from "../api/bridge";
@@ -36,6 +38,10 @@ const providerTitle = (kind: CloudProviderKind) =>
 
 export function CloudSyncSettings() {
   const { api, copy, notify, error } = useWorkspace();
+  const [preview, show] = useState<{
+    target: CloudTargetConfig;
+    data: Disclosure;
+  }>();
   const [targets, setTargets] = useState<CloudTargetStatus[]>([]);
   const [connecting, setConnecting] = useState<CloudProviderKind | null>(null);
   const [authCode, setAuthCode] = useState<CloudAuthCodeEvent | null>(null);
@@ -62,12 +68,21 @@ export function CloudSyncSettings() {
     setConnecting(provider);
     setAuthCode(null);
     try {
-      const added = await api.cloudConnect({
+      let added = await api.cloudConnect({
         provider,
         clientId: customClientId.trim() || undefined,
         clientSecret: customClientSecret.trim() || undefined,
         onCode: (payload) => setAuthCode(payload),
       });
+      if (
+        added.target.auto_upload &&
+        api.cloudSaveTarget &&
+        !targets.some((t) => t.target.id === added.target.id)
+      )
+        added = await api.cloudSaveTarget({
+          ...added.target,
+          auto_upload: false,
+        });
       setTargets((old) => [
         ...old.filter((t) => t.target.id !== added.target.id),
         added,
@@ -103,6 +118,7 @@ export function CloudSyncSettings() {
         );
       }
     } catch (e) {
+      setTargets(targets);
       error(e);
     }
   }
@@ -172,6 +188,37 @@ export function CloudSyncSettings() {
 
   return (
     <article className="panel detail cloud-section">
+      {preview && (
+        <Modal
+          title={"Проверка выгрузки · " + preview.data.target_label}
+          close={() => show(undefined)}
+        >
+          <p>
+            Встречи · {preview.data.total_meetings} · Файлы ·{" "}
+            {preview.data.total_files} · {preview.data.total_bytes} Б
+          </p>
+          <p>
+            Local · включено {preview.data.local_included}, пропущено{" "}
+            {preview.data.local_skipped}
+          </p>
+          {preview.data.categories.map((c) => (
+            <div className="item" key={c.key}>
+              {c.label} · {c.files} файлов · {c.bytes} Б
+            </div>
+          ))}
+          <p>{preview.data.sample_titles.join(" · ")}</p>
+          <button onClick={() => show(undefined)}>Отмена</button>
+          <button
+            className="primary"
+            onClick={() => {
+              void updateTarget({ ...preview.target, auto_upload: true });
+              show(undefined);
+            }}
+          >
+            Включить автовыгрузку
+          </button>
+        </Modal>
+      )}
       <div className="line wrap">
         <Cloud />
         <h3 className="grow">Автовыгрузка на облачный диск</h3>
@@ -213,10 +260,7 @@ export function CloudSyncSettings() {
             ? "Ожидаю вход в браузере…"
             : "Подключить Google Drive"}
         </button>
-        <button
-          type="button"
-          onClick={() => setShowAdvanced((v) => !v)}
-        >
+        <button type="button" onClick={() => setShowAdvanced((v) => !v)}>
           {showAdvanced ? "Скрыть доп. настройки" : "Дополнительно"}
         </button>
         {connecting && (
@@ -327,7 +371,12 @@ export function CloudSyncSettings() {
                   type="checkbox"
                   checked={t.auto_upload}
                   onChange={(e) =>
-                    void updateTarget({ ...t, auto_upload: e.target.checked })
+                    e.target.checked
+                      ? api
+                          .disclosure(t.id)
+                          .then((data) => show({ target: t, data }))
+                          .catch(error)
+                      : void updateTarget({ ...t, auto_upload: false })
                   }
                 />
                 Выгружать автоматически

@@ -2,7 +2,8 @@ import { diffArrays } from "diff";
 import { useMemo, useState } from "react";
 import { useWorkspace } from "../context";
 import type { Meeting } from "../model";
-import { Choices, Modal, Prose } from "./Common";
+import { TemplateSelect } from "./Preflight";
+import { Modal, Prose } from "./Common";
 
 type Hunk = { same?: string[]; ours: string[]; theirs: string[] };
 export function hunks(a: string, b: string) {
@@ -81,16 +82,20 @@ export function Template({
   close: () => void;
   apply: (s: string) => void;
 }) {
-  const { api, error } = useWorkspace();
-  const [template, setTemplate] = useState("Кратко");
+  const { api, error, templates } = useWorkspace();
+  const [template, setTemplate] = useState(
+    templates.find((t) => t.id === "brief")?.id ??
+      templates[1]?.id ??
+      templates[0]?.id ??
+      "",
+  );
   const [candidate, set] = useState<string>();
   const [busy, setBusy] = useState(false);
   return (
     <Modal title="Сменить шаблон" close={close}>
       <div className="line">
-        <Choices
+        <TemplateSelect
           label="Шаблон конспекта"
-          options={["Кратко", "Протокол", "План действий"]}
           value={template}
           change={(s) => {
             setTemplate(s);

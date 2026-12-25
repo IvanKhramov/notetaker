@@ -1,5 +1,7 @@
+import { Guard, DesktopSettings, Feeds, Vocabulary } from "./DesktopSettings";
 import { useState, useEffect, useRef } from "react";
-import { Check, Circle, Volume2, X } from "lucide-react";
+import { Readiness } from "./Readiness";
+import { Volume2, X } from "lucide-react";
 import type { AppInfo } from "../api/bridge";
 import { useWorkspace } from "../context";
 import { providers, type LlmScenarios } from "../model";
@@ -21,7 +23,7 @@ export function Settings({
   onCheckUpdates?: () => void;
   onToggleAutostart?: (enabled: boolean) => void;
 }) {
-  const { api, library, settings, setRetentionDays, notify, error } =
+  const { api, library, settings, policy, setRetentionDays, notify, error } =
     useWorkspace();
   const p = library.preferences;
   const [group, set] = useState("Основные");
@@ -87,13 +89,23 @@ export function Settings({
         <small role="status">{saved}</small>
       </div>
       <div className="line wrap">
-        {["Основные", "Подключения", "Хранилище и приватность"].map((g) => (
+        {[
+          "Основные",
+          "Подключения",
+          "Хранилище и приватность",
+          "Словарь",
+          "Запись и MCP",
+        ].map((g) => (
           <button key={g} onClick={() => set(g)} aria-pressed={g === group}>
             {g}
           </button>
         ))}
       </div>
-      {group === "Основные" ? (
+      {group === "Словарь" ? (
+        <Vocabulary />
+      ) : group === "Запись и MCP" ? (
+        <DesktopSettings />
+      ) : group === "Основные" ? (
         <>
           <label className="item">
             Ваше имя
@@ -117,13 +129,18 @@ export function Settings({
               Быстрый старт
             </button>
             {onCheckUpdates && (
-              <button
-                className="item"
-                disabled={checkingUpdates}
-                onClick={onCheckUpdates}
+              <Guard
+                fields={["check_updates"]}
+                locked={policy?.disable_auto_updates}
               >
-                {checkingUpdates ? "Проверяю…" : "Проверить обновления"}
-              </button>
+                <button
+                  className="item"
+                  disabled={checkingUpdates}
+                  onClick={onCheckUpdates}
+                >
+                  {checkingUpdates ? "Проверяю…" : "Проверить обновления"}
+                </button>
+              </Guard>
             )}
             {api.openLogs && (
               <button
@@ -148,6 +165,7 @@ export function Settings({
             />
             Календарь
           </label>
+          <Feeds />
           <div className="calendar-ignore">
             <div className="line">
               <strong>Не записывать из календаря</strong>
@@ -190,96 +208,105 @@ export function Settings({
               </div>
             )}
           </div>
-          <div className="item wrap">
-            <span>Провайдер AI</span>
-            <Choices
-              label="Провайдер AI"
-              options={library.providers ?? providers}
-              value={view}
-              change={browse}
-            />
-            <button
-              className="primary"
-              disabled={view === p.provider}
-              onClick={() => settings({ provider: view })}
-            >
-              Активировать
-            </button>
-          </div>
-          <p>Активен · {p.provider}</p>
-          {view !== p.provider && (
-            <p className="muted">Просмотр настроек не меняет провайдера.</p>
-          )}
-          <article className="panel detail">
-            <h3>Модели по сценариям</h3>
-            <p className="muted">
-              Можно назначить отдельную нейросеть для глубокого анализа встреч и
-              вопросов из чата.
-            </p>
-            {(
-              [
-                ["summary", "Конспект"],
-                ["chat", "Чат и вопросы"],
-                ["analysis", "Анализ (другая нейронка)"],
-              ] as const
-            ).map(([key, label]) => (
-              <div key={key} className="item wrap">
-                <span className="grow">{label}</span>
-                <select
-                  aria-label={`Провайдер для сценария «${label}»`}
-                  value={scenarios[key].provider}
-                  onChange={(e) =>
-                    updateScenario(key, { provider: e.target.value })
-                  }
-                >
-                  <option value="">По умолчанию</option>
-                  {availableProviders.map((prov) => (
-                    <option key={prov} value={prov}>
-                      {prov}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  aria-label={`Модель для сценария «${label}»`}
-                  placeholder="Модель (опционально)"
-                  value={scenarios[key].model}
-                  onChange={(e) =>
-                    updateScenario(key, { model: e.target.value })
-                  }
-                />
-              </div>
-            ))}
-          </article>
-          <CloudSyncSettings />
+          <Guard
+            fields={["mode", "llm_provider", "llm_url"]}
+            locked={policy?.force_local_mode}
+          >
+            <div className="item wrap">
+              <span>Провайдер AI</span>
+              <Choices
+                label="Провайдер AI"
+                options={library.providers ?? providers}
+                value={view}
+                change={browse}
+              />
+              <button
+                className="primary"
+                disabled={view === p.provider}
+                onClick={() => settings({ provider: view })}
+              >
+                Активировать
+              </button>
+            </div>
+            <p>Активен · {p.provider}</p>
+            {view !== p.provider && (
+              <p className="muted">Просмотр настроек не меняет провайдера.</p>
+            )}
+            <article className="panel detail">
+              <h3>Модели по сценариям</h3>
+              <p className="muted">
+                Можно назначить отдельную нейросеть для глубокого анализа встреч
+                и вопросов из чата.
+              </p>
+              {(
+                [
+                  ["summary", "Конспект"],
+                  ["chat", "Чат и вопросы"],
+                  ["analysis", "Анализ (другая нейронка)"],
+                ] as const
+              ).map(([key, label]) => (
+                <div key={key} className="item wrap">
+                  <span className="grow">{label}</span>
+                  <select
+                    aria-label={`Провайдер для сценария «${label}»`}
+                    value={scenarios[key].provider}
+                    onChange={(e) =>
+                      updateScenario(key, { provider: e.target.value })
+                    }
+                  >
+                    <option value="">По умолчанию</option>
+                    {availableProviders.map((prov) => (
+                      <option key={prov} value={prov}>
+                        {prov}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    aria-label={`Модель для сценария «${label}»`}
+                    placeholder="Модель (опционально)"
+                    value={scenarios[key].model}
+                    onChange={(e) =>
+                      updateScenario(key, { model: e.target.value })
+                    }
+                  />
+                </div>
+              ))}
+            </article>
+          </Guard>
+          <Guard fields={["cloud_sync"]} locked={policy?.disable_cloud_sync}>
+            <CloudSyncSettings />
+          </Guard>
         </>
       ) : (
         <>
-          <div className="item wrap">
-            <span className="grow">Хранение аудиозаписей</span>
-            <select
-              aria-label="Хранение аудиозаписей"
-              value={
-                p.retentionDays === null
-                  ? "forever"
-                  : String(p.retentionDays ?? 7)
-              }
-              onChange={(e) => {
-                const v = e.target.value;
-                setRetentionDays(v === "forever" ? null : Number(v));
-              }}
-            >
-              <option value="0">Сразу удалять после обработки</option>
-              <option value="7">7 дней</option>
-              <option value="30">30 дней</option>
-              {typeof p.retentionDays === "number" &&
-                ![0, 7, 30].includes(p.retentionDays) && (
-                  <option value={String(p.retentionDays)}>
-                    {p.retentionDays} дн.
-                  </option>
-                )}
-              <option value="forever">Хранить всегда</option>
-            </select>
-          </div>
+          <Guard fields={["retention_days"]}>
+            <div className="item wrap">
+              <span className="grow">Хранение аудиозаписей</span>
+              <select
+                aria-label="Хранение аудиозаписей"
+                value={
+                  p.retentionDays === null
+                    ? "forever"
+                    : String(p.retentionDays ?? 7)
+                }
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setRetentionDays(v === "forever" ? null : Number(v));
+                }}
+              >
+                <option value="0">Сразу удалять после обработки</option>
+                <option value="7">7 дней</option>
+                <option value="30">30 дней</option>
+                {typeof p.retentionDays === "number" &&
+                  ![0, 7, 30].includes(p.retentionDays) && (
+                    <option value={String(p.retentionDays)}>
+                      {p.retentionDays} дн.
+                    </option>
+                  )}
+                <option value="forever">Хранить всегда</option>
+              </select>
+            </div>
+          </Guard>
           <p className="muted">
             Оригиналы заметок и конспектов хранятся в библиотеке в формате
             Markdown.
@@ -371,11 +398,6 @@ export function Onboarding({ close }: { close: () => void }) {
     tone.start();
     tone.stop(ctx.currentTime + 0.6);
   }
-  const ready = library.ready ?? [
-    ["Запись", true],
-    ["AI-конспект", false],
-    ["Календарь", library.preferences.calendar],
-  ];
   return (
     <Modal title="Быстрый старт" close={close}>
       <p>
@@ -406,13 +428,7 @@ export function Onboarding({ close }: { close: () => void }) {
           onChange={(e) => settings({ name: e.target.value })}
         />
       </label>
-      {ready.map(([label, ok]) => (
-        <div className="item" key={String(label)}>
-          {ok ? <Check className="green" /> : <Circle />}
-          {label}
-          <small>{ok ? "Готово" : "Подготовка"}</small>
-        </div>
-      ))}
+      <Readiness />
       <div className="line wrap">
         <button className="primary" onClick={close}>
           Начать

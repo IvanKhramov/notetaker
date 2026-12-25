@@ -1,3 +1,6 @@
+import { Calls } from "./components/Calls";
+import { DropZone, ImportModal } from "./components/ImportModal";
+import type { Template, Policy } from "./api/desktop";
 import { useState, useEffect, useRef, useMemo } from "react";
 import { ArrowLeft, ArrowRight, PanelLeft, X } from "lucide-react";
 import {
@@ -101,8 +104,39 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     mic: library.microphones[0],
     app: api.demo ? "Толк" : "Система",
     folder: library.folders[0] ?? "",
-    template: "Обычный",
+    template: "",
   });
+  const [templates, setTemplates] = useState<Template[]>([]);
+  const [policy, setPolicy] = useState<Policy>();
+  const [paths, importPaths] = useState<string[]>();
+  const [diagnosticVersion, recheck] = useState(0);
+  useEffect(() => {
+    api
+      .templates()
+      .then((list) => {
+        setTemplates(list);
+        configure((old) => ({
+          ...old,
+          template:
+            list.find((t) => t.id === "general")?.id ?? list[0]?.id ?? "",
+        }));
+      })
+      .catch(error);
+    api.policy().then(setPolicy).catch(error);
+  }, [api]);
+  useEffect(() => {
+    configure((old) => ({
+      ...old,
+      folder: folder || initial.folders[0] || "",
+    }));
+  }, [folder, initial]);
+  async function saveCalls(detectCalls: boolean, autoRecordApps: string[]) {
+    await api.saveCalls(detectCalls, autoRecordApps);
+    set((old) => ({
+      ...old,
+      preferences: { ...old.preferences, detectCalls, autoRecordApps },
+    }));
+  }
   const [history, chat] = useState<Record<string, ChatMessage[]>>({});
   const [analyzeChatOpen, setAnalyzeChatOpen] = useState(false);
   const input = useRef<HTMLInputElement>(null);
@@ -270,7 +304,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     };
   }, [api]);
   useEffect(() => {
-    if (!api.checkUpdates) return;
+    if (!api.checkUpdates || !policy || policy.disable_auto_updates) return;
     let cancelled = false;
     api
       .checkUpdates()
@@ -281,7 +315,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     return () => {
       cancelled = true;
     };
-  }, [api]);
+  }, [api, policy]);
   function checkUpdatesNow() {
     if (!api.checkUpdates || checkingUpdates) return;
     setCheckingUpdates(true);
@@ -330,18 +364,32 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
       .then(({ privacy, ready }) => {
         if (!cancelled) set((old) => ({ ...old, privacy, ready }));
       })
-      .catch(() => undefined);
+      .catch((e) => {
+        if (!cancelled)
+          set((old) => ({
+            ...old,
+            ready: [
+              {
+                label: "Диагностика",
+                ready: false,
+                kind: "error",
+                detail: String(e),
+              },
+            ],
+          }));
+      });
     return () => {
       cancelled = true;
     };
-  }, [api]);
+  }, [api, diagnosticVersion]);
   function loadCalendar(manual: boolean) {
-    if (!api.calendar) return;
+    if (!api.calendar || !library.preferences.calendar) return;
     setCalendarBusy(true);
     api
       .calendar()
       .then((calendar) => {
         set((old) =>
+          !old.preferences.calendar ||
           JSON.stringify(old.calendar) === JSON.stringify(calendar)
             ? old
             : { ...old, calendar },
@@ -356,11 +404,11 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     if (!library.preferences.calendar || !api.calendar) return;
     let cancelled = false;
     const refresh = () => {
-      api
-        .calendar!()
+      api.calendar!()
         .then((calendar) => {
           if (cancelled) return;
           set((old) =>
+            !old.preferences.calendar ||
             JSON.stringify(old.calendar) === JSON.stringify(calendar)
               ? old
               : { ...old, calendar },
@@ -398,16 +446,19 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     set((old) => ({
       ...old,
       preferences,
-      calendar:
-        normalized !== undefined
+      calendar: !preferences.calendar
+        ? []
+        : normalized !== undefined
           ? old.calendar.filter((e) => !isIgnoredEvent(e.title, normalized))
           : old.calendar,
     }));
-    enqueue(() => api.preferences(preferences)).then(() => {
-      if (normalized !== undefined && preferences.calendar && api.calendar) {
-        loadCalendar(false);
-      }
-    });
+    enqueue(() => api.preferences(preferences))
+      .then(() => {
+        if (normalized !== undefined && preferences.calendar && api.calendar) {
+          loadCalendar(false);
+        }
+      })
+      .catch(() => {});
   }
   function ignoreCalendarEvent(title: string) {
     const pattern = title.trim();
@@ -424,10 +475,31 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
       },
     });
   }
-  function replace(m: Meeting) {
+  function replace(m: Meeting, before?: Meeting) {
     set((old) => ({
       ...old,
-      meetings: old.meetings.map((item) => (item.id === m.id ? m : item)),
+      meetings: old.meetings.map((item) => {
+        if (item.id !== m.id) return item;
+        if (!before || item === before) return m;
+        // Recovery and speaker IPC can finish while the user is still typing.
+        // Keep newer local edits until the queued saves have drained.
+        const previous = new Map(before.segments.map((s) => [s.id, s.text]));
+        const edits = new Map(
+          item.segments
+            .filter((s) => s.text !== previous.get(s.id))
+            .map((s) => [s.id, s.text]),
+        );
+        return {
+          ...m,
+          notes: item.notes === before.notes ? m.notes : item.notes,
+          summary: item.summary === before.summary ? m.summary : item.summary,
+          title: item.title === before.title ? m.title : item.title,
+          folder: item.folder === before.folder ? m.folder : item.folder,
+          segments: m.segments.map((s) =>
+            edits.has(s.id) ? { ...s, text: edits.get(s.id)! } : s,
+          ),
+        };
+      }),
     }));
   }
   function save(m: Meeting, changes: Partial<Meeting>) {
@@ -539,10 +611,11 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     notes = "",
     start = true,
     openCallLink = false,
+    app = options.app,
   ) {
     void run(async () => {
       const m = await api.create(
-        { ...options, folder: event?.folder ?? (folder || options.folder) },
+        { ...options, app, folder: event?.folder ?? options.folder },
         event?.title ?? "Новая встреча",
         event?.series,
         notes,
@@ -583,7 +656,32 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     return () => clearTimeout(t);
   }, [toast]);
   useEffect(() => {
-    if (!recording) return;
+    if (!recording) {
+      if (api.demo) return;
+      let active = true;
+      async function checkTray() {
+        try {
+          const r = await api.status();
+          if (!active || !r || r.finalizing) return;
+          const meeting = await api.getMeeting(r.id);
+          if (!active) return;
+          set((old) =>
+            old.meetings.some((m) => m.id === r.id)
+              ? old
+              : { ...old, meetings: [meeting, ...old.meetings] },
+          );
+          record(r);
+        } catch {
+          /* Recheck when the tray becomes available. */
+        }
+      }
+      void checkTray();
+      const timer = setInterval(checkTray, 2500);
+      return () => {
+        active = false;
+        clearInterval(timer);
+      };
+    }
     let disposed = false;
     let pending = false;
     let nextTranscript = 0;
@@ -732,7 +830,10 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
           go("Поиск", folder);
           break;
         case "j":
-          visit({ ...navRef.current.entries[navRef.current.index], page: "Чат" });
+          visit({
+            ...navRef.current.entries[navRef.current.index],
+            page: "Чат",
+          });
           input.current?.focus();
           break;
         case ",":
@@ -795,6 +896,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         api.demo && live ? { ...result, segments: live.segments } : result,
       );
       record(undefined);
+      if (!api.demo) await api.indicator(false);
     });
   const pause = () =>
     run(async () => {
@@ -819,6 +921,32 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     <Context.Provider
       value={{
         api,
+        templates,
+        policy,
+        saveCalls,
+        enqueue,
+        replace,
+        refreshDiagnostics: () => recheck((n) => n + 1),
+        importRecording: () => importPaths([]),
+        undo: (text, undo) => message({ text, undo }),
+        mute: () =>
+          run(async () => {
+            const mic_muted = await api.mute(!recording?.mic_muted);
+            record((r) => r && { ...r, mic_muted });
+          }),
+        discard: () =>
+          run(async () => {
+            const id = await api.discard();
+            record(undefined);
+            if (!api.demo) void api.indicator(false).catch(error);
+            if (id) {
+              set((old) => ({
+                ...old,
+                meetings: old.meetings.filter((m) => m.id !== id),
+              }));
+              if (current?.id === id) go("Встречи");
+            }
+          }),
         library,
         tasks,
         page,
@@ -971,6 +1099,33 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
             />
           </footer>
         </main>
+        <Calls
+          busy={busy}
+          start={(app) => create(undefined, "", true, false, app)}
+        />
+        <DropZone
+          demo={api.demo}
+          receive={(files) => importPaths((old) => [...(old ?? []), ...files])}
+          error={error}
+        />
+        {paths && (
+          <ImportModal
+            paths={paths}
+            close={() => importPaths(undefined)}
+            complete={async (ids) => {
+              const list = await Promise.all(
+                ids.map((id) => api.getMeeting(id)),
+              );
+              set((old) => ({
+                ...old,
+                meetings: [
+                  ...list,
+                  ...old.meetings.filter((m) => !ids.includes(m.id)),
+                ],
+              }));
+            }}
+          />
+        )}
         {onboarding && <Onboarding close={closeWelcome} />}
         {brief && <Brief event={brief} close={() => prepare(undefined)} />}
         {conflict && <Merge m={conflict} close={() => merge(undefined)} />}
@@ -1008,7 +1163,9 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
               {api.openUrl && (
                 <button
                   disabled={installingUpdate}
-                  onClick={() => void api.openUrl?.(update.notes_url).catch(error)}
+                  onClick={() =>
+                    void api.openUrl?.(update.notes_url).catch(error)
+                  }
                 >
                   Что нового
                 </button>

@@ -1,3 +1,4 @@
+import type { Check, Progress } from "./desktop";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   AppInfo,
@@ -35,6 +36,7 @@ interface Detail {
   enhanced: string;
   attachments: string[];
   grouped_transcript: {
+    speaker_id: string;
     speaker_name: string;
     segments: { id: string; text: string; start_ms: number }[];
   }[];
@@ -50,6 +52,7 @@ type Device = {
   channel: string;
 };
 type State = {
+  mic_muted: boolean;
   phase: string;
   meeting_id: string;
   elapsed_ms: number;
@@ -80,6 +83,7 @@ function meeting(d: Detail): Meeting {
     segments: d.grouped_transcript.flatMap((g) =>
       g.segments.map((s) => ({
         id: s.id,
+        speakerId: g.speaker_id,
         speaker: g.speaker_name,
         text: s.text,
         seconds: s.start_ms / 1000,
@@ -98,37 +102,21 @@ function meeting(d: Detail): Meeting {
 const get = async (id: string) =>
   meeting(await invoke<Detail>("get_meeting", { id }));
 const preferenceKey = "notetaker.preferences";
-const calendarCacheKey = "notetaker.calendar.cache";
-
-function readCachedCalendar(ignored?: string[]): Appointment[] {
-  try {
-    const raw = localStorage.getItem(calendarCacheKey);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const now = Date.now();
-    return parsed.filter(
-      (item): item is Appointment =>
-        item &&
-        typeof item.title === "string" &&
-        typeof item.time === "string" &&
-        (!item.endMs || item.endMs > now) &&
-        !isIgnoredEvent(item.title, ignored),
-    );
-  } catch {
-    return [];
-  }
-}
-
-function writeCachedCalendar(events: Appointment[]) {
-  try {
-    localStorage.setItem(calendarCacheKey, JSON.stringify(events));
-  } catch {
-    // Ignore quota or storage errors.
-  }
-}
-
 export function nativeBridge(): Bridge {
+  // Delete persistent data left by older releases, including on first offline launch.
+  localStorage.removeItem("notetaker.calendar.cache");
+  let events: Appointment[] = [];
+  let generation = 0;
+  const readCachedCalendar = (ignored?: string[]) =>
+    events.filter(
+      (e) =>
+        (!e.endMs || e.endMs > Date.now()) && !isIgnoredEvent(e.title, ignored),
+    );
+  function channel(update: (p: Progress) => void) {
+    const progress = new Channel<Progress>();
+    progress.onmessage = update;
+    return progress;
+  }
   let devices: Device[] = [];
   let active = "";
   let provider: string | undefined;
@@ -138,6 +126,60 @@ export function nativeBridge(): Bridge {
     | undefined;
   return {
     demo: false,
+    openSettings: (uri) => invoke("open_os_settings", { uri }),
+    saveDictation: (enabled, hotkey) =>
+      invoke("save_dictation_config", { enabled, hotkey }),
+    remote: () => invoke("get_remote_asr_config"),
+    saveRemote: (config, apiKey) =>
+      invoke("save_remote_asr_config", { config, apiKey }),
+    pickImportFiles: () => invoke<string[]>("pick_import_files"),
+    plan: (options = {}) => invoke("asr_download_plan", options),
+    download: (update, options = {}) =>
+      invoke("asr_download_start", { ...options, progress: channel(update) }),
+    cancelDownload: () => invoke("asr_download_cancel"),
+    importMedia: (options, update) =>
+      invoke("import_media", { ...options, progress: channel(update) }),
+    cancelImport: () => invoke("cancel_import"),
+    recover: async (id) =>
+      meeting(await invoke<Detail>("recover_meeting_audio", { id })),
+    getMeeting: get,
+    preflight: (options) => invoke("preflight_recording", options),
+    saveCalls: (detectCalls, autoRecordApps) =>
+      invoke("save_call_detection", { detectCalls, autoRecordApps }),
+    feeds: () => invoke("list_calendar_feeds"),
+    addFeed: (name, url) => invoke("add_calendar_feed", { name, url }),
+    removeFeed: (id) => invoke("remove_calendar_feed", { id }),
+    testFeed: (url) => invoke("test_calendar_feed", { url }),
+    addTerm: (term, alias) => invoke("add_vocabulary_term", { term, alias }),
+    presets: () => invoke("list_vocabulary_presets"),
+    saveVocabulary: (presets, enableItn) =>
+      invoke("save_vocabulary_options", { presets, enableItn }),
+    clean: (id) => invoke("clean_transcript_text", { id }),
+    exportText: (id, format, destPath) =>
+      invoke("export_meeting", { id, format, destPath }),
+    exportWav: (id, channel, destPath) =>
+      invoke("export_meeting_wav", { id, channel, destPath }),
+    renameSpeaker: (id, speakerId, name) =>
+      invoke("rename_or_merge_speaker", { id, speakerId, name }),
+    undoMerge: (id, undoToken) =>
+      invoke("undo_speaker_merge", { id, undoToken }),
+    templates: () => invoke("list_templates"),
+    quick: (id, kind) => invoke("run_quick_view", { id, kind }),
+    disclosure: (targetId) => invoke("cloud_preview_sync", { targetId }),
+    hotkeys: () => invoke("hotkey_status"),
+    saveHotkeys: ({ hotkey, recap_hotkey, bookmark_hotkey }) =>
+      invoke("save_hotkeys", {
+        hotkey,
+        recapHotkey: recap_hotkey,
+        bookmarkHotkey: bookmark_hotkey,
+      }),
+    indicator: (show) => invoke("toggle_indicator", { show }),
+    mute: (muted) => invoke("set_mic_muted", { muted }),
+    discard: () => invoke("discard_recording"),
+    bookmark: () => invoke("add_bookmark"),
+    mcp: (client, scopeFolder) =>
+      invoke("mcp_config_snippet", { client, scopeFolder }),
+    policy: () => invoke("managed_policy_status"),
     live: (id) => invoke("live_transcript", { id }),
     rehearse(update) {
       const levels = new Channel<number[]>();
@@ -146,14 +188,15 @@ export function nativeBridge(): Bridge {
     },
     cancelRehearsal: () => invoke("cancel_rehearsal"),
     async calendar() {
-      const events = await invoke<Appointment[]>("calendar_events");
-      writeCachedCalendar(events);
+      const request = ++generation;
+      const result = await invoke<Appointment[]>("calendar_events");
+      if (request === generation) events = result;
       return events;
     },
     async diagnostics() {
       const [privacy, checks] = await Promise.all([
         invoke<Record<string, string>>("privacy_summary"),
-        invoke<{ label: string; ready: boolean }[]>("readiness_checklist"),
+        invoke<Check[]>("readiness_checklist"),
       ]);
       return {
         privacy: [
@@ -163,7 +206,7 @@ export function nativeBridge(): Bridge {
           privacy.library_sync,
           privacy.ktalk_access,
         ],
-        ready: checks.map((item) => [item.label, item.ready]),
+        ready: checks,
       };
     },
     appInfo: () => invoke<AppInfo>("app_info"),
@@ -258,6 +301,11 @@ export function nativeBridge(): Bridge {
       }
     },
     async preferences(p) {
+      if (!p.calendar) {
+        generation++;
+        events = [];
+      } else if (p.calendarIgnored)
+        events = readCachedCalendar(p.calendarIgnored);
       provider = p.provider === "По умолчанию" ? undefined : p.provider;
       localStorage.setItem(
         preferenceKey,
@@ -277,9 +325,6 @@ export function nativeBridge(): Bridge {
           ? { calendarIgnored: p.calendarIgnored }
           : {}),
       });
-      if (p.calendarIgnored) {
-        writeCachedCalendar(readCachedCalendar(p.calendarIgnored));
-      }
     },
     async folder(name) {
       await invoke("create_folder", { name });
@@ -307,6 +352,13 @@ export function nativeBridge(): Bridge {
       if (id !== exampleId) await invoke("restore_trashed_meeting", { id });
     },
     async create(options, title, series, notes, record, _url, openCallLink) {
+      let source = options.app;
+      const pid = source.match(/ \(\d+\)$/)?.[0];
+      if (record && pid)
+        source =
+          (await invoke<string[]>("list_sources")).find((s) =>
+            s.endsWith(pid),
+          ) ?? source;
       const microphone = devices.find((d) => d.name === options.mic)?.id;
       const d = await invoke<Detail>(
         record ? "start_recording" : "create_meeting",
@@ -315,7 +367,7 @@ export function nativeBridge(): Bridge {
           folder: options.folder || null,
           template: options.template,
           microphone,
-          source: options.app,
+          source,
           series,
           notes,
           openCallLink: Boolean(openCallLink),
@@ -334,6 +386,7 @@ export function nativeBridge(): Bridge {
       return {
         id: s.meeting_id,
         elapsed: s.elapsed_ms / 1000,
+        mic_muted: s.mic_muted,
         mic: s.mic_level,
         system: s.system_level,
         paused: s.phase === "paused",
