@@ -4,6 +4,7 @@ import {
   AudioLines,
   ChevronUp,
   Mic,
+  MicOff,
   Pause,
   Play,
   Square,
@@ -47,14 +48,31 @@ export function Recorder({
   const [confirmId, confirm] = useState<string>();
   const mode = useMode(options.folder, options.app, options.template);
   if (r) {
-    const controls = (
-      <>
-        <AudioLines className="green" />
-        <strong>{clock(r.elapsed)}</strong>
-        <button disabled={busy} aria-pressed={!!r.mic_muted} onClick={mute}>
+    const inputs = (
+      <div className="line dock-group">
+        <strong className="record-clock">
+          <span className={r.paused ? "live-dot paused" : "live-dot"} />
+          {clock(r.elapsed)}
+        </strong>
+        <div className="levels">
+          <Meter name="Микрофон" value={r.mic} />
+          <Meter name="Система" value={r.system} />
+        </div>
+        <button
+          className="mute"
+          disabled={busy}
+          aria-pressed={!!r.mic_muted}
+          onClick={mute}
+        >
+          {r.mic_muted ? <MicOff /> : <Mic />}
           {r.mic_muted ? "Включить микрофон" : "Выключить микрофон"}
         </button>
+      </div>
+    );
+    const controls = (
+      <>
         <button
+          className="muted"
           disabled={busy}
           onClick={() => (r.elapsed > 15 ? confirm(r.id) : discard())}
         >
@@ -64,14 +82,14 @@ export function Recorder({
           {r.paused ? <Play /> : <Pause />}
           {r.paused ? "Продолжить" : "Пауза"}
         </button>
-        <button disabled={busy} className="danger" onClick={stop}>
-          <Square />
+        <button disabled={busy} className="stop" onClick={stop}>
+          <Square fill="currentColor" />
           Стоп
         </button>
       </>
     );
     return (
-      <div className="line wrap active">
+      <div className="record-dock">
         {confirmId === r.id && (
           <Modal
             title="Отменить запись и удалить аудио?"
@@ -90,12 +108,11 @@ export function Recorder({
           </Modal>
         )}
         {api.demo && pill && (
-          <div className="pill line" aria-label="Плавающий индикатор">
-            {controls}
+          <div className="pill line wrap" aria-label="Плавающий индикатор">
+            {inputs}
+            <div className="line dock-group">{controls}</div>
           </div>
         )}
-        <Meter name="Микрофон" value={r.mic} />
-        <Meter name="Система" value={r.system} />
         {r.warning && (
           <small role="alert" className="danger">
             {r.warning}
@@ -109,25 +126,32 @@ export function Recorder({
               Нет сигнала · {!r.mic && !r.mic_muted ? "микрофон" : "система"}
             </small>
           )}
+        <div className="line wrap active">
+          {inputs}
+          <div className="line dock-group">
+            {controls}
+            <button
+              className="icon-pill"
+              aria-label="Плавающий индикатор"
+              aria-pressed={pill}
+              onClick={() =>
+                api.demo
+                  ? show(!pill)
+                  : api
+                      .indicator(!pill)
+                      .then(() => show(!pill))
+                      .catch(error)
+              }
+            >
+              <PanelTop />
+            </button>
+          </div>
+        </div>
         {current?.id !== r.id && (
-          <button onClick={() => open(r.id)}>К записи</button>
+          <button className="return-recording" onClick={() => open(r.id)}>
+            К записи
+          </button>
         )}
-        <span className="grow" />
-        {controls}
-        <button
-          aria-label="Плавающий индикатор"
-          aria-pressed={pill}
-          onClick={() =>
-            api.demo
-              ? show(!pill)
-              : api
-                  .indicator(!pill)
-                  .then(() => show(!pill))
-                  .catch(error)
-          }
-        >
-          <PanelTop />
-        </button>
       </div>
     );
   }
@@ -181,7 +205,7 @@ export function Recorder({
           </span>
         </div>
       )}
-      <div className="line">
+      <div className="line ready-dock">
         <button
           className="muted"
           onClick={() => expand(!expanded)}

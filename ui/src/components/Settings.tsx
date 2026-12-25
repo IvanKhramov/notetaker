@@ -5,7 +5,7 @@ import { Volume2, X } from "lucide-react";
 import type { AppInfo } from "../api/bridge";
 import { useWorkspace } from "../context";
 import { providers, type LlmScenarios } from "../model";
-import { Choices, Modal, Meter } from "./Common";
+import { Choices, Modal, Meter, SettingsCard } from "./Common";
 import { CloudSyncSettings } from "./CloudSyncSettings";
 
 export function Settings({
@@ -27,6 +27,7 @@ export function Settings({
     useWorkspace();
   const p = library.preferences;
   const [group, set] = useState("Основные");
+  const section = useRef<HTMLElement>(null);
   const [view, browse] = useState(p.provider);
   const [ignoreInput, setIgnoreInput] = useState("");
   const [scenarios, setScenarios] = useState<LlmScenarios>({
@@ -83,12 +84,16 @@ export function Settings({
     "По запросу",
   ];
   return (
-    <section className="column">
+    <section className="column settings" ref={section}>
       <div className="line">
         <h1 className="grow">Настройки</h1>
         <small role="status">{saved}</small>
       </div>
-      <div className="line wrap">
+      <div
+        className="segmented settings-tabs"
+        role="group"
+        aria-label="Разделы настроек"
+      >
         {[
           "Основные",
           "Подключения",
@@ -96,7 +101,15 @@ export function Settings({
           "Словарь",
           "Запись и MCP",
         ].map((g) => (
-          <button key={g} onClick={() => set(g)} aria-pressed={g === group}>
+          <button
+            key={g}
+            onClick={() => {
+              if (g !== group)
+                section.current?.scrollIntoView({ block: "start" });
+              set(g);
+            }}
+            aria-pressed={g === group}
+          >
             {g}
           </button>
         ))}
@@ -107,178 +120,202 @@ export function Settings({
         <DesktopSettings />
       ) : group === "Основные" ? (
         <>
-          <label className="item">
-            Ваше имя
-            <input
-              value={p.name}
-              onChange={(e) => settings({ name: e.target.value })}
-            />
-          </label>
-          {appInfo?.can_autostart && onToggleAutostart && (
+          <SettingsCard
+            title="Профиль"
+            description="Имя для ваших реплик в транскрипте."
+          >
             <label className="item">
+              Ваше имя
               <input
-                checked={appInfo.autostart}
-                onChange={(e) => onToggleAutostart(e.target.checked)}
-                type="checkbox"
+                value={p.name}
+                onChange={(e) => settings({ name: e.target.value })}
               />
-              Запускать при входе в систему
             </label>
-          )}
-          <div className="line wrap">
-            <button className="item" onClick={start}>
-              Быстрый старт
-            </button>
-            {onCheckUpdates && (
-              <Guard
-                fields={["check_updates"]}
-                locked={policy?.disable_auto_updates}
-              >
-                <button
-                  className="item"
-                  disabled={checkingUpdates}
-                  onClick={onCheckUpdates}
-                >
-                  {checkingUpdates ? "Проверяю…" : "Проверить обновления"}
-                </button>
-              </Guard>
+            {appInfo?.can_autostart && onToggleAutostart && (
+              <label className="item">
+                <input
+                  checked={appInfo.autostart}
+                  onChange={(e) => onToggleAutostart(e.target.checked)}
+                  type="checkbox"
+                />
+                Запускать при входе в систему
+              </label>
             )}
-            {api.openLogs && (
-              <button
-                className="item"
-                onClick={() => void api.openLogs?.().catch(error)}
-              >
-                Открыть папку логов
+          </SettingsCard>
+          <SettingsCard
+            title="Приложение"
+            description={
+              appInfo?.version
+                ? "Версия notetaker " + appInfo.version
+                : undefined
+            }
+          >
+            <div className="line wrap">
+              <button className="outline" onClick={start}>
+                Быстрый старт
               </button>
-            )}
-          </div>
-          {appInfo?.version && (
-            <p className="muted">Версия notetaker {appInfo.version}</p>
-          )}
+              {onCheckUpdates && (
+                <Guard
+                  fields={["check_updates"]}
+                  locked={policy?.disable_auto_updates}
+                >
+                  <button
+                    className="outline"
+                    disabled={checkingUpdates}
+                    onClick={onCheckUpdates}
+                  >
+                    {checkingUpdates ? "Проверяю…" : "Проверить обновления"}
+                  </button>
+                </Guard>
+              )}
+              {api.openLogs && (
+                <button
+                  className="outline"
+                  onClick={() => void api.openLogs?.().catch(error)}
+                >
+                  Открыть папку логов
+                </button>
+              )}
+            </div>
+          </SettingsCard>
         </>
       ) : group === "Подключения" ? (
         <>
-          <label className="item">
-            <input
-              checked={p.calendar}
-              onChange={() => settings({ calendar: !p.calendar })}
-              type="checkbox"
-            />
-            Календарь
-          </label>
-          <Feeds />
-          <div className="calendar-ignore">
-            <div className="line">
-              <strong>Не записывать из календаря</strong>
-            </div>
-            <p className="muted">
-              События, в названии которых есть правило, скрываются из ближайших
-              встреч и не привязываются к записям.
-            </p>
-            <form
-              className="line"
-              onSubmit={(e) => {
-                e.preventDefault();
-                addIgnoreRule();
-              }}
-            >
-              <input
-                className="grow"
-                aria-label="Исключить встречу из календаря"
-                placeholder="Например: Duty или Обед"
-                value={ignoreInput}
-                onChange={(e) => setIgnoreInput(e.target.value)}
-              />
-              <button disabled={!ignoreInput.trim()}>Добавить</button>
-            </form>
-            {ignoredRules.length > 0 && (
-              <div className="line wrap ignore-tags">
-                {ignoredRules.map((rule) => (
-                  <span key={rule} className="tag ignore-tag">
-                    <span>{rule}</span>
-                    <button
-                      type="button"
-                      className="chip-remove"
-                      aria-label={`Удалить исключение «${rule}»`}
-                      onClick={() => removeIgnoreRule(rule)}
-                    >
-                      <X />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-          <Guard
-            fields={["mode", "llm_provider", "llm_url"]}
-            locked={policy?.force_local_mode}
+          <SettingsCard
+            title="Встречи из календаря"
+            description="Подключите календарь, чтобы видеть ближайшие звонки."
           >
-            <div className="item wrap">
-              <span>Провайдер AI</span>
-              <Choices
-                label="Провайдер AI"
-                options={library.providers ?? providers}
-                value={view}
-                change={browse}
+            <label className="item">
+              <input
+                checked={p.calendar}
+                onChange={() => settings({ calendar: !p.calendar })}
+                type="checkbox"
               />
-              <button
-                className="primary"
-                disabled={view === p.provider}
-                onClick={() => settings({ provider: view })}
-              >
-                Активировать
-              </button>
-            </div>
-            <p>Активен · {p.provider}</p>
-            {view !== p.provider && (
-              <p className="muted">Просмотр настроек не меняет провайдера.</p>
-            )}
-            <article className="panel detail">
-              <h3>Модели по сценариям</h3>
+              Календарь
+            </label>
+            <Feeds />
+            <div className="calendar-ignore">
+              <div className="line">
+                <strong>Не записывать из календаря</strong>
+              </div>
               <p className="muted">
-                Можно назначить отдельную нейросеть для глубокого анализа встреч
-                и вопросов из чата.
+                События, в названии которых есть правило, скрываются из
+                ближайших встреч и не привязываются к записям.
               </p>
-              {(
-                [
-                  ["summary", "Конспект"],
-                  ["chat", "Чат и вопросы"],
-                  ["analysis", "Анализ (другая нейронка)"],
-                ] as const
-              ).map(([key, label]) => (
-                <div key={key} className="item wrap">
-                  <span className="grow">{label}</span>
-                  <select
-                    aria-label={`Провайдер для сценария «${label}»`}
-                    value={scenarios[key].provider}
-                    onChange={(e) =>
-                      updateScenario(key, { provider: e.target.value })
-                    }
-                  >
-                    <option value="">По умолчанию</option>
-                    {availableProviders.map((prov) => (
-                      <option key={prov} value={prov}>
-                        {prov}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    aria-label={`Модель для сценария «${label}»`}
-                    placeholder="Модель (опционально)"
-                    value={scenarios[key].model}
-                    onChange={(e) =>
-                      updateScenario(key, { model: e.target.value })
-                    }
-                  />
+              <form
+                className="line"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  addIgnoreRule();
+                }}
+              >
+                <input
+                  className="grow"
+                  aria-label="Исключить встречу из календаря"
+                  placeholder="Например: Duty или Обед"
+                  value={ignoreInput}
+                  onChange={(e) => setIgnoreInput(e.target.value)}
+                />
+                <button disabled={!ignoreInput.trim()}>Добавить</button>
+              </form>
+              {ignoredRules.length > 0 && (
+                <div className="line wrap ignore-tags">
+                  {ignoredRules.map((rule) => (
+                    <span key={rule} className="tag ignore-tag">
+                      <span>{rule}</span>
+                      <button
+                        type="button"
+                        className="chip-remove"
+                        aria-label={`Удалить исключение «${rule}»`}
+                        onClick={() => removeIgnoreRule(rule)}
+                      >
+                        <X />
+                      </button>
+                    </span>
+                  ))}
                 </div>
-              ))}
-            </article>
-          </Guard>
+              )}
+            </div>
+          </SettingsCard>
+          <SettingsCard
+            title="Источник ответов AI"
+            description={"Активен · " + p.provider}
+          >
+            <Guard
+              fields={["mode", "llm_provider", "llm_url"]}
+              locked={policy?.force_local_mode}
+            >
+              <div className="item wrap">
+                <span className="grow">Провайдер AI</span>
+                <Choices
+                  label="Провайдер AI"
+                  options={library.providers ?? providers}
+                  value={view}
+                  change={browse}
+                />
+                <button
+                  className="primary"
+                  disabled={view === p.provider}
+                  onClick={() => settings({ provider: view })}
+                >
+                  Активировать
+                </button>
+              </div>
+
+              {view !== p.provider && (
+                <p className="muted">Просмотр настроек не меняет провайдера.</p>
+              )}
+              <details className="advanced">
+                <summary>Модели по сценариям</summary>
+                <p className="muted">
+                  Можно назначить отдельную нейросеть для глубокого анализа
+                  встреч и вопросов из чата.
+                </p>
+                {(
+                  [
+                    ["summary", "Конспект"],
+                    ["chat", "Чат и вопросы"],
+                    ["analysis", "Анализ (другая нейронка)"],
+                  ] as const
+                ).map(([key, label]) => (
+                  <div key={key} className="item wrap">
+                    <span className="grow">{label}</span>
+                    <select
+                      aria-label={`Провайдер для сценария «${label}»`}
+                      value={scenarios[key].provider}
+                      onChange={(e) =>
+                        updateScenario(key, { provider: e.target.value })
+                      }
+                    >
+                      <option value="">По умолчанию</option>
+                      {availableProviders.map((prov) => (
+                        <option key={prov} value={prov}>
+                          {prov}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      aria-label={`Модель для сценария «${label}»`}
+                      placeholder="Модель (опционально)"
+                      value={scenarios[key].model}
+                      onChange={(e) =>
+                        updateScenario(key, { model: e.target.value })
+                      }
+                    />
+                  </div>
+                ))}
+              </details>
+            </Guard>
+          </SettingsCard>
           <Guard fields={["cloud_sync"]} locked={policy?.disable_cloud_sync}>
             <CloudSyncSettings />
           </Guard>
         </>
       ) : (
-        <>
+        <SettingsCard
+          title="Хранилище"
+          description="Оригиналы заметок и конспектов хранятся в библиотеке в формате Markdown."
+        >
           <Guard fields={["retention_days"]}>
             <div className="item wrap">
               <span className="grow">Хранение аудиозаписей</span>
@@ -307,14 +344,9 @@ export function Settings({
               </select>
             </div>
           </Guard>
-          <p className="muted">
-            Оригиналы заметок и конспектов хранятся в библиотеке в формате
-            Markdown.
-          </p>
-        </>
+        </SettingsCard>
       )}
-      <article className="panel detail">
-        <h3>Как обрабатываются данные</h3>
+      <SettingsCard title="Как обрабатываются данные">
         {[
           "Аудио",
           "Распознавание",
@@ -327,7 +359,7 @@ export function Settings({
             <small>{privacy[i]}</small>
           </div>
         ))}
-      </article>
+      </SettingsCard>
     </section>
   );
 }
@@ -400,39 +432,44 @@ export function Onboarding({ close }: { close: () => void }) {
   }
   return (
     <Modal title="Быстрый старт" close={close}>
-      <p>
-        Проверьте звук перед первой встречей. Скажите пару слов после сигнала.
-      </p>
-      <div className="line wrap">
-        <button
-          className="primary"
-          disabled={testing || !!recording}
-          onClick={test}
+      <div className="onboarding">
+        <SettingsCard
+          title="Проверка звука"
+          description="Скажите пару слов после сигнала."
         >
-          <Volume2 />
-          {testing ? "Осталось " + seconds + " с" : "Проверить звук · 5 с"}
-        </button>
-        <Meter name="Микрофон" value={testing ? levels[0] : 0} />
-        <Meter name="Система" value={testing ? levels[1] : 0} />
+          <div className="line wrap sound-check">
+            <button
+              className="primary"
+              disabled={testing || !!recording}
+              onClick={test}
+            >
+              <Volume2 />
+              {testing ? "Осталось " + seconds + " с" : "Проверить звук · 5 с"}
+            </button>
+            <div className="levels">
+              <Meter name="Микрофон" value={testing ? levels[0] : 0} />
+              <Meter name="Система" value={testing ? levels[1] : 0} />
+            </div>
+          </div>
+          <small role="status">
+            {seconds === 0 ? "Репетиция завершена. " : ""}
+            {api.demo
+              ? "Демонстрация индикаторов. Проверьте разрешения для обоих каналов."
+              : result}
+          </small>
+        </SettingsCard>
+        <label className="settings-card name-card">
+          <strong>Ваше имя</strong>
+          <input
+            value={library.preferences.name}
+            onChange={(e) => settings({ name: e.target.value })}
+          />
+        </label>
+        <SettingsCard title="Готовность и модели">
+          <Readiness />
+        </SettingsCard>
       </div>
-      <small>
-        {seconds === 0 ? "Репетиция завершена. " : ""}
-        {api.demo
-          ? "Демонстрация индикаторов. Проверьте разрешения для обоих каналов."
-          : result}
-      </small>
-      <label className="item">
-        Ваше имя
-        <input
-          value={library.preferences.name}
-          onChange={(e) => settings({ name: e.target.value })}
-        />
-      </label>
-      <Readiness />
-      <div className="line wrap">
-        <button className="primary" onClick={close}>
-          Начать
-        </button>
+      <div className="dialog-actions line wrap">
         <button
           onClick={() => {
             close();
@@ -440,6 +477,9 @@ export function Onboarding({ close }: { close: () => void }) {
           }}
         >
           Посмотреть пример встречи
+        </button>
+        <button className="primary" onClick={close}>
+          Начать
         </button>
       </div>
     </Modal>

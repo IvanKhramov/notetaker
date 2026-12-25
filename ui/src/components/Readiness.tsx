@@ -1,6 +1,21 @@
 import { useEffect, useState } from "react";
-import type { Plan, Progress } from "../api/desktop";
+import type { Check, Plan, Progress } from "../api/desktop";
 import { useWorkspace } from "../context";
+
+const states = {
+  ready: "Готово",
+  loading: "Загрузка",
+  error: "Ошибка",
+  muted: "Не установлено",
+};
+
+function checkStatus(check: Check, downloading: boolean) {
+  if (check.ready) return "ready";
+  const kind = check.kind ?? "";
+  if (kind === "model" && downloading) return "loading";
+  if (/disk|permission|error/i.test(kind)) return "error";
+  return /loading|download/i.test(kind) ? "loading" : "muted";
+}
 
 export function Readiness() {
   const { api, library, refreshDiagnostics } = useWorkspace();
@@ -37,58 +52,59 @@ export function Readiness() {
     api.openSettings?.(uri).catch((e) => fail(String(e)));
   }
   return (
-    <div className="column">
-      {library.ready?.map((c) => (
-        <div className="item wrap" key={c.label}>
-          <strong>{c.label}</strong>
-          <small>
-            {c.ready
-              ? "Готово"
-              : c.kind === "model" && progress
-                ? "Загрузка"
-                : /disk|permission|error/i.test(c.kind ?? "")
-                  ? "Ошибка"
-                  : /loading|download/i.test(c.kind ?? "")
-                    ? "Загрузка"
-                    : "Не установлено"}
-          </small>
-          {c.detail && <small>{c.detail}</small>}
-          {!c.ready &&
-            api.openSettings &&
-            /Win|Mac/.test(navigator.platform) &&
-            /permission|микрофон|системный звук/i.test(
-              c.kind + " " + c.label,
-            ) && (
-              <button onClick={() => permission(c.label)}>
-                Открыть разрешения ОС
+    <>
+      {library.ready?.map((c) => {
+        const status = checkStatus(c, !!progress);
+        return (
+          <div className="item wrap check" key={c.label}>
+            <div className="grow">
+              <strong>{c.label}</strong>
+              {c.detail && <small>{c.detail}</small>}
+              {!c.ready && c.action_hint && <small>{c.action_hint}</small>}
+            </div>
+            <small className={"badge badge-" + status}>{states[status]}</small>
+            {!c.ready &&
+              api.openSettings &&
+              /Win|Mac/.test(navigator.platform) &&
+              /permission|микрофон|системный звук/i.test(
+                c.kind + " " + c.label,
+              ) && (
+                <button onClick={() => permission(c.label)}>
+                  Открыть разрешения ОС
+                </button>
+              )}
+            {!c.ready && c.kind !== "model" && (
+              <button onClick={refreshDiagnostics}>
+                {/disk|диск|место/i.test(c.kind + " " + c.label)
+                  ? "Перепроверить место на диске"
+                  : /permission|доступ/i.test(c.kind + " " + c.label)
+                    ? "Проверить разрешения ОС"
+                    : "Повторить проверку"}
               </button>
             )}
-          {!c.ready && c.action_hint && <small>{c.action_hint}</small>}
-          {!c.ready && c.kind !== "model" && (
-            <button onClick={refreshDiagnostics}>
-              {/disk|диск|место/i.test(c.kind + " " + c.label)
-                ? "Перепроверить место на диске"
-                : /permission|доступ/i.test(c.kind + " " + c.label)
-                  ? "Проверить разрешения ОС"
-                  : "Повторить проверку"}
-            </button>
-          )}
-        </div>
-      ))}
+          </div>
+        );
+      })}
       {failure && <p role="alert">Ошибка · {failure}</p>}
       {plan ? (
-        <>
-          <strong>
-            {plan.model} ·{" "}
-            {progress
-              ? "Загрузка"
-              : plan.missing_bytes
-                ? "Не установлено"
-                : "Готово"}
-          </strong>
+        <div className="model-download">
+          <div className="line wrap">
+            <strong className="grow">
+              {plan.model} ·{" "}
+              {progress
+                ? "Загрузка"
+                : plan.missing_bytes
+                  ? "Не установлено"
+                  : "Готово"}
+            </strong>
+            {plan.missing_bytes > 0 && (
+              <small className="badge badge-muted">
+                Нужно скачать {Math.ceil(plan.missing_bytes / 1048576)} МБ
+              </small>
+            )}
+          </div>
           {plan.missing_bytes > 0 && (
             <small>
-              Нужно скачать {Math.ceil(plan.missing_bytes / 1048576)} МБ ·{" "}
               {plan.files
                 .filter((f) => !f.installed)
                 .map((f) => f.name)
@@ -96,12 +112,16 @@ export function Readiness() {
             </small>
           )}
           {progress ? (
-            <>
+            <div className="line">
               <progress
+                className="progress-bar grow"
                 aria-label="Загрузка моделей"
                 max={100}
                 value={progress.percent}
               />
+              {progress.percent != null && (
+                <small>{Math.round(progress.percent)}%</small>
+              )}
               <button
                 onClick={() =>
                   api.cancelDownload().catch((e) => fail(String(e)))
@@ -109,13 +129,15 @@ export function Readiness() {
               >
                 Отмена
               </button>
-            </>
+            </div>
           ) : (
             plan.missing_bytes > 0 && (
-              <button onClick={download}>Скачать модели</button>
+              <button className="primary" onClick={download}>
+                Скачать модели
+              </button>
             )
           )}
-        </>
+        </div>
       ) : failure ? (
         <button
           onClick={() =>
@@ -133,6 +155,6 @@ export function Readiness() {
       ) : (
         <small>Проверка моделей…</small>
       )}
-    </div>
+    </>
   );
 }

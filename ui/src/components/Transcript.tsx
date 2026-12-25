@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowDown, Pause, Play, X, Copy } from "lucide-react";
+import { ArrowDown, BookPlus, Pause, Play, X, Copy } from "lucide-react";
 import type { AudioChannel } from "../api/bridge";
 import { clock, type Meeting, type Segment } from "../model";
 import { useWorkspace } from "../context";
@@ -257,14 +257,15 @@ export function Transcript({
               )}
             </div>
             {term?.id === s.id && (
-              <div className="line wrap">
+              <div className="line wrap term-editor">
                 <input
+                  className="grow"
                   aria-label="Термин"
                   value={term.text}
                   onChange={(e) => suggest({ ...term, text: e.target.value })}
                 />
                 <button
-                  className="tag"
+                  className="outline"
                   disabled={!term.text.trim()}
                   onClick={() =>
                     api
@@ -276,7 +277,7 @@ export function Transcript({
                       .catch(error)
                   }
                 >
-                  Добавить в словарь
+                  <BookPlus /> Добавить в словарь
                 </button>
               </div>
             )}

@@ -1,7 +1,8 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { useWorkspace } from "../context";
 import { PolicyBadge } from "./Preflight";
-import { Choices } from "./Common";
+import { Copy } from "lucide-react";
+import { Choices, SettingsCard } from "./Common";
 import type { Feed, Hotkeys, Preset, Remote } from "../api/desktop";
 
 export function Guard({
@@ -49,8 +50,8 @@ export function Feeds() {
   }
   return (
     <Guard fields={["calendars"]}>
-      <fieldset className="column" disabled={busy}>
-        <h3>Подписки ICS</h3>
+      <fieldset className="feed-settings" disabled={busy}>
+        <strong>Подписки ICS</strong>
         {feeds.map((f) => (
           <div key={f.id} className="line">
             <span className="grow">{f.name}</span>
@@ -130,10 +131,12 @@ export function Vocabulary() {
   }, [api]);
   return (
     <Guard fields={["vocabulary_presets", "enable_itn"]}>
-      <div className="column">
-        <h3>Словарь</h3>
+      <SettingsCard
+        title="Словарь"
+        description="Выберите наборы терминов для распознавания речи."
+      >
         {items.map((p) => (
-          <label key={p.id}>
+          <label className="item" key={p.id}>
             <input
               type="checkbox"
               checked={!!p.enabled}
@@ -148,11 +151,12 @@ export function Vocabulary() {
             {p.name}
           </label>
         ))}
-        <label>
+        <label className="item">
           <input type="checkbox" checked={itn} onChange={() => toggle(!itn)} />{" "}
           ITN · Преобразовывать числа и даты
         </label>
         <button
+          className="outline save"
           onClick={() =>
             api
               .saveVocabulary(
@@ -168,14 +172,21 @@ export function Vocabulary() {
         >
           Сохранить словарь
         </button>
+      </SettingsCard>
+      <SettingsCard
+        title="Свои термины"
+        description="Добавьте имя или название и укажите, как оно звучит."
+      >
         <div className="line wrap">
           <input
+            className="grow"
             aria-label="Термин"
             placeholder="Термин"
             value={term}
             onChange={(e) => word(e.target.value)}
           />
           <input
+            className="grow"
             aria-label="Вариант произношения"
             placeholder="Вариант произношения"
             value={alias}
@@ -197,7 +208,7 @@ export function Vocabulary() {
             Добавить в словарь
           </button>
         </div>
-      </div>
+      </SettingsCard>
     </Guard>
   );
 }
@@ -231,222 +242,271 @@ export function DesktopSettings() {
     api.hotkeys().then(setKeys).catch(error);
   }, [api]);
   return (
-    <div className="column">
+    <>
       <Guard fields={["detect_calls", "auto_record_apps"]}>
-        <h3>Звонки</h3>
-        <label>
-          <input
-            type="checkbox"
-            checked={!!p.detectCalls}
-            onChange={(e) => saveCalls(e.target.checked, apps).catch(error)}
-          />{" "}
-          Обнаруживать звонки
-        </label>
-        <p>Автозапись только для выбранных приложений</p>
-        {apps.map((a) => (
-          <button
-            key={a}
-            onClick={() =>
-              saveCalls(
-                !!p.detectCalls,
-                apps.filter((x) => x !== a),
-              ).catch(error)
-            }
-          >
-            {a} ×
-          </button>
-        ))}
-        <div className="line wrap">
-          <input
-            aria-label="Приложение"
-            placeholder="Например, Zoom"
-            value={app}
-            onChange={(e) => edit(e.target.value)}
-          />
-          <button
-            disabled={!app.trim()}
-            onClick={() =>
-              saveCalls(true, [...new Set([...apps, app.trim()])])
-                .then(() => edit(""))
-                .catch(error)
-            }
-          >
-            Всегда записывать
-          </button>
-        </div>
-      </Guard>
-      <Guard fields={["hotkey", "recap_hotkey", "bookmark_hotkey"]}>
-        <h3>Глобальные сочетания клавиш</h3>
-        {keys?.error && <p role="alert">{keys.error}</p>}
-        {keys && (
-          <>
-            {" "}
-            {(["hotkey", "recap_hotkey", "bookmark_hotkey"] as const).map(
-              (k, i) => (
-                <label className="item" key={k}>
-                  {["Запись", "Конспект", "Закладка"][i]}
-                  <input
-                    value={keys[k] ?? ""}
-                    onChange={(e) => setKeys({ ...keys, [k]: e.target.value })}
-                  />
-                </label>
-              ),
-            )}
+        <SettingsCard
+          title="Обнаружение звонков"
+          description="Автозапись только для выбранных приложений"
+        >
+          <label className="item">
+            <input
+              type="checkbox"
+              checked={!!p.detectCalls}
+              onChange={(e) => saveCalls(e.target.checked, apps).catch(error)}
+            />{" "}
+            Обнаруживать звонки
+          </label>
+          {apps.length > 0 && (
+            <div className="line wrap">
+              {apps.map((a) => (
+                <button
+                  key={a}
+                  className="app-chip"
+                  title={"Убрать из автозаписи · " + a}
+                  onClick={() =>
+                    saveCalls(
+                      !!p.detectCalls,
+                      apps.filter((x) => x !== a),
+                    ).catch(error)
+                  }
+                >
+                  {a} ×
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="line wrap">
+            <input
+              className="grow"
+              aria-label="Приложение"
+              placeholder="Например, Zoom"
+              value={app}
+              onChange={(e) => edit(e.target.value)}
+            />
             <button
+              className="outline"
+              disabled={!app.trim()}
               onClick={() =>
-                api
-                  .saveHotkeys(keys)
-                  .then(() => api.hotkeys())
-                  .then((updated) => {
-                    setKeys(updated);
-                    notify("Сочетания сохранены");
-                  })
+                saveCalls(true, [...new Set([...apps, app.trim()])])
+                  .then(() => edit(""))
                   .catch(error)
               }
             >
-              Сохранить сочетания
+              Всегда записывать
             </button>
-          </>
-        )}
+          </div>
+        </SettingsCard>
       </Guard>
-      <h3>MCP</h3>
-      <div className="line wrap">
-        <select
-          aria-label="Клиент MCP"
-          value={client}
-          onChange={(e) => choose(e.target.value)}
+      <Guard fields={["hotkey", "recap_hotkey", "bookmark_hotkey"]}>
+        <SettingsCard
+          title="Глобальные сочетания клавиш"
+          description="Эти команды работают и в других приложениях."
         >
-          <option value="claude">Claude Code</option>
-          <option value="codex">Codex</option>
-          <option value="cursor">Cursor</option>
-        </select>
-        <Choices
-          label="Область MCP"
-          options={["", ...library.folders]}
-          value={scope}
-          change={folder}
-        />
-        <button
-          onClick={() =>
-            api
-              .mcp(client, scope || undefined)
-              .then((v) => copy(v.snippet))
-              .catch(error)
-          }
-        >
-          Копировать конфигурацию MCP
-        </button>
-        <button
-          onClick={() =>
-            api
-              .mcp(client, scope || undefined)
-              .then((v) => copy(v.skill_install))
-              .catch(error)
-          }
-        >
-          Копировать команду SKILL.md
-        </button>
-      </div>
+          {keys?.error && <p role="alert">{keys.error}</p>}
+          {keys && (
+            <>
+              {(["hotkey", "recap_hotkey", "bookmark_hotkey"] as const).map(
+                (k, i) => (
+                  <label className="item shortcut" key={k}>
+                    {["Запись", "Конспект", "Закладка"][i]}
+                    <input
+                      value={keys[k] ?? ""}
+                      onChange={(e) =>
+                        setKeys({ ...keys, [k]: e.target.value })
+                      }
+                    />
+                  </label>
+                ),
+              )}
+              <button
+                className="outline save"
+                onClick={() =>
+                  api
+                    .saveHotkeys(keys)
+                    .then(() => api.hotkeys())
+                    .then((updated) => {
+                      setKeys(updated);
+                      notify("Сочетания сохранены");
+                    })
+                    .catch(error)
+                }
+              >
+                Сохранить сочетания
+              </button>
+            </>
+          )}
+        </SettingsCard>
+      </Guard>
+      <SettingsCard
+        title="Подключение AI-агентов (MCP и SKILL.md)"
+        description="Выберите клиент и папку, затем скопируйте настройки."
+      >
+        <div className="agent-settings">
+          <label>
+            Клиент
+            <select
+              aria-label="Клиент MCP"
+              value={client}
+              onChange={(e) => choose(e.target.value)}
+            >
+              <option value="claude">Claude Code</option>
+              <option value="codex">Codex</option>
+              <option value="cursor">Cursor</option>
+            </select>
+          </label>
+          <label>
+            Область доступа
+            <Choices
+              label="Область MCP"
+              options={["", ...library.folders]}
+              value={scope}
+              change={folder}
+            />
+          </label>
+          <button
+            className="outline"
+            onClick={() =>
+              api
+                .mcp(client, scope || undefined)
+                .then((v) => copy(v.snippet))
+                .catch(error)
+            }
+          >
+            <Copy />
+            Копировать конфигурацию MCP
+          </button>
+          <button
+            className="outline"
+            onClick={() =>
+              api
+                .mcp(client, scope || undefined)
+                .then((v) => copy(v.skill_install))
+                .catch(error)
+            }
+          >
+            <Copy />
+            Копировать команду SKILL.md
+          </button>
+        </div>
+      </SettingsCard>
       <Guard fields={["dictation_enabled"]}>
-        <label>
-          <input
-            type="checkbox"
-            checked={dictation}
-            onChange={() => dictate(!dictation)}
-          />{" "}
-          Диктовка
-        </label>
-        {dictation && (
-          <input
-            aria-label="Сочетание для диктовки"
-            placeholder="Сочетание клавиш"
-            value={hotkey}
-            onChange={(e) => bind(e.target.value)}
-          />
-        )}
-        <button
-          onClick={() =>
-            api
-              .saveDictation(dictation, hotkey)
-              .then(() => {
-                settings({
-                  dictationEnabled: dictation,
-                  dictationHotkey: hotkey,
-                });
-                notify("Диктовка сохранена");
-              })
-              .catch(error)
-          }
+        <SettingsCard
+          title="Голосовой ввод (диктовка)"
+          description="Задайте сочетание клавиш для голосового ввода."
         >
-          Сохранить диктовку
-        </button>
+          <label className="item">
+            <input
+              type="checkbox"
+              checked={dictation}
+              onChange={() => dictate(!dictation)}
+            />{" "}
+            Диктовка
+          </label>
+          {dictation && (
+            <label className="item shortcut">
+              Сочетание клавиш
+              <input
+                aria-label="Сочетание для диктовки"
+                placeholder="Сочетание клавиш"
+                value={hotkey}
+                onChange={(e) => bind(e.target.value)}
+              />
+            </label>
+          )}
+          <button
+            className="outline save"
+            onClick={() =>
+              api
+                .saveDictation(dictation, hotkey)
+                .then(() => {
+                  settings({
+                    dictationEnabled: dictation,
+                    dictationHotkey: hotkey,
+                  });
+                  notify("Диктовка сохранена");
+                })
+                .catch(error)
+            }
+          >
+            Сохранить диктовку
+          </button>
+        </SettingsCard>
       </Guard>
       {remote && (
         <Guard
           fields={["asr_mode", "asr_url"]}
           locked={policy?.force_local_mode}
         >
-          <label>
-            <input
-              type="checkbox"
-              checked={remote.enabled}
-              onChange={() =>
-                configure({ ...remote, enabled: !remote.enabled })
-              }
-            />{" "}
-            Удалённое распознавание (Remote ASR)
-          </label>
-          {remote.enabled && (
-            <>
-              <p>В Hybrid аудио отправляется на указанный сервер.</p>
-              <Choices
-                label="Провайдер ASR"
-                options={["openai", "speechkit"]}
-                value={remote.provider}
-                change={(provider) => {
-                  secret("");
-                  configure({ ...remote, provider, base_url: "" });
-                }}
-              />
-              {(["base_url", "model", "language", "folder_id"] as const).map(
-                (k, i) => (
-                  <label key={k} className="item">
-                    {["Сервер ASR", "Модель", "Язык", "Каталог SpeechKit"][i]}
-                    <input
-                      value={remote[k] ?? ""}
-                      onChange={(e) =>
-                        configure({ ...remote, [k]: e.target.value })
-                      }
-                    />
-                  </label>
-                ),
-              )}
+          <section className="settings-card">
+            <label className="item">
               <input
-                type="password"
-                autoComplete="off"
-                aria-label="Ключ ASR"
-                placeholder="Ключ ASR"
-                value={key}
-                onChange={(e) => secret(e.target.value)}
-              />
-            </>
-          )}
-          <button
-            disabled={remote.enabled && !remote.base_url.trim()}
-            onClick={() =>
-              api
-                .saveRemote(remote, key || undefined)
-                .then(() => {
-                  secret("");
-                  notify("Настройки ASR сохранены");
-                })
-                .catch(error)
-            }
-          >
-            Сохранить ASR
-          </button>
+                type="checkbox"
+                checked={remote.enabled}
+                onChange={() =>
+                  configure({ ...remote, enabled: !remote.enabled })
+                }
+              />{" "}
+              <strong>Удалённое распознавание (Remote ASR)</strong>
+            </label>
+            <small>В Hybrid аудио отправляется на указанный сервер.</small>
+            {remote.enabled && (
+              <>
+                <label className="item">
+                  Провайдер ASR
+                  <Choices
+                    label="Провайдер ASR"
+                    options={["openai", "speechkit"]}
+                    value={remote.provider}
+                    change={(provider) => {
+                      secret("");
+                      configure({ ...remote, provider, base_url: "" });
+                    }}
+                  />
+                </label>
+                {(["base_url", "model", "language", "folder_id"] as const).map(
+                  (k, i) => (
+                    <label key={k} className="item">
+                      {["Сервер ASR", "Модель", "Язык", "Каталог SpeechKit"][i]}
+                      <input
+                        value={remote[k] ?? ""}
+                        onChange={(e) =>
+                          configure({ ...remote, [k]: e.target.value })
+                        }
+                      />
+                    </label>
+                  ),
+                )}
+                <label className="item">
+                  Ключ ASR
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    aria-label="Ключ ASR"
+                    placeholder="Ключ ASR"
+                    value={key}
+                    onChange={(e) => secret(e.target.value)}
+                  />
+                </label>
+              </>
+            )}
+            <button
+              className="outline save"
+              disabled={remote.enabled && !remote.base_url.trim()}
+              onClick={() =>
+                api
+                  .saveRemote(remote, key || undefined)
+                  .then(() => {
+                    secret("");
+                    notify("Настройки ASR сохранены");
+                  })
+                  .catch(error)
+              }
+            >
+              Сохранить ASR
+            </button>
+          </section>
         </Guard>
       )}
-    </div>
+    </>
   );
 }

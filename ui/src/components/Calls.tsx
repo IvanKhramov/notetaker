@@ -51,19 +51,26 @@ export function Calls({
   }, [recording]);
   if (!call || recording) return null;
   return (
-    <div className="line wrap toast panel">
-      Начался звонок в {call.app}
+    <div className="call-banner panel">
+      <div className="line" role="status">
+        <span className="live-dot" />
+        <strong>Начался звонок в {call.app}</strong>
+      </div>
+      <div className="line">
+        <button
+          className="primary"
+          disabled={busy}
+          onClick={() => {
+            set(undefined);
+            record(call);
+          }}
+        >
+          Записать
+        </button>
+        <button onClick={() => set(undefined)}>Пропустить</button>
+      </div>
       <button
-        disabled={busy}
-        onClick={() => {
-          set(undefined);
-          record(call);
-        }}
-      >
-        Записать
-      </button>
-      <button onClick={() => set(undefined)}>Пропустить</button>
-      <button
+        className="muted"
         disabled={busy}
         onClick={() =>
           saveCalls(true, [

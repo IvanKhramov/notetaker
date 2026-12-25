@@ -1,3 +1,4 @@
+import { Lock } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useWorkspace } from "../context";
 import type { Mode } from "../api/desktop";
@@ -25,7 +26,12 @@ export function useMode(folder: string, app?: string, template?: string) {
   return { result, failure };
 }
 export function PolicyBadge() {
-  return <small className="tag">Задано политикой организации</small>;
+  return (
+    <small className="badge badge-policy">
+      <Lock />
+      Задано политикой организации
+    </small>
+  );
 }
 export function ModeInfo({ result, failure }: ReturnType<typeof useMode>) {
   return (

@@ -1,4 +1,5 @@
-import { useEffect, useState, useEffectEvent } from "react";
+import { Folder, Upload, TriangleAlert } from "lucide-react";
+import { useEffect, useState, useEffectEvent, useRef } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useWorkspace } from "../context";
 import { Choices, Modal } from "./Common";
@@ -60,7 +61,12 @@ export function DropZone({
     };
   }, [demo]);
   return over ? (
-    <div className="drop-zone">Отпустите файлы для импорта</div>
+    <div className="drop-zone">
+      <div className="panel">
+        <Upload />
+        Отпустите файлы для импорта
+      </div>
+    </div>
   ) : null;
 }
 
@@ -83,6 +89,7 @@ export function ImportModal({
     [failure, fail] = useState("");
   const [progress, setProgress] = useState<Record<string, Progress>>({}),
     [results, finish] = useState<ImportResult[]>();
+  const picker = useRef<HTMLInputElement>(null);
   const mode = useMode(dest);
   const sources = [
     ...new Set(
@@ -127,8 +134,8 @@ export function ImportModal({
         if (!busy) close();
       }}
     >
-      <fieldset disabled={busy || !!results} className="column">
-        <div className="line wrap">
+      <fieldset disabled={busy || !!results} className="import-form">
+        <div className="segmented" role="group" aria-label="Способ импорта">
           <button aria-pressed={!url} onClick={() => tab(false)}>
             Файлы
           </button>
@@ -136,21 +143,32 @@ export function ImportModal({
             По ссылке (YouTube / VK / Rutube / Диск)
           </button>
         </div>
-        {!url && api.pickImportFiles && (
-          <button
-            onClick={() =>
-              api.pickImportFiles!()
-                .then((list) =>
-                  setFiles((old) => [old, ...list].filter(Boolean).join("\n")),
-                )
-                .catch((e) => fail(String(e)))
-            }
-          >
-            Выбрать файлы
-          </button>
+        {!url && (api.pickImportFiles || api.demo) && (
+          <div className="file-drop line wrap">
+            <Upload />
+            <span className="grow">Перетащите аудио или видео в окно</span>
+            <button
+              className="primary"
+              onClick={() => {
+                if (!api.pickImportFiles) return picker.current?.click();
+                api
+                  .pickImportFiles()
+                  .then((list) =>
+                    setFiles((old) =>
+                      [old, ...list].filter(Boolean).join("\n"),
+                    ),
+                  )
+                  .catch((e) => fail(String(e)));
+              }}
+            >
+              Выбрать файлы
+            </button>
+          </div>
         )}
         {!url && api.demo && (
           <input
+            ref={picker}
+            hidden
             type="file"
             multiple
             accept="audio/*,video/*"
@@ -168,28 +186,31 @@ export function ImportModal({
           placeholder={
             url
               ? "Каждая ссылка с новой строки"
-              : "Перетащите файлы в окно или вставьте полные пути по одному на строку"
+              : "Или вставьте полные пути по одному на строку"
           }
           value={url ? links : files}
           onChange={(e) => (url ? setLinks : setFiles)(e.target.value)}
         />
-        <div className="line wrap">
+        <div className="line wrap import-options">
+          <Folder />
           <Choices
             label="Папка импорта"
             options={["", ...library.folders]}
             value={dest}
             change={setDest}
           />
-          <ModeInfo {...mode} />
+          <span className="badge badge-muted">
+            <ModeInfo {...mode} />
+          </span>
         </div>
         {(url || network) &&
           mode.result?.effective_mode.toLowerCase() === "local" && (
-            <small role="alert">
-              Даже в Local для загрузки ссылки потребуется сеть. Сервис увидит
-              запрос.
+            <small className="notice" role="alert">
+              <TriangleAlert /> Даже в Local для загрузки ссылки потребуется
+              сеть. Сервис увидит запрос.
             </small>
           )}
-        <label>
+        <label className="checkbox-item">
           <input
             type="checkbox"
             checked={auto}
@@ -201,10 +222,20 @@ export function ImportModal({
       {sources.map((s) => {
         const r = results?.find((r) => r.source === s),
           p = progress[s];
+        const status =
+          r?.error || p?.stage === "error"
+            ? "error"
+            : r?.meeting_id || p?.stage === "done"
+              ? "ready"
+              : busy && p
+                ? "loading"
+                : "muted";
         return (
-          <div className="item wrap" key={s}>
-            <span className="grow">{s}</span>
-            <small className={r?.error ? "danger" : ""}>
+          <div className="item wrap queue-row" key={s}>
+            <span className="grow ellipsis" title={s}>
+              {s}
+            </span>
+            <small className={"badge badge-" + status}>
               {r?.error ??
                 (r?.meeting_id
                   ? "Готово"
@@ -216,33 +247,42 @@ export function ImportModal({
                       "В очереди"))}
             </small>
             {busy && p && p.stage !== "done" && p.stage !== "error" && (
-              <progress max={100} value={p.percent} />
+              <progress
+                className="progress-bar"
+                aria-label={"Импорт · " + s}
+                max={100}
+                value={p.percent}
+              />
             )}
           </div>
         );
       })}
       {failure && <p role="alert">{failure}</p>}
-      {results ? (
-        <button onClick={close}>Готово</button>
-      ) : busy ? (
-        <button
-          onClick={() => api.cancelImport().catch((e) => fail(String(e)))}
-        >
-          Отмена
-        </button>
-      ) : (
-        <button
-          className="primary"
-          disabled={
-            !sources.length ||
-            !mode.result ||
-            (url && sources.some((s) => !/^https?:\/\//i.test(s)))
-          }
-          onClick={start}
-        >
-          Импортировать
-        </button>
-      )}
+      <div className="line dialog-actions">
+        {results ? (
+          <button className="primary" onClick={close}>
+            Готово
+          </button>
+        ) : busy ? (
+          <button
+            onClick={() => api.cancelImport().catch((e) => fail(String(e)))}
+          >
+            Отмена
+          </button>
+        ) : (
+          <button
+            className="primary"
+            disabled={
+              !sources.length ||
+              !mode.result ||
+              (url && sources.some((s) => !/^https?:\/\//i.test(s)))
+            }
+            onClick={start}
+          >
+            Импортировать
+          </button>
+        )}
+      </div>
     </Modal>
   );
 }

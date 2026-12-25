@@ -336,7 +336,7 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
                       {f}
                     </button>
                   ))}
-                  <strong>Аудио WAV</strong>
+                  <strong className="menu-label">Аудио WAV</strong>
                   {(["all", "system", "mic"] as const).map((channel, i) => (
                     <button
                       key={channel}
@@ -359,7 +359,12 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
               Транскрипт
             </button>
             <div className="popup">
-              <button aria-label="Ещё" onClick={() => show("more")}>
+              <button
+                className="icon-pill"
+                aria-label="Ещё"
+                aria-expanded={menu === "more"}
+                onClick={() => show("more")}
+              >
                 <Ellipsis />
               </button>
               {menu === "more" && (
@@ -373,6 +378,7 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
                     Переименовать
                   </button>
                   {recovery}
+                  <hr />
                   {hasAudio && api.deleteAudio && (
                     <button
                       className="danger"
@@ -423,7 +429,7 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
               Конфликт синхронизации
             </button>
           )}
-          <div className="line wrap" role="tablist">
+          <div className="segmented quick-views" role="tablist">
             {([undefined, "brief", "protocol", "tasks"] as const).map(
               (k, i) => (
                 <button

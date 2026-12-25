@@ -1,7 +1,14 @@
 import { Modal } from "./Common";
 import type { Disclosure } from "../api/desktop";
 import { useEffect, useState } from "react";
-import { Cloud, Copy, ExternalLink, RefreshCw, Trash2 } from "lucide-react";
+import {
+  Cloud,
+  Copy,
+  ExternalLink,
+  Lock,
+  RefreshCw,
+  Trash2,
+} from "lucide-react";
 import type { CloudAuthCodeEvent } from "../api/bridge";
 import { useWorkspace } from "../context";
 import {
@@ -35,6 +42,26 @@ const exportFields: {
 
 const providerTitle = (kind: CloudProviderKind) =>
   kind === "yandex_disk" ? "Яндекс Диск" : "Google Drive";
+
+const filePlural = new Intl.PluralRules("ru");
+function fileCount(count: number) {
+  const form = filePlural.select(count);
+  return (
+    count +
+    " " +
+    (form === "one" ? "файл" : form === "few" ? "файла" : "файлов")
+  );
+}
+
+function fileSize(bytes: number) {
+  const unit =
+    bytes >= 1024 ** 3 ? 3 : bytes >= 1024 ** 2 ? 2 : bytes >= 1024 ? 1 : 0;
+  return (
+    (bytes / 1024 ** unit).toLocaleString("ru", { maximumFractionDigits: 1 }) +
+    " " +
+    ["Б", "КБ", "МБ", "ГБ"][unit]
+  );
+}
 
 export function CloudSyncSettings() {
   const { api, copy, notify, error } = useWorkspace();
@@ -188,47 +215,75 @@ export function CloudSyncSettings() {
   }
 
   return (
-    <article className="panel detail cloud-section">
+    <article className="settings-card cloud-section">
       {preview && (
         <Modal
           title={"Проверка выгрузки · " + preview.data.target_label}
           close={() => show(undefined)}
         >
-          <p>
-            Встречи · {preview.data.total_meetings} · Файлы ·{" "}
-            {preview.data.total_files} · {preview.data.total_bytes} Б
-          </p>
-          <p>
-            Local · включено {preview.data.local_included}, пропущено{" "}
+          <dl className="sync-stats">
+            <div>
+              <dt>Встречи</dt>
+              <dd>{preview.data.total_meetings}</dd>
+            </div>
+            <div>
+              <dt>Файлы</dt>
+              <dd>{preview.data.total_files}</dd>
+            </div>
+            <div>
+              <dt>Размер</dt>
+              <dd title={preview.data.total_bytes + " Б"}>
+                {fileSize(preview.data.total_bytes)}
+              </dd>
+            </div>
+          </dl>
+          <p
+            className={
+              "badge " +
+              (preview.data.local_included ? "badge-warning" : "badge-policy")
+            }
+          >
+            <Lock /> Local · включено {preview.data.local_included}, пропущено{" "}
             {preview.data.local_skipped}
           </p>
-          {preview.data.categories.map((c) => (
-            <div className="item" key={c.key}>
-              {c.label} · {c.files} файлов · {c.bytes} Б
-            </div>
-          ))}
-          <p>{preview.data.sample_titles.join(" · ")}</p>
-          <button onClick={() => show(undefined)}>Отмена</button>
-          <button
-            className="primary"
-            onClick={() => {
-              const current = preview;
-              show(undefined);
-              if (current.action === "auto_upload") {
-                void updateTarget({ ...current.target, auto_upload: true });
-              } else if (current.action === "include_local") {
-                void updateTarget({ ...current.target, include_local: true });
-              } else {
-                void syncNow(current.target.id);
-              }
-            }}
-          >
-            {preview.action === "auto_upload"
-              ? "Включить автовыгрузку"
-              : preview.action === "include_local"
-                ? "Разрешить выгрузку Local"
-                : "Выгрузить сейчас"}
-          </button>
+          <ul className="sync-categories">
+            {preview.data.categories.map((c) => (
+              <li className="line" key={c.key}>
+                <span className="grow">
+                  {exportFields.find((field) => field.key === c.label)?.label ??
+                    c.label}
+                </span>
+                <small>{fileCount(c.files)}</small>
+                <small title={c.bytes + " Б"}>{fileSize(c.bytes)}</small>
+              </li>
+            ))}
+          </ul>
+          {preview.data.sample_titles.length > 0 && (
+            <p className="muted">{preview.data.sample_titles.join(" · ")}</p>
+          )}
+          <div className="dialog-actions line wrap">
+            <button onClick={() => show(undefined)}>Отмена</button>
+            <button
+              className="primary"
+              onClick={() => {
+                const current = preview;
+                show(undefined);
+                if (current.action === "auto_upload") {
+                  void updateTarget({ ...current.target, auto_upload: true });
+                } else if (current.action === "include_local") {
+                  void updateTarget({ ...current.target, include_local: true });
+                } else {
+                  void syncNow(current.target.id);
+                }
+              }}
+            >
+              {preview.action === "auto_upload"
+                ? "Включить автовыгрузку"
+                : preview.action === "include_local"
+                  ? "Разрешить выгрузку Local"
+                  : "Выгрузить сейчас"}
+            </button>
+          </div>
         </Modal>
       )}
       <div className="line wrap">
@@ -246,9 +301,7 @@ export function CloudSyncSettings() {
         )}
       </div>
       <p className="muted">
-        Вход выполняется через браузер. Можно подключить несколько аккаунтов и
-        выбрать галочками, что именно выгружать автоматически (включая вопросы
-        из чата и пакет для внешних нейронок).
+        Войдите через браузер и выберите, что выгружать для каждого аккаунта.
       </p>
 
       <div className="line wrap">
@@ -272,7 +325,11 @@ export function CloudSyncSettings() {
             ? "Ожидаю вход в браузере…"
             : "Подключить Google Drive"}
         </button>
-        <button type="button" onClick={() => setShowAdvanced((v) => !v)}>
+        <button
+          type="button"
+          aria-expanded={showAdvanced}
+          onClick={() => setShowAdvanced((v) => !v)}
+        >
           {showAdvanced ? "Скрыть доп. настройки" : "Дополнительно"}
         </button>
         {connecting && (
@@ -311,7 +368,7 @@ export function CloudSyncSettings() {
       )}
 
       {showAdvanced && (
-        <div className="column cloud-advanced">
+        <div className="cloud-advanced">
           <small className="muted">
             Оставьте пустым для стандартного входа через браузер. Укажите свои
             OAuth-данные только если используете собственное приложение в Яндекс
@@ -342,7 +399,7 @@ export function CloudSyncSettings() {
         const allChecked =
           t.selection.all || exportFields.every((f) => t.selection[f.key]);
         return (
-          <div key={t.id} className="cloud-card column">
+          <div key={t.id} className="cloud-card">
             <div className="line wrap">
               <span className="tag">{providerTitle(t.provider)}</span>
               <strong className="grow">{t.label}</strong>
