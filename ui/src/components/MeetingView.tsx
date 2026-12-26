@@ -4,6 +4,7 @@ import {
   ArrowRight,
   ChevronDown,
   CloudUpload,
+  Download,
   Ellipsis,
   PanelRight,
   Paperclip,
@@ -242,7 +243,7 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
         if (!(e.target as Element).closest(".popup")) setMenu("");
       }}
     >
-      <div className="document">
+      <article className="document day-card meeting-sheet">
         <header>
           <div className="line wrap actions">
             <button
@@ -317,6 +318,7 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
                 aria-expanded={menu === "export"}
                 onClick={() => show("export")}
               >
+                <Download />
                 Экспорт
               </button>
               {menu === "export" && (
@@ -593,7 +595,7 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
             </span>
           ))}
         </div>
-      </div>
+      </article>
       {split && (
         <Transcript
           m={m}

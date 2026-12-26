@@ -2,7 +2,7 @@ import { Calls } from "./components/Calls";
 import { DropZone, ImportModal } from "./components/ImportModal";
 import type { Template, Policy } from "./api/desktop";
 import { useState, useEffect, useRef, useMemo } from "react";
-import { ArrowLeft, ArrowRight, PanelLeft, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, PanelLeft, X } from "lucide-react";
 import {
   bridge,
   type AppInfo,
@@ -25,7 +25,7 @@ import {
 } from "./model";
 import { Context } from "./context";
 import { Sidebar } from "./components/Sidebar";
-import { Brief, LibraryView } from "./components/Library";
+import { Brief, LibraryHeading, LibraryView } from "./components/Library";
 import { Merge } from "./components/Compare";
 import { MeetingView } from "./components/MeetingView";
 import { Tasks, People, Series, Digest } from "./components/Overview";
@@ -985,43 +985,51 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
       >
         {!hidden && <Sidebar collapse={() => hide(true)} />}
         <main>
-          <div className="topbar line">
-            {hidden && (
+          <header className="topbar line">
+            <div className="history line">
+              {hidden && (
+                <button
+                  className="icon"
+                  aria-label="Показать меню"
+                  onClick={() => hide(false)}
+                >
+                  <PanelLeft />
+                </button>
+              )}
               <button
                 className="icon"
-                aria-label="Показать меню"
-                onClick={() => hide(false)}
+                aria-label="Назад по истории"
+                title={
+                  navigator.platform.includes("Mac")
+                    ? "Назад (⌘[)"
+                    : "Назад (Alt+←)"
+                }
+                disabled={!canBack}
+                onClick={back}
               >
-                <PanelLeft />
+                <ChevronLeft />
               </button>
+              <button
+                className="icon"
+                aria-label="Вперёд по истории"
+                title={
+                  navigator.platform.includes("Mac")
+                    ? "Вперёд (⌘])"
+                    : "Вперёд (Alt+→)"
+                }
+                disabled={!canForward}
+                onClick={forward}
+              >
+                <ChevronRight />
+              </button>
+            </div>
+            {(page === "Встречи" || (page === "Встреча" && !current)) && (
+              <LibraryHeading />
             )}
-            <button
-              className="icon"
-              aria-label="Назад по истории"
-              title={
-                navigator.platform.includes("Mac")
-                  ? "Назад (⌘[)"
-                  : "Назад (Alt+←)"
-              }
-              disabled={!canBack}
-              onClick={back}
-            >
-              <ArrowLeft />
-            </button>
-            <button
-              className="icon"
-              aria-label="Вперёд по истории"
-              title={
-                navigator.platform.includes("Mac")
-                  ? "Вперёд (⌘])"
-                  : "Вперёд (Alt+→)"
-              }
-              disabled={!canForward}
-              onClick={forward}
-            >
-              <ArrowRight />
-            </button>
-          </div>
+            {page !== "Встречи" &&
+              page !== "Встреча" &&
+              page !== "Настройки" && <h1 className="grow ellipsis">{page}</h1>}
+          </header>
           <div className="view" key={page + folder + id}>
             {(page === "Встречи" || page === "Поиск") && <LibraryView />}
             {page === "Встреча" &&
@@ -1089,14 +1097,16 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
             )}
           </div>
           <footer>
-            <Composer send={send} input={input} scope={scope} />
-            <Recorder
-              options={options}
-              change={configure}
-              busy={busy}
-              pause={pause}
-              stop={stop}
-            />
+            <div className="dock-shell">
+              <Composer send={send} input={input} scope={scope} />
+              <Recorder
+                options={options}
+                change={configure}
+                busy={busy}
+                pause={pause}
+                stop={stop}
+              />
+            </div>
           </footer>
         </main>
         <Calls

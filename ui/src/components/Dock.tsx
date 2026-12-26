@@ -2,14 +2,14 @@ import { TemplateSelect, useMode, ModeInfo } from "./Preflight";
 import { useState, type RefObject } from "react";
 import {
   AudioLines,
-  ChevronUp,
+  ChevronDown,
   Mic,
   MicOff,
   Pause,
   Play,
   Square,
   PanelTop,
-  Send,
+  ArrowUp,
   Copy,
   Repeat2,
   Sparkles,
@@ -215,7 +215,7 @@ export function Recorder({
           {options.app} · {options.folder || "Без папки"} ·{" "}
           <ModeInfo {...mode} /> ·{" "}
           {options.mic === "Без сигнала" ? "Нет сигнала" : "Готово"}
-          <ChevronUp />
+          <ChevronDown />
         </button>
         <span className="grow" />
         <button
@@ -251,10 +251,9 @@ export function Chat({
   return (
     <section className="column">
       <div className="line wrap">
-        <div className="grow">
-          <h1>Чат</h1>
-          <small>{scope}</small>
-        </div>
+        <small className="grow ellipsis" title={scope}>
+          {scope}
+        </small>
         {onAnalyze && (
           <button type="button" onClick={onAnalyze}>
             <Sparkles />
@@ -336,10 +335,11 @@ export function Composer({
           <small>Esc, чтобы отправить текст как есть</small>
         </div>
       )}
+      <Sparkles className="spark" />
       <input
         className="grow"
         aria-label="Спросить"
-        placeholder={"Спросить · " + scope + "   / для команд"}
+        placeholder={"Спросить · " + scope}
         ref={input}
         value={value}
         onChange={(e) => {
@@ -353,8 +353,13 @@ export function Composer({
           }
         }}
       />
-      <button aria-label="Отправить" disabled={!value.trim()}>
-        <Send />
+      {!value && <kbd title="Команды">/</kbd>}
+      <button
+        className="icon-pill"
+        aria-label="Отправить"
+        disabled={!value.trim()}
+      >
+        <ArrowUp />
       </button>
     </form>
   );
