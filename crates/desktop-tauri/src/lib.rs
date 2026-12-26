@@ -56,6 +56,7 @@ struct Backend {
     undo: HashMap<Uuid, (Uuid, notetaker_core::MergeUndo)>,
     feed_errors: HashMap<String, String>,
     import: Option<(notetaker_pipeline::StopHandle, Cancellation)>,
+    dictation: dictation_worker::DictationWorker,
     completed: Option<RecordingStateDto>,
     itn: bool,
     hotkey_error: Option<String>,
@@ -94,6 +95,7 @@ macro_rules! command {
 
 mod calendar;
 mod detect_worker;
+mod dictation_worker;
 mod documents;
 mod downloads;
 mod import_worker;
@@ -124,6 +126,11 @@ impl Backend {
         status
     }
     fn phase(&mut self) -> RecordingPhase {
+        // Shared admission check for recording, import, call detection and exit.
+        // Keep poll() limited to real meetings so the UI never sees a fake meeting.
+        if self.dictation.busy() {
+            return RecordingPhase::Starting;
+        }
         self.poll().phase
     }
 }
@@ -1174,6 +1181,7 @@ pub fn run() -> Result<()> {
     let library = Library::open(&settings.library)?;
     let cloud_library = library.clone();
     let cloud_user_name = settings.user_name.clone();
+    let dictation = dictation_worker::DictationWorker::new();
     let shared: Shared = Arc::new(Mutex::new(Backend {
         service: NotetakerService::new(library.clone(), settings.clone()),
         library,
@@ -1182,6 +1190,7 @@ pub fn run() -> Result<()> {
         undo: HashMap::new(),
         feed_errors: HashMap::new(),
         import: None,
+        dictation: dictation.clone(),
         completed: None,
         itn: false,
         hotkey_error: None,
@@ -1192,6 +1201,7 @@ pub fn run() -> Result<()> {
         .manage(probe::Probe::default())
         .manage(CloudAuthCancel::default())
         .manage(downloads::Download::default())
+        .manage(dictation)
         .manage(shared)
         .setup(move |app| {
             let worker = cloud_worker::CloudWorker::start(
@@ -1267,7 +1277,14 @@ pub fn run() -> Result<()> {
             settings::managed_policy_status,
             settings::preflight_recording,
             settings::save_call_detection,
-            settings::save_dictation_config,
+            dictation_worker::save_desktop_dictation_config,
+            dictation_worker::dictation_status,
+            dictation_worker::start_dictation,
+            dictation_worker::stop_dictation,
+            dictation_worker::cancel_dictation,
+            dictation_worker::toggle_dictation,
+            dictation_worker::dictation_history,
+            dictation_worker::undo_last_dictation,
             settings::mcp_config_snippet,
             settings::get_remote_asr_config,
             settings::save_remote_asr_config,
@@ -1334,6 +1351,11 @@ pub fn run() -> Result<()> {
             ktalk_names,
             calendar_events
         ])
-        .run(tauri::generate_context!())?;
+        .build(tauri::generate_context!())?
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<dictation_worker::DictationWorker>().shutdown();
+            }
+        });
     Ok(())
 }
