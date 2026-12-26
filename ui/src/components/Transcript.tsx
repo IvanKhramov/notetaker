@@ -1,5 +1,19 @@
-import { useEffect, useRef, useState } from "react";
-import { ArrowDown, BookPlus, Pause, Play, X, Copy } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowDown,
+  BookPlus,
+  Pause,
+  Play,
+  X,
+  Copy,
+  ChevronUp,
+  ChevronDown,
+  Search,
+  Pencil,
+  RotateCcw,
+  RotateCw,
+  ListStart,
+} from "lucide-react";
 import type { AudioChannel } from "../api/bridge";
 import { clock, type Meeting, type Segment } from "../model";
 import { useWorkspace } from "../context";
@@ -10,18 +24,164 @@ const channels = [
   ["mic", "Я"],
 ] as const;
 
+type Bookmark = { id: string; at_ms: number; label?: string };
+
+// meeting_audio writes canonical 16-bit mono WAV. Sample short windows instead
+// of decoding a second full copy of a potentially hours-long recording.
+function readWaveform(blob: Blob, ready: (clip: string) => void) {
+  const count = 80;
+  const samples = Math.floor((blob.size - 44) / 2);
+  if (blob.type !== "audio/wav" || samples < count) return;
+  const width = Math.min(2048, Math.floor(samples / count));
+  const windows = Array.from({ length: count }, (_, i) => {
+    const offset =
+      44 + 2 * Math.floor(((i + 0.5) * samples) / count - width / 2);
+    return blob.slice(offset, offset + width * 2);
+  });
+  const reader = new FileReader();
+  reader.onload = () => {
+    const pcm = new Int16Array(reader.result as ArrayBuffer);
+    const levels = windows.map((_, i) => {
+      let energy = 0;
+      for (let j = 0; j < width; j++) energy += pcm[i * width + j] ** 2;
+      return Math.sqrt(energy / width);
+    });
+    const peak = Math.max(1, ...levels);
+    const edge = (side: number) =>
+      levels.map(
+        (level, i) =>
+          (i / (count - 1)) * 100 +
+          "% " +
+          (50 + side * (8 + 42 * Math.sqrt(level / peak))) +
+          "%",
+      );
+    ready("polygon(" + [...edge(-1), ...edge(1).reverse()].join(",") + ")");
+  };
+  reader.readAsArrayBuffer(new Blob(windows));
+  return reader;
+}
+
+// The bridge exposes starts only. Split a shared interval by word count when
+// several turns have the same timestamp, including entirely untimed imports.
+export function talkTime(segments: Segment[], duration: number) {
+  const totals = new Map<string, number>();
+  const blocks: { segment: Segment; start: number; end: number }[] = [];
+  const ordered = [...segments].sort((a, b) => a.seconds - b.seconds);
+  const end = Math.max(duration, ordered.at(-1)?.seconds ?? 0);
+  for (let i = 0; i < ordered.length;) {
+    const start = ordered[i].seconds;
+    let next = i + 1;
+    while (ordered[next]?.seconds === start) next++;
+    const span = (ordered[next]?.seconds ?? end) - start;
+    const group = ordered.slice(i, next);
+    const weights = group.map((s) => s.text.match(/\S+/g)?.length || 1);
+    const words = weights.reduce((sum, w) => sum + w, 0);
+    let offset = start;
+    group.forEach((segment, j) => {
+      const length = (span * weights[j]) / words;
+      const name = segment.speaker;
+      const weight = end === ordered[0].seconds ? weights[j] : length;
+      totals.set(name, (totals.get(name) ?? 0) + weight);
+      blocks.push({ segment, start: offset, end: offset + length });
+      offset += length;
+    });
+    i = next;
+  }
+  const total = [...totals.values()].reduce((sum, t) => sum + t, 0);
+  const speakers = [...totals].map(([name, time], i) => ({
+    name,
+    color: "color" + (i % 6),
+    percent: Math.round((100 * time) / total),
+    share: time / total,
+  }));
+  const colors = new Map(speakers.map((s) => [s.name, s.color]));
+  return { speakers, colors, blocks };
+}
+
+export function TalkBar({
+  speakers,
+}: {
+  speakers: ReturnType<typeof talkTime>["speakers"];
+}) {
+  return (
+    <span className="talk-bar" aria-hidden="true">
+      {speakers.map((s) => (
+        <span key={s.name} className={s.color} style={{ flex: s.share }} />
+      ))}
+    </span>
+  );
+}
+
+function findMatches(segments: Segment[], query: string) {
+  const needle = query.trim().toLowerCase();
+  let count = 0;
+  const parts = new Map<string, { start: number; index: number }[]>();
+  if (needle)
+    for (const s of segments) {
+      const text = s.text.toLowerCase();
+      const hits = [];
+      for (
+        let start = text.indexOf(needle);
+        start !== -1;
+        start = text.indexOf(needle, start + needle.length)
+      ) {
+        hits.push({ start, index: count++ });
+      }
+      if (hits.length) parts.set(s.id, hits);
+    }
+  return { count, parts, length: needle.length };
+}
+
 export function Transcript({
   m,
   target,
+  stats,
   close,
 }: {
-  m: Meeting;
-  target?: Segment;
+  m: Meeting & { bookmarks?: Bookmark[] };
+  target?: { id: string };
+  stats: ReturnType<typeof talkTime>;
   close: () => void;
 }) {
   const { api, save, error, copy, enqueue, replace, undo, notify } =
     useWorkspace();
-  const speakers = [...new Set(m.segments.map((s) => s.speaker))];
+  const speakers = stats.speakers.map((s) => s.name);
+  const [speaker, highlight] = useState("");
+  const [follow, setFollow] = useState(true);
+  const [query, search] = useState("");
+  const [position, setPosition] = useState(0);
+  const match = useRef<HTMLElement>(null);
+  const { count, parts, length } = useMemo(
+    () => findMatches(m.segments, query),
+    [m.segments, query],
+  );
+  const current = count ? position % count : 0;
+  function move(direction: number) {
+    if (count) setPosition((current + direction + count) % count);
+  }
+  useEffect(() => {
+    match.current?.scrollIntoView({ block: "center" });
+  }, [current, query, parts]);
+  function marked(s: Segment) {
+    const hits = parts.get(s.id);
+    if (!hits) return s.text;
+    const children = [];
+    let at = 0;
+    for (const { start, index } of hits) {
+      children.push(
+        s.text.slice(at, start),
+        <mark
+          key={index}
+          ref={index === current ? match : null}
+          aria-current={index === current || undefined}
+        >
+          {s.text.slice(start, start + length)}
+        </mark>,
+      );
+      at = start + length;
+    }
+    return [...children, s.text.slice(at)];
+  }
   const [renaming, rename] = useState("");
   const [term, suggest] = useState<{ id: string; text: string }>();
   function changeName(name: string, next: string) {
@@ -56,11 +216,13 @@ export function Transcript({
   const [playing, play] = useState(false);
   const [channel, setChannel] = useState<AudioChannel>("all");
   const [url, setUrl] = useState<string>();
+  const [waveform, setWaveform] = useState<string>();
   const audio = useRef<HTMLAudioElement>(null);
   const turns = useRef<HTMLDivElement>(null);
   const available = api.demo || m.audio === "available";
   useEffect(() => {
     if (!available) return;
+    let reader: FileReader | undefined;
     let cancelled = false,
       objectUrl: string | undefined;
     api
@@ -69,6 +231,7 @@ export function Transcript({
         if (!cancelled && blob) {
           objectUrl = URL.createObjectURL(blob);
           setUrl(objectUrl);
+          reader = readWaveform(blob, setWaveform);
         }
       })
       .catch((e) => {
@@ -78,6 +241,7 @@ export function Transcript({
       });
     return () => {
       cancelled = true;
+      reader?.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [m.id, api, available, channel]);
@@ -90,20 +254,38 @@ export function Transcript({
       player.pause();
     }
     setUrl(undefined);
+    setWaveform(undefined);
     setChannel(next);
   }
   function jump(seconds: number) {
+    seconds = Math.min(m.duration || Infinity, Math.max(0, seconds));
     if (audio.current && url) audio.current.currentTime = seconds;
     seek(seconds);
   }
+  const targetTime = m.segments.find((s) => s.id === target?.id)?.seconds;
   useEffect(() => {
-    if (target) {
-      jump(target.seconds);
+    if (target && targetTime !== undefined) {
+      search("");
+      highlight("");
+      jump(targetTime);
       document
         .getElementById("turn-" + target.id)
         ?.scrollIntoView({ block: "center" });
     }
-  }, [target?.id, target?.seconds]);
+  }, [target, targetTime]);
+  const activeId = stats.blocks.findLast((b) => b.start <= time && time < b.end)
+    ?.segment.id;
+  useEffect(() => {
+    if (playing && follow && activeId && !query) {
+      document.getElementById("turn-" + activeId)?.scrollIntoView({
+        block: "nearest",
+        behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)")
+          .matches
+          ? "instant"
+          : "smooth",
+      });
+    }
+  }, [playing, follow, activeId, query]);
   useEffect(() => {
     if (!api.demo || !playing || url) return;
     const id = setInterval(
@@ -145,12 +327,71 @@ export function Transcript({
     <aside className="transcript" aria-label="Транскрипт">
       <div className="line">
         <h3 className="grow">Транскрипт</h3>
+        <button
+          className="follow-turn"
+          aria-pressed={follow}
+          onClick={() => setFollow(!follow)}
+        >
+          <ListStart /> Следить
+        </button>
         <button aria-label="Закрыть транскрипт" onClick={close}>
           <X />
         </button>
       </div>
+      <div className="turn-search line">
+        <Search />
+        <input
+          type="search"
+          className="grow"
+          placeholder="Найти в тексте"
+          aria-label="Поиск в транскрипте"
+          value={query}
+          onChange={(e) => {
+            search(e.target.value);
+            setPosition(0);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") move(e.shiftKey ? -1 : 1);
+            if (e.key === "Escape" && query) {
+              e.stopPropagation();
+              e.preventDefault();
+              search("");
+            }
+          }}
+        />
+        <small role="status">
+          {query.trim() && (count ? current + 1 : 0) + " / " + count}
+        </small>
+        <button
+          aria-label="Предыдущее совпадение"
+          disabled={!count}
+          onClick={() => move(-1)}
+        >
+          <ChevronUp />
+        </button>
+        <button
+          aria-label="Следующее совпадение"
+          disabled={!count}
+          onClick={() => move(1)}
+        >
+          <ChevronDown />
+        </button>
+      </div>
+      {!!speakers.length && (
+        <div
+          className="talk-distribution"
+          title="Примерные доли речи по времени начала реплик"
+        >
+          <TalkBar speakers={stats.speakers} />
+        </div>
+      )}
       <div className="line wrap speakers">
-        {speakers.map((name, i) =>
+        {speaker && (
+          <button onClick={() => highlight("")}>
+            <X /> Сбросить
+          </button>
+        )}
+        {stats.speakers.map(({ name, color, percent }) =>
           renaming === name ? (
             <input
               key={name}
@@ -171,13 +412,21 @@ export function Transcript({
               }}
             />
           ) : (
-            <button
-              key={name}
-              className={"speaker color" + (i % 4)}
-              onClick={() => rename(name)}
-            >
-              {name}
-            </button>
+            <div key={name} className={"talk-pill " + color}>
+              <button
+                aria-pressed={speaker === name}
+                onClick={() => highlight(speaker === name ? "" : name)}
+              >
+                {name} · {percent}%
+              </button>
+              <button
+                aria-label={name}
+                title={"Переименовать · " + name}
+                onClick={() => rename(name)}
+              >
+                <Pencil />
+              </button>
+            </div>
           ),
         )}
         <small>
@@ -193,10 +442,12 @@ export function Transcript({
           <div
             key={s.id}
             className={
-              "turn color" +
-              (speakers.indexOf(s.speaker) % 4) +
-              (target?.id === s.id ? " match" : "")
+              "turn " +
+              stats.colors.get(s.speaker) +
+              (speaker === s.speaker ? " highlighted" : "") +
+              (target?.id === s.id && time === s.seconds ? " targeted" : "")
             }
+            aria-current={activeId === s.id ? "time" : undefined}
             id={"turn-" + s.id}
           >
             {s.speaker !== m.segments[i - 1]?.speaker && (
@@ -252,7 +503,7 @@ export function Transcript({
                 />
               ) : (
                 <button className="turnText" onClick={() => edit(s.id)}>
-                  {s.text}
+                  {marked(s)}
                 </button>
               )}
             </div>
@@ -327,6 +578,57 @@ export function Transcript({
         />
       )}
       <div className="player" role="group" aria-label="Аудио встречи">
+        <div className="audio-position line">
+          <small>{clock(time)}</small>
+          <div className="audio-timeline grow">
+            {m.duration > 0 && (
+              <>
+                <span
+                  className="audio-waveform"
+                  style={{ clipPath: waveform }}
+                  aria-hidden="true"
+                >
+                  {stats.blocks.map(({ segment, start, end }) => (
+                    <span
+                      key={segment.id}
+                      className={
+                        "audio-block " + stats.colors.get(segment.speaker)
+                      }
+                      style={{
+                        left: (start / m.duration) * 100 + "%",
+                        width: ((end - start) / m.duration) * 100 + "%",
+                      }}
+                    />
+                  ))}
+                </span>
+                {m.bookmarks?.map((b) => (
+                  <span
+                    key={b.id}
+                    className="bookmark-tick"
+                    title={b.label || clock(b.at_ms / 1000)}
+                    style={{ left: (b.at_ms / 1000 / m.duration) * 100 + "%" }}
+                  />
+                ))}
+                <span
+                  className="audio-cursor"
+                  style={{ left: (time / m.duration) * 100 + "%" }}
+                />
+              </>
+            )}
+            <input
+              aria-label="Позиция аудио"
+              aria-valuetext={clock(time)}
+              type="range"
+              min={0}
+              max={m.duration}
+              step="0.01"
+              disabled={!m.duration}
+              value={time}
+              onChange={(e) => jump(+e.target.value)}
+            />
+          </div>
+          <small>{clock(m.duration)}</small>
+        </div>
         <div className="audioChannels" role="group" aria-label="Аудиоканал">
           {channels.map(([value, label]) => (
             <button
@@ -342,33 +644,60 @@ export function Transcript({
             </button>
           ))}
         </div>
-        <div className="line">
+        <div className="playback line">
           <button
+            aria-label="Назад на 15 секунд"
+            disabled={!m.duration}
+            onClick={() => jump(time - 15)}
+          >
+            <RotateCcw />
+            15
+          </button>
+          <button
+            className="primary"
             disabled={!m.duration || (!url && !api.demo)}
             aria-label={playing ? "Пауза аудио" : "Воспроизвести"}
             onClick={toggle}
           >
             {playing ? <Pause /> : <Play />}
           </button>
-          <small>{clock(time)}</small>
-          <input
-            aria-label="Позиция аудио"
-            className="grow"
-            type="range"
-            min={0}
-            max={m.duration}
-            value={time}
-            onChange={(e) => jump(+e.target.value)}
-          />
           <button
-            onClick={() => {
-              const next = speed === 2 ? 1 : speed + 0.5;
-              rate(next);
-              if (audio.current) audio.current.playbackRate = next;
-            }}
+            aria-label="Вперёд на 15 секунд"
+            disabled={!m.duration}
+            onClick={() => jump(time + 15)}
           >
-            {speed}x
+            15
+            <RotateCw />
           </button>
+          <div
+            className="playback-rates"
+            role="group"
+            aria-label="Скорость воспроизведения"
+          >
+            {[1, 1.25, 1.5, 2].map((value) => (
+              <button
+                key={value}
+                aria-pressed={speed === value}
+                aria-label={value + "x"}
+                title={speed === value ? "Переключить скорость" : value + "×"}
+                onClick={() => {
+                  // Preserve the original 1 → 1.5 → 2 → 1 shortcut on the active pill.
+                  const next =
+                    value !== speed
+                      ? value
+                      : speed === 2
+                        ? 1
+                        : speed < 1.5
+                          ? 1.5
+                          : 2;
+                  rate(next);
+                  if (audio.current) audio.current.playbackRate = next;
+                }}
+              >
+                {value}×
+              </button>
+            ))}
+          </div>
         </div>
       </div>
     </aside>
