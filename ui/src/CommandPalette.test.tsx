@@ -92,10 +92,16 @@ describe("Палитра команд", () => {
       "Планирование спринта",
     );
     choose("лебедева");
-    expect(screen.getByText("Анна Лебедева", { selector: "h2" })).toBeVisible();
+    expect(
+      screen.getByRole("heading", { level: 2, name: /Анна Лебедева/ }),
+    ).toBeVisible();
     choose("Спикер 3");
-    expect(screen.getByText("Спикер 3", { selector: "h2" })).toBeVisible();
-    expect(screen.getByText(/Встреч · 1 · Открытых задач/)).toBeVisible();
+    const speakerHeading = screen.getByRole("heading", {
+      level: 2,
+      name: /Спикер 3/,
+    });
+    expect(speakerHeading).toBeVisible();
+    expect(speakerHeading).toHaveTextContent(/Встреч · 1.*Открытых задач/);
     palette("Дизайн");
     fireEvent.click(dialog().getByRole("button", { name: "Дизайн" }));
     expect(screen.getByText("Дизайн", { selector: "h1" })).toBeVisible();
