@@ -38,7 +38,10 @@ pub use enhance::{
     enhance_meeting_if_unedited, estimate_tokens,
 };
 pub use provider::{CompletionRequest, HttpProvider, OutputLimit, Provider};
-pub use template::Template;
+pub use template::{
+    Template, TemplateDetail, delete_user_template, duplicate_template, list_templates_detailed,
+    save_user_template,
+};
 
 pub use cli::{Cancellation, CliProvider, find_cli, install_cli, login};
 pub use credentials::{CredentialNotFound, CredentialStore, OsCredentialStore, resolve_key};

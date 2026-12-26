@@ -99,6 +99,7 @@ mod dictation_worker;
 mod documents;
 mod downloads;
 mod import_worker;
+mod inbox_worker;
 mod settings;
 mod tray;
 use settings::{effective_config, policy_config};
@@ -1210,6 +1211,7 @@ pub fn run() -> Result<()> {
                 cloud_user_name,
                 cloud_disabled,
             );
+            app.manage(inbox_worker::Inbox::start(watcher_state.clone(), worker.clone())?);
             app.manage(worker);
             tray::setup(app)?;
             detect_worker::start(app.handle().clone());
@@ -1349,7 +1351,15 @@ pub fn run() -> Result<()> {
             summary_candidate,
             auto_summarize,
             ktalk_names,
-            calendar_events
+            calendar_events,
+            inbox_worker::pick_folder,
+            inbox_worker::watch_inbox_status,
+            inbox_worker::save_watch_inbox,
+            inbox_worker::scan_watch_inbox_now,
+            inbox_worker::list_templates_detailed,
+            inbox_worker::save_user_template,
+            inbox_worker::delete_user_template,
+            inbox_worker::duplicate_template
         ])
         .build(tauri::generate_context!())?
         .run(|app, event| {

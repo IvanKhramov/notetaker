@@ -46,6 +46,33 @@ impl NotetakerService {
         Ok(Self::new(Library::open(&settings.library)?, settings))
     }
 
+    pub fn list_templates_detailed(&self) -> Result<Vec<TemplateDetailDto>> {
+        notetaker_llm::list_templates_detailed(self.library.root())
+    }
+
+    pub fn save_user_template(
+        &self,
+        id: &str,
+        name: &str,
+        description: &str,
+        body: &str,
+    ) -> Result<TemplateDetailDto> {
+        notetaker_llm::save_user_template(self.library.root(), id, name, description, body)
+    }
+
+    pub fn delete_user_template(&self, id: &str) -> Result<()> {
+        notetaker_llm::delete_user_template(self.library.root(), id)
+    }
+
+    pub fn duplicate_template(
+        &self,
+        source_id: &str,
+        new_id: &str,
+        new_name: &str,
+    ) -> Result<TemplateDetailDto> {
+        notetaker_llm::duplicate_template(self.library.root(), source_id, new_id, new_name)
+    }
+
     fn meetings(&self, ids: &[Uuid]) -> Result<Vec<Meeting>> {
         let wanted: HashSet<_> = ids.iter().copied().collect();
         let mut found = HashMap::new();
@@ -667,4 +694,30 @@ fn task_at(meta: &MeetingMeta, summary: &str, line: usize) -> Result<Task> {
     task.meeting_id = meta.id;
     task.meeting_title.clone_from(&meta.title);
     Ok(task)
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::*;
+
+    #[test]
+    fn studio_uses_open_library_and_serializes_template_details() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let service = NotetakerService::new(Library::open(temp.path())?, AppSettings::default());
+        let original = service.save_user_template("demo", "Demo", "Description", "Instructions")?;
+        let copy = service.duplicate_template("demo", "copy", "Another")?;
+        let templates = service.list_templates_detailed()?;
+        assert!(templates.contains(&original));
+        assert!(templates.contains(&copy));
+        assert_eq!(
+            serde_json::to_value(copy)?,
+            serde_json::json!({
+                "id":"copy", "name":"Another", "description":"Description",
+                "body":"Instructions", "builtin":false, "path":temp.path().join(".templates/copy.md"),
+            })
+        );
+        service.delete_user_template("demo")?;
+        assert!(!service.list_templates_detailed()?.contains(&original));
+        Ok(())
+    }
 }

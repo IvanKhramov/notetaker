@@ -5,6 +5,8 @@ use notetaker_core::{Channel, MeetingMeta, Mode, Segment, app_config::RecordingS
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use notetaker_llm::TemplateDetail as TemplateDetailDto;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MeetingStatus {
