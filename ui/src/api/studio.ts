@@ -67,6 +67,7 @@ let templates: StudioTemplateDetail[] = [
   },
   {
     id: "brief",
+    path: null,
     name: "Кратко",
     builtin: true,
     description: "Короткий обзор",

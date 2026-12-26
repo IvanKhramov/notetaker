@@ -77,7 +77,7 @@ export function FollowUpModal({
         </p>
       )}
       {draft && (
-        <>
+        <div className="follow-up-preview">
           <textarea
             aria-label="Черновик follow-up"
             rows={10}
@@ -91,7 +91,7 @@ export function FollowUpModal({
           >
             <Copy /> Копировать
           </button>
-        </>
+        </div>
       )}
     </Modal>
   );

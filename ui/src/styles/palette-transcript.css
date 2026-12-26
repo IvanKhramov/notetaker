@@ -36,11 +36,27 @@
   border-color: transparent;
   padding-inline: 5px;
 }
-.command-field button,
+.command-field button {
+  padding: 5px;
+}
+.command-field kbd {
+  padding: 2px 7px;
+}
 .command-scope button {
   font-size: 12px;
   padding: 4px 8px;
   border-color: var(--line);
+}
+.app :is(.command-field, .turn-search) input:focus-visible {
+  border-color: transparent;
+  box-shadow: none;
+}
+.command-field:has(input:focus-visible) {
+  border-color: var(--green);
+}
+.turn-search:has(input:focus-visible) {
+  border-color: var(--green);
+  box-shadow: 0 0 0 3px var(--ring);
 }
 .command-scope {
   padding: 10px 18px 0;
@@ -120,6 +136,17 @@
   background: var(--green);
 }
 
+.follow-up-preview {
+  display: grid;
+  justify-items: end;
+  gap: 12px;
+  margin-top: 12px;
+}
+.follow-up-preview textarea {
+  padding: 14px 16px;
+  resize: vertical;
+}
+
 /* Speaker shares and transcript */
 .color4 {
   --speaker: #56acb3;
@@ -153,6 +180,9 @@
   overflow: auto;
   padding-top: 10px;
 }
+main:has(.transcript) footer::before {
+  display: none;
+}
 .transcript > :not(.turns, .speakers) {
   flex: none;
 }
@@ -176,7 +206,7 @@
   padding: 5px 10px;
 }
 .transcript .turns {
-  min-height: 84px;
+  min-height: 80px;
   scroll-padding-block: 12px;
   scrollbar-gutter: stable;
 }
@@ -227,11 +257,45 @@
   opacity: 0.55;
 }
 .transcript .speakers {
+  flex-shrink: 0;
   gap: 5px;
   padding-inline: 1px;
   max-height: min(120px, 18dvh);
   min-height: 38px;
   align-content: flex-start;
+}
+@media (max-height: 720px) {
+  .transcript {
+    padding-top: 4px;
+  }
+  .turn-search {
+    margin-block: 3px 5px;
+  }
+  .transcript .speakers {
+    margin-block: 4px;
+    padding-block: 2px;
+    gap: 3px;
+    max-height: 84px;
+  }
+  .transcript .speakers button {
+    padding-block: 3px;
+  }
+  .transcript .turn {
+    padding-block: 3px;
+  }
+  .turn button {
+    padding-block: 2px;
+    line-height: 1.4;
+  }
+  .transcript .jump {
+    padding-block: 3px;
+  }
+  .transcript .player {
+    padding-top: 3px;
+  }
+  .audio-position.line {
+    margin-bottom: 3px;
+  }
 }
 .talk-pill {
   max-width: 100%;

@@ -236,6 +236,9 @@ input[type="checkbox"] {
 input[type="range"] {
   padding: 0;
 }
+:is(.command-field, .turn-search, .studio-search) input::placeholder {
+  color: var(--muted);
+}
 .line,
 .item {
   display: flex;
@@ -983,7 +986,12 @@ mark,
   margin-inline: 12px;
   padding-inline: 16px;
 }
+.meeting-sheet {
+  container-type: size;
+}
 .actions {
+  position: relative;
+  justify-content: flex-end;
   gap: 4px;
   margin-inline: -10px;
   padding-block: 12px;
@@ -999,6 +1007,15 @@ mark,
 .modes select {
   padding: 6px 8px;
   font-size: 13px;
+}
+@container (max-width: 740px) {
+  .actions {
+    column-gap: 2px;
+  }
+  .actions button,
+  .actions select {
+    padding-inline: 5px;
+  }
 }
 .actions button:hover,
 .meta button:hover {
@@ -1130,7 +1147,7 @@ li[data-checked="true"] > div > p {
   margin-bottom: 24px;
 }
 .transcript {
-  flex: 0 0 clamp(300px, 39%, 480px);
+  flex: 0 0 clamp(326px, 39%, 480px);
   border-left: 1px solid var(--line);
   padding: 16px 14px 0;
   background: var(--paper);
@@ -1719,14 +1736,6 @@ pre {
   .library-actions button {
     padding-inline: 8px;
   }
-  .workspace:has(.transcript) .actions .menu {
-    left: 0;
-    right: auto;
-  }
-  .workspace:has(.transcript) .actions .popup:last-child .menu {
-    left: auto;
-    right: 0;
-  }
   .active button {
     padding: 6px 4px;
   }
@@ -1766,6 +1775,14 @@ pre {
   }
   .meeting-sheet {
     padding-inline: 16px;
+  }
+  .task-form .grow {
+    flex-basis: 100%;
+  }
+  .column .task-form select {
+    flex: 1;
+    max-width: 100%;
+    text-overflow: ellipsis;
   }
   .task {
     flex-wrap: wrap;
@@ -1850,9 +1867,6 @@ pre {
   .library-actions button {
     font-size: 12px;
     padding-inline: 6px;
-  }
-  .task-form .grow {
-    flex-basis: 100%;
   }
   .task .grow {
     flex-basis: 70%;
@@ -2035,8 +2049,21 @@ dialog textarea {
   width: 100%;
 }
 .actions .menu {
-  max-height: 64dvh;
+  max-height: min(64dvh, max(140px, 100cqh - 120px));
   overflow: auto;
+}
+/* Keep menus inside the sheet when toolbar buttons wrap onto another row. */
+.actions .popup:not(.split) {
+  position: static;
+}
+.actions .popup:not(.split) .menu {
+  top: auto;
+  margin-top: 6px;
+  max-width: 100%;
+}
+.actions .split .menu {
+  width: 100%;
+  min-width: 0;
 }
 
 /* Preferences and first launch */
