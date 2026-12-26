@@ -186,7 +186,8 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     if (page === "Чат" && !focusMode) input.current?.focus();
   }, [page, focusMode]);
   const queue = useRef(Promise.resolve());
-  const pendingSave = useRef<Promise<void> | undefined>(undefined);
+  const pendingSaves = useRef(new Set<Promise<void>>());
+  const folderBatch = useRef<{ before: Meeting; next: Meeting }[]>([]);
   const tasks = useMemo(
     () => library.meetings.flatMap(tasksOf),
     [library.meetings],
@@ -352,7 +353,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   function enqueue(work: () => Promise<void>) {
     status("Сохранение…");
     const next = queue.current.then(work);
-    pendingSave.current = next;
+    pendingSaves.current.add(next);
     const queued = next.then(
       () => {
         if (queue.current === queued) status("Сохранено");
@@ -363,10 +364,14 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
       },
     );
     void queued.finally(() => {
-      if (pendingSave.current === next) pendingSave.current = undefined;
+      pendingSaves.current.delete(next);
     });
     queue.current = queued;
     return next;
+  }
+  async function waitForSaves() {
+    // The queue recovers after each error, so its tail alone can hide a failed edit.
+    while (pendingSaves.current.size) await Promise.all(pendingSaves.current);
   }
   useEffect(() => {
     if (!api.appInfo) return;
@@ -585,6 +590,38 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   function save(m: Meeting, changes: Partial<Meeting>) {
     const next = { ...m, ...changes };
     replace(next);
+    if (changes.folder !== undefined && Object.keys(changes).length === 1) {
+      // LibraryView calls save synchronously for each selected meeting.
+      const batch = folderBatch.current;
+      batch.push({ before: m, next });
+      if (batch.length > 1) return;
+      queueMicrotask(() => {
+        folderBatch.current = [];
+      });
+      enqueue(async () => {
+        const failures: string[] = [];
+        for (const { before, next } of batch) {
+          try {
+            await api.save(next, before);
+          } catch (e) {
+            failures.push(`${before.title}: ${String(e)}`);
+            set((old) => ({
+              ...old,
+              meetings: old.meetings.map((item) =>
+                item.id === before.id && item.folder === next.folder
+                  ? { ...item, folder: before.folder }
+                  : item,
+              ),
+            }));
+          }
+        }
+        if (failures.length)
+          throw new Error(
+            `Не удалось переместить встреч · ${failures.length}. ${failures.join(" · ")}`,
+          );
+      });
+      return;
+    }
     enqueue(() => api.save(next, m)).catch(() => replace(m));
   }
   function addFolder(name: string) {
@@ -618,6 +655,11 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   async function trashMany(list: Meeting[]) {
     const targets = list.filter((m) => m.id !== recording?.id);
     if (!targets.length) return;
+    try {
+      await waitForSaves();
+    } catch {
+      return; // enqueue already reported the failed save.
+    }
     if (targets.length === 1) {
       trash(targets[0]);
       return;
@@ -644,14 +686,28 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     if (page === "Встреча" && movedIds.has(id)) go("Встречи");
     message({
       text: `В корзине встреч · ${moved.length}${failure}`,
-      undo: () => {
-        enqueue(async () => {
-          for (const m of [...moved].reverse()) {
-            await api.restore(m.id);
-            set((old) => ({ ...old, meetings: [m, ...old.meetings] }));
-          }
-        }).catch(error);
-      },
+      undo: () => restoreMany([...moved].reverse()),
+    });
+  }
+  function restoreMany(targets: Meeting[]) {
+    const failed: Meeting[] = [];
+    enqueue(async () => {
+      let reason = "";
+      for (const m of targets) {
+        try {
+          await api.restore(m.id);
+          set((old) => ({ ...old, meetings: [m, ...old.meetings] }));
+        } catch (e) {
+          failed.push(m);
+          reason ||= String(e);
+        }
+      }
+      if (failed.length) throw new Error(reason);
+    }).catch((e) => {
+      message({
+        text: `Не удалось восстановить встреч · ${failed.length}. ${e.message}. Повторите отмену.`,
+        undo: () => restoreMany(failed),
+      });
     });
   }
   function deleteAudio(m: Meeting) {
@@ -930,6 +986,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
           go("Поиск", folder);
           break;
         case "f":
+          if (editing && !editing.matches('[contenteditable="false"]')) return;
           if (!e.shiftKey || e.altKey || page !== "Встреча" || !current) return;
           if (!e.repeat) setFocusMode((v) => !v);
           break;
@@ -1030,7 +1087,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         policy,
         saveCalls,
         enqueue,
-        waitForSaves: () => pendingSave.current ?? queue.current,
+        waitForSaves,
         replace,
         refreshDiagnostics: () => recheck((n) => n + 1),
         importRecording: () => importPaths([]),

@@ -4,6 +4,7 @@ use chrono::{TimeZone, Utc};
 use notetaker_core::{
     Channel, Library, Meeting, MeetingMeta, Result, Segment, Source, SpeakerId, Transcript,
     build_topic_timeline, calendar::EventLink, find_related_meetings,
+    relations::find_related_meetings_by_path_in,
 };
 use uuid::Uuid;
 
@@ -58,6 +59,25 @@ fn combines_calendar_participants_folder_and_text_without_returning_self() -> Re
     assert_eq!(rows[1].reasons, ["Та же папка"]);
     assert_eq!(find_related_meetings(&library, id, 1, None)?, rows[..1]);
     assert!(find_related_meetings(&library, id, 0, None)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn exact_target_path_distinguishes_copies_with_the_same_uuid() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let library = Library::open(root.path())?;
+    let first = create(&library, 1, "Redis", &[])?;
+    let second = create(&library, 2, "Postgres", &[])?;
+    let id = first.read_meta()?.id;
+    second.update_meta(|m| m.id = id)?;
+    let redis = create(&library, 3, "Redis", &[])?;
+    let postgres = create(&library, 4, "Postgres", &[])?;
+    for (target, peer) in [(&first, &redis), (&second, &postgres)] {
+        let rows =
+            find_related_meetings_by_path_in(library.list_meetings_with_meta()?, target.path(), 5)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, peer.read_meta()?.id);
+    }
     Ok(())
 }
 

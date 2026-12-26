@@ -1,6 +1,7 @@
 //! Offline, read-only relations. Filter the corpus before reading content or
 //! computing document frequencies, since even a score can reveal hidden data.
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -236,7 +237,28 @@ pub fn find_related_meetings_in(
     target_id: Uuid,
     limit: usize,
 ) -> Result<Vec<RelatedMeeting>> {
-    let Some(index) = meetings.iter().position(|(_, meta)| meta.id == target_id) else {
+    let index = meetings.iter().position(|(_, meta)| meta.id == target_id);
+    related_at(meetings, index, limit)
+}
+
+/// Select the exact copy from the scoped listing, even when UUIDs repeat.
+pub fn find_related_meetings_by_path_in(
+    meetings: Vec<(Meeting, MeetingMeta)>,
+    target_path: &Path,
+    limit: usize,
+) -> Result<Vec<RelatedMeeting>> {
+    let index = meetings
+        .iter()
+        .position(|(meeting, _)| meeting.path() == target_path);
+    related_at(meetings, index, limit)
+}
+
+fn related_at(
+    meetings: Vec<(Meeting, MeetingMeta)>,
+    index: Option<usize>,
+    limit: usize,
+) -> Result<Vec<RelatedMeeting>> {
+    let Some(index) = index else {
         return Ok(Vec::new());
     };
     if limit == 0 {
@@ -270,7 +292,7 @@ pub fn find_related_meetings_in(
     let target = docs.swap_remove(index);
     let mut rows: Vec<_> = docs
         .into_iter()
-        .filter(|doc| doc.meta.id != target_id)
+        .filter(|doc| doc.meta.id != target.meta.id)
         .filter_map(|doc| target.related(doc))
         .collect();
     rows.sort_by(|a, b| {

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { Volume2 } from "lucide-react";
 import {
   demoAudio,
@@ -168,24 +169,64 @@ export function Readiness() {
 
 type CheckView = {
   running: boolean;
+  stopping?: boolean;
   sample?: AudioSample;
   error?: string;
   stopped?: boolean;
 };
 
+// The regular cleanup detaches the channel immediately. For an interactive
+// stop we need its final sample, sent after the capture reservation is dropped.
+function startNativeCheck(
+  update: (sample: AudioSample) => void,
+  fail: (message: string) => void,
+) {
+  let finish!: () => void;
+  const finished = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const samples = new Channel<AudioSample>((sample) => {
+    if (!sample.running) finish();
+    update(sample);
+  });
+  const started = invoke<void>("start_audio_check", {
+    durationSecs: 5,
+    samples,
+  });
+  started.catch((e) => fail(String(e)));
+  return async () => {
+    await started;
+    try {
+      await invoke("stop_audio_check", { channelId: samples.id });
+    } finally {
+      await finished;
+    }
+  };
+}
+
 export function AudioCheckCard({ settings = false }: { settings?: boolean }) {
   const { recording } = useWorkspace();
-  const [{ running, sample, error, stopped }, show] = useState<CheckView>({
-    running: false,
-  });
-  const cancel = useRef<(() => void) | undefined>(undefined);
-  useEffect(() => () => cancel.current?.(), []);
+  const [{ running, stopping, sample, error, stopped }, show] =
+    useState<CheckView>({
+      running: false,
+    });
+  const cancel = useRef<(() => void | Promise<void>) | undefined>(undefined);
+  useEffect(
+    () => () => {
+      const cleanup = cancel.current;
+      cancel.current = undefined;
+      void cleanup?.()?.catch(() => {});
+    },
+    [],
+  );
 
   function start() {
     show({ running: true });
     try {
-      const cleanup = startAudioCheck(
+      const begin = demoAudio() ? startAudioCheck : startNativeCheck;
+      const cleanup = begin(
         (sample) => {
+          if (cancel.current !== cleanup) return;
           show(
             sample.error
               ? { running: false, error: sample.summary }
@@ -204,9 +245,17 @@ export function AudioCheckCard({ settings = false }: { settings?: boolean }) {
       show({ running: false, error: String(e) });
     }
   }
-  function stop() {
-    cancel.current?.();
-    show({ running: false, stopped: true });
+  async function stop() {
+    const cleanup = cancel.current;
+    if (!cleanup) return;
+    cancel.current = undefined;
+    show({ running: false, stopping: true });
+    try {
+      await cleanup();
+      show({ running: false, stopped: true });
+    } catch (e) {
+      show({ running: false, error: String(e) });
+    }
   }
 
   const seconds = sample
@@ -233,11 +282,15 @@ export function AudioCheckCard({ settings = false }: { settings?: boolean }) {
         <div className="line wrap">
           <button
             className="primary"
-            disabled={running || !!recording}
+            disabled={running || stopping || !!recording}
             onClick={start}
           >
             <Volume2 />
-            {running ? "Осталось " + seconds + " с" : "Проверить звук · 5 с"}
+            {stopping
+              ? "Остановка…"
+              : running
+                ? "Осталось " + seconds + " с"
+                : "Проверить звук · 5 с"}
           </button>
           {running && <button onClick={stop}>Остановить проверку</button>}
         </div>

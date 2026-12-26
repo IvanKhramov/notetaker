@@ -468,16 +468,24 @@ impl Server {
                     .path
                     .and_then(|p| self.library.root().join(p).canonicalize().ok());
                 let sources = self.relation_sources(folder.as_deref(), exclude_local)?;
-                let id = sources
-                    .iter()
-                    .find(|(meeting, meta)| {
-                        input.id.as_deref() == Some(&meta.id.to_string())
-                            || requested.as_deref() == Some(meeting.path())
-                    })
-                    .map(|(_, meta)| meta.id)
+                let mut matches = sources.iter().filter(|(meeting, meta)| {
+                    input.id.as_deref() == Some(&meta.id.to_string())
+                        || requested.as_deref() == Some(meeting.path())
+                });
+                let (target, _) = matches
+                    .next()
                     .context(Validation("Встреча не найдена или недоступна"))?;
+                ensure!(
+                    matches.next().is_none(),
+                    Validation("Несколько встреч с таким id. Укажите path нужной встречи")
+                );
+                let path = target.path().to_owned();
                 Ok(serde_json::to_value(
-                    notetaker_core::relations::find_related_meetings_in(sources, id, input.limit)?,
+                    notetaker_core::relations::find_related_meetings_by_path_in(
+                        sources,
+                        &path,
+                        input.limit,
+                    )?,
                 )?)
             }
             "topic_timeline" => {
@@ -1507,6 +1515,46 @@ mod tests {
             assert_eq!(response.contains("list_recent"), status == 200);
         }
     }
+    #[test]
+    fn related_meetings_require_path_for_duplicate_visible_ids() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path())?;
+        let create = |title: &str| {
+            let mut meta = MeetingMeta::new(title, chrono::Utc::now());
+            meta.mode = Mode::Hybrid;
+            library.create_meeting(meta)
+        };
+        let first = create("Redis")?;
+        let second = create("Postgres")?;
+        let peer = create("Redis Cluster")?;
+        let id = first.read_meta()?.id;
+        second.update_meta(|m| m.id = id)?;
+        let server = Server {
+            library,
+            scope_folder: None,
+            exclude_local: true,
+            allow_safe_writes: false,
+            preferences: Box::new(|| Ok(Preferences::default())),
+        };
+        let error = server
+            .call("get_related_meetings", json!({"id":id}))
+            .unwrap_err();
+        assert!(error.is::<Validation>() && error.to_string().contains("path"));
+        let rows = server.call("get_related_meetings", json!({"path":first.path()}))?;
+        assert_eq!(rows[0]["id"], json!(peer.read_meta()?.id));
+        assert_eq!(
+            server.call("get_related_meetings", json!({"path":second.path()}))?,
+            json!([])
+        );
+        second.update_meta(|m| m.mode = Mode::Local)?;
+        // Excluding the copy also changes IDF. Compare within the same scope.
+        assert_eq!(
+            server.call("get_related_meetings", json!({"id":id}))?,
+            server.call("get_related_meetings", json!({"path":first.path()}))?
+        );
+        Ok(())
+    }
+
     #[test]
     fn relation_tools_filter_before_scoring_matching_and_limiting() -> Result<()> {
         let root = tempfile::tempdir()?;

@@ -31,6 +31,15 @@ const batch = () =>
 const sprint = "Планирование спринта";
 const retro = "Ретроспектива";
 
+function delaySave(api: Awaited<ReturnType<typeof launch>>) {
+  let reject!: (error: Error) => void;
+  const pending = new Promise<void>((_, fail) => {
+    reject = fail;
+  });
+  const save = vi.spyOn(api, "save").mockReturnValueOnce(pending);
+  return { save, reject };
+}
+
 describe("Сочетания клавиш", () => {
   it("открывает справку по ?, показывает настроенные клавиши и закрывается по Esc", async () => {
     const api = await launch();
@@ -92,6 +101,31 @@ describe("Сочетания клавиш", () => {
 });
 
 describe("Режим фокуса", () => {
+  it("оставляет Ctrl/Cmd+Shift+F редактору и полям ввода", async () => {
+    await launch();
+    click(/^Планирование спринта/);
+    const editor = render(
+      <>
+        <textarea data-testid="plain" />
+        <div contentEditable>
+          <span data-testid="nested" />
+        </div>
+      </>,
+    );
+    for (const target of [
+      screen.getByLabelText("Название встречи"),
+      editor.getByTestId("plain"),
+      editor.getByTestId("nested"),
+    ]) {
+      for (const modifier of [{ ctrlKey: true }, { metaKey: true }]) {
+        expect(
+          fireEvent.keyDown(target, { key: "F", shiftKey: true, ...modifier }),
+        ).toBe(true);
+        expect(button("Режим фокуса")).toBeVisible();
+      }
+    }
+  });
+
   it("срабатывает только во встрече, не конфликтует с поиском и сохраняет черновик", async () => {
     await launch();
     const focus = () =>
@@ -180,6 +214,73 @@ describe("Действия с выбранными встречами", () => {
     }
   });
 
+  it("не отправляет группу в корзину после ошибки ожидающего сохранения", async () => {
+    const api = await launch();
+    const { save, reject } = delaySave(api);
+    const trash = vi.spyOn(api, "trash");
+    click(/^Планирование спринта/);
+    fireEvent.change(screen.getByLabelText("Название встречи"), {
+      target: { value: "Черновик" },
+    });
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    click("Назад");
+    // A successful save queued behind the failed one must not mask the error.
+    click(/^Ретроспектива/);
+    fireEvent.change(screen.getByLabelText("Название встречи"), {
+      target: { value: "Итоги" },
+    });
+    click("Назад");
+    select("Черновик");
+    select("Итоги");
+    click("В корзину");
+    expect(trash).not.toHaveBeenCalled();
+    await act(async () => reject(new Error("Не удалось сохранить")));
+    expect(screen.getByText(/Не удалось сохранить/)).toBeVisible();
+    expect(trash).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Выбрать " + sprint)).toBeVisible();
+    expect(screen.getByLabelText("Выбрать Итоги")).toBeVisible();
+  });
+
+  it("откатывает только папку и сообщает обо всех ошибках переноса", async () => {
+    const api = await launch();
+    const { save, reject } = delaySave(api);
+    save.mockRejectedValueOnce(new Error("Нет доступа"));
+    select(sprint);
+    select(retro);
+    fireEvent.change(screen.getByLabelText("Переместить в папку"), {
+      target: { value: "Дизайн" },
+    });
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    click(/^Планирование спринта/);
+    expect(screen.getByLabelText("Папка встречи")).toHaveValue("Дизайн");
+    fireEvent.change(screen.getByLabelText("Название встречи"), {
+      target: { value: "Новое название" },
+    });
+    await act(async () => reject(new Error("Ошибка диска")));
+    expect(screen.getByText(/Ошибка диска.*Нет доступа/)).toBeVisible();
+    expect(screen.getByLabelText("Папка встречи")).toHaveValue("Команда");
+    expect(screen.getByLabelText("Название встречи")).toHaveValue(
+      "Новое название",
+    );
+  });
+
+  it("не отменяет более поздний выбор папки", async () => {
+    const api = await launch();
+    const { save, reject } = delaySave(api);
+    select(sprint);
+    fireEvent.change(screen.getByLabelText("Переместить в папку"), {
+      target: { value: "Дизайн" },
+    });
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    click(/^Планирование спринта/);
+    fireEvent.change(screen.getByLabelText("Папка встречи"), {
+      target: { value: "" },
+    });
+    await act(async () => reject(new Error("Ошибка диска")));
+    expect(screen.getByLabelText("Папка встречи")).toHaveValue("");
+    expect(save).toHaveBeenCalledTimes(2);
+  });
+
   it("отменяет перенос в корзину всей группы одной кнопкой", async () => {
     const api = await launch();
     const before = await api.load();
@@ -198,6 +299,25 @@ describe("Действия с выбранными встречами", () => {
     expect((await api.load()).meetings).toEqual(
       expect.arrayContaining(before.meetings),
     );
+  });
+
+  it("продолжает восстановление после ошибки и повторяет отмену только для оставшихся", async () => {
+    const api = await launch();
+    const restore = vi
+      .spyOn(api, "restore")
+      .mockRejectedValueOnce(new Error("Ошибка диска"));
+    select(sprint);
+    select(retro);
+    click("В корзину");
+    await screen.findByText("В корзине встреч · 2");
+    click("Отменить");
+    await screen.findByText(/Не удалось восстановить встреч · 1/);
+    expect(screen.getByLabelText("Выбрать " + sprint)).toBeVisible();
+    expect(screen.queryByLabelText("Выбрать " + retro)).toBeNull();
+    click("Отменить");
+    await screen.findByLabelText("Выбрать " + retro);
+    expect(restore.mock.calls).toEqual([["4"], ["demo"], ["4"]]);
+    expect(screen.queryByText(/Не удалось восстановить/)).toBeNull();
   });
 
   it("при частичной ошибке показывает результат и отменяет только выполненный перенос", async () => {

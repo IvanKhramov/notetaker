@@ -16,11 +16,14 @@ afterEach(() => vi.unstubAllGlobals());
 const click = (name: string | RegExp) =>
   fireEvent.click(screen.getByRole("button", { name }));
 
-function native() {
+function native(admission?: Promise<void>) {
   let samples: Channel<AudioSample>;
   const invoke = vi.fn(
     async (command: string, args: { samples: Channel<AudioSample> }) => {
-      if (command === "start_audio_check") samples = args.samples;
+      if (command === "start_audio_check") {
+        samples = args.samples;
+        await admission;
+      }
     },
   );
   vi.stubGlobal("__TAURI_INTERNALS__", { invoke, transformCallback: () => 42 });
@@ -117,19 +120,49 @@ describe("Проверка звука", () => {
     );
     send({ mic_clipping: true });
     expect(screen.queryByText(/Клиппинг/)).toBeNull();
-    expect(screen.getByText("Проверка остановлена")).toBeVisible();
+    send({ running: false });
+    expect(await screen.findByText("Проверка остановлена")).toBeVisible();
     expect(screen.getByLabelText("Микрофон")).toHaveValue(0);
+  });
+
+  it("не разрешает повторный запуск до завершения запуска и освобождения захвата", async () => {
+    await welcome();
+    let admit!: () => void;
+    const started = new Promise<void>((resolve) => {
+      admit = resolve;
+    });
+    const { invoke, send } = native(started);
+    click(/Проверить звук/);
+    click("Остановить проверку");
+    const stopping = screen.getByRole("button", { name: "Остановка…" });
+    expect(stopping).toBeDisabled();
+    fireEvent.click(stopping);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    await act(async () => admit());
+    expect(invoke).toHaveBeenLastCalledWith(
+      "stop_audio_check",
+      { channelId: 42 },
+      undefined,
+    );
+    send({ mic_clipping: true });
+    expect(screen.queryByText(/Клиппинг/)).toBeNull();
+    expect(stopping).toBeDisabled();
+    fireEvent.click(stopping);
+    expect(invoke).toHaveBeenCalledTimes(2);
+    send({ running: false });
+    expect(await screen.findByText(/Проверить звук/)).toBeEnabled();
+    click(/Проверить звук/);
+    expect(invoke).toHaveBeenCalledTimes(3);
+    send({ running: false });
   });
 
   it("останавливает захват при закрытии до ответа на запуск", async () => {
     const view = await welcome();
-    const { invoke } = native();
     let admit!: () => void;
-    invoke.mockImplementationOnce(
-      () =>
-        new Promise<void>((resolve) => {
-          admit = resolve;
-        }),
+    const { invoke } = native(
+      new Promise<void>((resolve) => {
+        admit = resolve;
+      }),
     );
     click(/Проверить звук/);
     view.unmount();
