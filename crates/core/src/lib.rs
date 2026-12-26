@@ -24,6 +24,7 @@ mod export;
 pub use audio_export::AudioChannel;
 pub mod local_llm;
 pub mod policy;
+pub mod report_export;
 pub use excerpt::plain_excerpt;
 mod identity;
 mod index;

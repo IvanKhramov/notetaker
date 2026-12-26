@@ -8,8 +8,12 @@ pub enum ExportFormat {
     Vtt,
     Csv,
     Json,
+    Html,
+    Obsidian,
 }
 impl ExportFormat {
+    /// Formats that can be produced from a transcript alone. Reports also
+    /// require the meeting's metadata and notes.
     pub const ALL: [Self; 6] = [
         Self::Md,
         Self::Txt,
@@ -26,16 +30,22 @@ impl ExportFormat {
             Self::Vtt => "vtt",
             Self::Csv => "csv",
             Self::Json => "json",
+            Self::Html => "html",
+            Self::Obsidian => "md",
         }
     }
 }
 impl std::str::FromStr for ExportFormat {
     type Err = String;
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        Self::ALL
-            .into_iter()
-            .find(|f| f.extension() == value)
-            .ok_or_else(|| "Формат: md|txt|srt|vtt|csv|json".into())
+        match value {
+            "html" => Ok(Self::Html),
+            "obsidian" => Ok(Self::Obsidian),
+            _ => Self::ALL
+                .into_iter()
+                .find(|f| f.extension() == value)
+                .ok_or_else(|| "Формат: md|txt|srt|vtt|csv|json|html|obsidian".into()),
+        }
     }
 }
 
@@ -57,7 +67,7 @@ fn subtitle_text(text: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
-fn markdown_text(text: &str) -> String {
+pub(crate) fn markdown_text(text: &str) -> String {
     text.replace('\\', "\\\\")
         .replace(['\r', '\n'], " ")
         .replace('&', "&amp;")
@@ -75,6 +85,13 @@ fn csv(text: &str) -> String {
 
 impl Transcript {
     pub fn export(&self, format: ExportFormat) -> Result<String> {
+        if matches!(format, ExportFormat::Html | ExportFormat::Obsidian) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "HTML and Obsidian reports require a meeting",
+            )
+            .into());
+        }
         let timeline = self.speaker_timeline();
         let mut output = match format {
             ExportFormat::Vtt => "WEBVTT\n\n".into(),
@@ -118,7 +135,7 @@ impl Transcript {
                     csv(&segment.name),
                     csv(&segment.text)
                 )),
-                ExportFormat::Json => unreachable!(),
+                ExportFormat::Json | ExportFormat::Html | ExportFormat::Obsidian => unreachable!(),
             }
         }
         if format == ExportFormat::Md && !self.bookmarks.is_empty() {
