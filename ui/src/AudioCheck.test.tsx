@@ -24,6 +24,8 @@ function native(admission?: Promise<void>) {
   const invoke = vi.fn(
     async (command: string, args: { samples: Channel<AudioSample> }) => {
       if (command === "audio_check_status") return { running: false };
+      if (command === "list_templates" || command === "list_templates_detailed")
+        return [];
       if (command === "start_audio_check") {
         samples = args.samples;
         await admission;

@@ -132,7 +132,8 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   const templateRequest = useRef(0);
   async function reloadTemplates() {
     const request = ++templateRequest.current;
-    const list = await api.templates();
+    const raw = await api.templates();
+    const list = Array.isArray(raw) ? raw : [];
     if (request !== templateRequest.current) return;
     setTemplates(list);
     configure((old) => ({
