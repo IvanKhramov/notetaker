@@ -12,6 +12,8 @@ pub mod folders;
 mod people;
 pub mod sharing;
 pub use people::{PeopleEdits, Person, person_from_name, resolve_people};
+pub mod relations;
+pub use relations::{RelatedMeeting, TopicMention, build_topic_timeline, find_related_meetings};
 mod relationships;
 pub use relationships::{CarryOver, MeetingSummary, PersonPage, Series, decisions};
 mod digest;

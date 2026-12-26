@@ -5,6 +5,7 @@ use notetaker_core::{Channel, MeetingMeta, Mode, Segment, app_config::RecordingS
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use notetaker_core::{RelatedMeeting as RelatedMeetingDto, TopicMention as TopicMentionDto};
 pub use notetaker_llm::TemplateDetail as TemplateDetailDto;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
