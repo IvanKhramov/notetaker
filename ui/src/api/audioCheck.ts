@@ -46,26 +46,49 @@ export function startAudioCheck(
     return () => window.clearInterval(timer);
   }
 
-  const samples = new Channel<AudioSample>(update);
+  let finish!: () => void;
+  const finished = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const samples = new Channel<AudioSample>((sample) => {
+    if (!sample.running) finish();
+    update(sample);
+  });
   const started = invoke<void>("start_audio_check", {
     durationSecs: 5,
     samples,
   });
-  let cancelled = false;
-  started.catch((e) => {
-    if (!cancelled) fail(String(e));
-  });
+  started.catch((e) => fail(String(e)));
   return () => {
-    if (cancelled) return;
-    cancelled = true;
-    samples.onmessage = () => {};
-    // Wait for admission. A delayed cleanup must never stop a newer check.
-    void started.then(
-      () =>
-        invoke("stop_audio_check", { channelId: samples.id }).catch((e) =>
-          fail(String(e)),
-        ),
-      () => {}, // Rejected starts have no capture to stop.
-    );
+    // Capture is released before the final sample, not when stop returns.
+    const stopping = started
+      .then(async () => {
+        try {
+          await invoke("stop_audio_check", { channelId: samples.id });
+        } finally {
+          await finished;
+        }
+      })
+      .finally(() => {
+        if (pendingStop === stopping) pendingStop = undefined;
+      });
+    pendingStop = stopping;
+    return stopping;
   };
+}
+
+let pendingStop: Promise<void> | undefined;
+
+export function resetAudioCheckForTests() {
+  pendingStop = undefined;
+}
+
+export async function audioCheckRunning() {
+  // An idle status can race with an earlier start still awaiting admission.
+  const cleanup = pendingStop;
+  try {
+    return (await invoke<{ running: boolean }>("audio_check_status")).running;
+  } finally {
+    await cleanup;
+  }
 }

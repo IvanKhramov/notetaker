@@ -3,7 +3,9 @@ import { ArrowUpRight, Copy, Folder, Plus, Search, Users } from "lucide-react";
 import "../styles/studio-settings.css";
 import "../styles/relations.css";
 import {
+  inTopicFolder,
   scheduleRelationRead,
+  topicPattern,
   topicTimeline,
   type TopicMention,
 } from "../api/relations";
@@ -357,27 +359,22 @@ export function Digest() {
 }
 
 function highlight(excerpt: string, query: string) {
-  const needle = query.toLowerCase().replace(/\s+/g, " ");
-  if (!needle) return excerpt;
+  if (!query) return excerpt;
+  const pattern = topicPattern(query.replace(/\s+/g, " "));
   // The service flattens Markdown to one line. Keep the matching section
   // without exposing the next heading and its unrelated tasks.
   const section = excerpt
     .split(/(?:^|\s)#{1,6}\s+/)
-    .find((part) => part.toLowerCase().includes(needle));
+    .find((part) => part.search(pattern) >= 0);
   if (section) excerpt = section.trim();
-  const text = excerpt.toLowerCase();
   const parts = [];
   let from = 0;
-  for (
-    let at = text.indexOf(needle);
-    at >= 0;
-    at = text.indexOf(needle, from)
-  ) {
+  for (const match of excerpt.matchAll(pattern)) {
     parts.push(
-      excerpt.slice(from, at),
-      <mark key={at}>{excerpt.slice(at, at + needle.length)}</mark>,
+      excerpt.slice(from, match.index),
+      <mark key={match.index}>{match[0]}</mark>,
     );
-    from = at + needle.length;
+    from = match.index + match[0].length;
   }
   return [...parts, excerpt.slice(from)];
 }
@@ -397,7 +394,7 @@ function matchCount(n: number) {
 }
 
 function TopicTimeline() {
-  const { library, open, waitForSaves } = useWorkspace();
+  const { library, open, notify, waitForSaves } = useWorkspace();
   const [search, setSearch] = useState("");
   const [folder, setFolder] = useState("");
   const [rows, setRows] = useState<TopicMention[]>();
@@ -415,6 +412,20 @@ function TopicTimeline() {
       setFailure(String(e)),
     );
   }, [library.meetings.length, query, folder]);
+
+  function openMention(row: TopicMention) {
+    const targetFolder = row.folder ?? "";
+    if (
+      !inTopicFolder(targetFolder, folder || null) ||
+      !library.meetings.some(
+        (m) => m.id === row.meeting_id && m.folder === targetFolder,
+      )
+    ) {
+      notify("Встреча не найдена в указанной папке. Обновите поиск.");
+      return;
+    }
+    open(row.meeting_id);
+  }
 
   return (
     <section className="topic-timeline">
@@ -461,7 +472,7 @@ function TopicTimeline() {
               </time>
               <div className="topic-entry">
                 <div className="line wrap">
-                  <button onClick={() => open(row.meeting_id)}>
+                  <button onClick={() => openMention(row)}>
                     {row.title}
                     <ArrowUpRight />
                   </button>

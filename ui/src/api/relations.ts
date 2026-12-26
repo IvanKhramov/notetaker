@@ -150,6 +150,18 @@ export async function relatedMeetings(
     .slice(0, limit);
 }
 
+export function topicPattern(query: string) {
+  return new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
+}
+
+export function inTopicFolder(folder: string, selected: string | null) {
+  return (
+    selected === null ||
+    folder === selected ||
+    (!!selected && folder.startsWith(selected + "/"))
+  );
+}
+
 export async function topicTimeline(
   meetings: Meeting[],
   query: string,
@@ -162,15 +174,10 @@ export async function topicTimeline(
   if ("__TAURI_INTERNALS__" in window)
     return invoke("topic_timeline", { query, folder, limit });
 
-  const needle = query.toLowerCase();
+  const pattern = topicPattern(query);
   const rows: TopicMention[] = [];
   for (const m of meetings) {
-    if (
-      folder !== null &&
-      m.folder !== folder &&
-      !(folder && m.folder.startsWith(folder + "/"))
-    )
-      continue;
+    if (!inTopicFolder(m.folder, folder)) continue;
     let count = 0;
     let excerpt = "";
     for (const text of [
@@ -179,20 +186,17 @@ export async function topicTimeline(
       ...m.segments.map((s) => s.text),
       m.title,
     ]) {
-      const lower = text.toLowerCase();
-      let at = lower.indexOf(needle);
-      if (at < 0) continue;
-      if (!excerpt) {
+      for (const match of text.matchAll(pattern)) {
+        count++;
+        if (excerpt) continue;
+        const points = Array.from(text);
+        const at = Array.from(text.slice(0, match.index)).length;
         const start = Math.max(0, at - 64);
         const end = start + 192;
         excerpt =
           (start ? "…" : "") +
-          text.slice(start, end).trim().replace(/\s+/g, " ") +
-          (end < text.length ? "…" : "");
-      }
-      while (at >= 0) {
-        count++;
-        at = lower.indexOf(needle, at + needle.length);
+          points.slice(start, end).join("").trim().replace(/\s+/g, " ") +
+          (end < points.length ? "…" : "");
       }
     }
     if (count)

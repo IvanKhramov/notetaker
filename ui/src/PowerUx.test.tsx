@@ -281,6 +281,55 @@ describe("Действия с выбранными встречами", () => {
     expect(save).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    { moves: ["Дизайн", ""], accepted: [false, false], expected: "Команда" },
+    { moves: ["Дизайн", ""], accepted: [true, false], expected: "Дизайн" },
+    {
+      moves: ["Дизайн", "", "Дизайн"],
+      accepted: [false, false, true],
+      expected: "Дизайн",
+    },
+    {
+      moves: ["Дизайн", "", "Дизайн"],
+      accepted: [false, true, false],
+      expected: "",
+    },
+  ])(
+    "сверяет папку после цепочки переносов $accepted и сохраняет новое название",
+    async ({ moves, accepted, expected }) => {
+      const api = await launch();
+      const persist = api.save.bind(api);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let index = 0;
+      const save = vi
+        .spyOn(api, "save")
+        .mockImplementation(async (next, before) => {
+          await gate;
+          if (next.title === sprint && !accepted[index++])
+            throw new Error("Ошибка диска");
+          await persist(next, before);
+        });
+      click(/^Планирование спринта/);
+      const folder = screen.getByLabelText("Папка встречи");
+      for (const value of moves)
+        fireEvent.change(folder, { target: { value } });
+      const title = screen.getByLabelText("Название встречи");
+      fireEvent.change(title, { target: { value: "Новый заголовок" } });
+      expect(folder).toHaveValue(moves.at(-1));
+      await act(async () => release());
+      expect(save).toHaveBeenCalledTimes(moves.length + 1);
+      expect(folder).toHaveValue(expected);
+      expect(title).toHaveValue("Новый заголовок");
+      expect((await api.load()).meetings[0]).toMatchObject({
+        folder: expected,
+        title: "Новый заголовок",
+      });
+    },
+  );
+
   it("отменяет перенос в корзину всей группы одной кнопкой", async () => {
     const api = await launch();
     const before = await api.load();

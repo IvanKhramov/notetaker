@@ -9,9 +9,12 @@ import type { Channel } from "@tauri-apps/api/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { preview } from "./api/preview";
-import type { AudioSample } from "./api/audioCheck";
+import { resetAudioCheckForTests, type AudioSample } from "./api/audioCheck";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  resetAudioCheckForTests();
+  vi.unstubAllGlobals();
+});
 
 const click = (name: string | RegExp) =>
   fireEvent.click(screen.getByRole("button", { name }));
@@ -20,6 +23,7 @@ function native(admission?: Promise<void>) {
   let samples: Channel<AudioSample>;
   const invoke = vi.fn(
     async (command: string, args: { samples: Channel<AudioSample> }) => {
+      if (command === "audio_check_status") return { running: false };
       if (command === "start_audio_check") {
         samples = args.samples;
         await admission;
@@ -134,7 +138,7 @@ describe("Проверка звука", () => {
     const { invoke, send } = native(started);
     click(/Проверить звук/);
     click("Остановить проверку");
-    const stopping = screen.getByRole("button", { name: "Остановка…" });
+    const stopping = screen.getByRole("button", { name: "Останавливаю…" });
     expect(stopping).toBeDisabled();
     fireEvent.click(stopping);
     expect(invoke).toHaveBeenCalledTimes(1);
@@ -154,6 +158,53 @@ describe("Проверка звука", () => {
     click(/Проверить звук/);
     expect(invoke).toHaveBeenCalledTimes(3);
     send({ running: false });
+  });
+
+  it.each([true, false])(
+    "ждёт освобождения захвата при повторном открытии (явная остановка: %s)",
+    async (explicitStop) => {
+      await welcome();
+      const { invoke, send } = native();
+      click(/Проверить звук/);
+      if (explicitStop) click("Остановить проверку");
+      click("Начать");
+      click("Настройки");
+      await act(async () => {
+        click("Запись и MCP");
+      });
+      expect(invoke.mock.calls.map(([command]) => command)).toContain(
+        "audio_check_status",
+      );
+      const stopping = screen.getByRole("button", { name: "Останавливаю…" });
+      expect(stopping).toBeDisabled();
+      fireEvent.click(stopping);
+      expect(
+        invoke.mock.calls.filter(
+          ([command]) => command === "start_audio_check",
+        ),
+      ).toHaveLength(1);
+      expect(
+        invoke.mock.calls.filter(([command]) => command === "stop_audio_check"),
+      ).toHaveLength(1);
+      send({ running: false });
+      expect(await screen.findByText(/Проверить звук/)).toBeEnabled();
+    },
+  );
+
+  it("при открытии ждёт завершения нативной проверки без локального канала", async () => {
+    await welcome();
+    click("Начать");
+    click("Настройки");
+    const { invoke } = native();
+    invoke.mockResolvedValueOnce({ running: true });
+    await act(async () => {
+      click("Запись и MCP");
+    });
+    expect(screen.getByText("Останавливаю…")).toBeDisabled();
+    expect(await screen.findByText(/Проверить звук/)).toBeEnabled();
+    expect(
+      invoke.mock.calls.filter(([command]) => command === "audio_check_status"),
+    ).toHaveLength(2);
   });
 
   it("останавливает захват при закрытии до ответа на запуск", async () => {

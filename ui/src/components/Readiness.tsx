@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Channel, invoke } from "@tauri-apps/api/core";
 import { Volume2 } from "lucide-react";
 import {
+  audioCheckRunning,
   demoAudio,
   startAudioCheck,
   type AudioSample,
@@ -175,56 +175,41 @@ type CheckView = {
   stopped?: boolean;
 };
 
-// The regular cleanup detaches the channel immediately. For an interactive
-// stop we need its final sample, sent after the capture reservation is dropped.
-function startNativeCheck(
-  update: (sample: AudioSample) => void,
-  fail: (message: string) => void,
-) {
-  let finish!: () => void;
-  const finished = new Promise<void>((resolve) => {
-    finish = resolve;
-  });
-  const samples = new Channel<AudioSample>((sample) => {
-    if (!sample.running) finish();
-    update(sample);
-  });
-  const started = invoke<void>("start_audio_check", {
-    durationSecs: 5,
-    samples,
-  });
-  started.catch((e) => fail(String(e)));
-  return async () => {
-    await started;
-    try {
-      await invoke("stop_audio_check", { channelId: samples.id });
-    } finally {
-      await finished;
-    }
-  };
-}
-
 export function AudioCheckCard({ settings = false }: { settings?: boolean }) {
   const { recording } = useWorkspace();
   const [{ running, stopping, sample, error, stopped }, show] =
     useState<CheckView>({
       running: false,
+      stopping: !demoAudio(),
     });
   const cancel = useRef<(() => void | Promise<void>) | undefined>(undefined);
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    async function reconcile() {
+      try {
+        const busy = await audioCheckRunning();
+        if (!active) return;
+        if (busy) timer = window.setTimeout(reconcile, 200);
+        else show({ running: false });
+      } catch (e) {
+        if (active) show({ running: false, error: String(e) });
+      }
+    }
+    if (!demoAudio()) void reconcile();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
       const cleanup = cancel.current;
       cancel.current = undefined;
       void cleanup?.()?.catch(() => {});
-    },
-    [],
-  );
+    };
+  }, []);
 
   function start() {
     show({ running: true });
     try {
-      const begin = demoAudio() ? startAudioCheck : startNativeCheck;
-      const cleanup = begin(
+      const cleanup = startAudioCheck(
         (sample) => {
           if (cancel.current !== cleanup) return;
           show(
@@ -287,7 +272,7 @@ export function AudioCheckCard({ settings = false }: { settings?: boolean }) {
           >
             <Volume2 />
             {stopping
-              ? "Остановка…"
+              ? "Останавливаю…"
               : running
                 ? "Осталось " + seconds + " с"
                 : "Проверить звук · 5 с"}

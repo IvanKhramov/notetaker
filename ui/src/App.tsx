@@ -187,7 +187,11 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   }, [page, focusMode]);
   const queue = useRef(Promise.resolve());
   const pendingSaves = useRef(new Set<Promise<void>>());
-  const folderBatch = useRef<{ before: Meeting; next: Meeting }[]>([]);
+  const folderMoveSeqRef = useRef(new Map<string, number>());
+  const confirmedFolderRef = useRef(new Map<string, string>());
+  const folderBatch = useRef<
+    { before: Meeting; next: Meeting; revision: number }[]
+  >([]);
   const tasks = useMemo(
     () => library.meetings.flatMap(tasksOf),
     [library.meetings],
@@ -323,6 +327,13 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     visit({ page: p, folder: f, id: "", name: "" });
   }
   function open(meetingId: string, s?: string) {
+    // Routes and native commands can only address a meeting by ID.
+    if (library.meetings.filter((m) => m.id === meetingId).length > 1) {
+      notify(
+        "Невозможно открыть встречу. В библиотеке несколько встреч с одинаковым идентификатором.",
+      );
+      return;
+    }
     visit({
       page: "Встреча",
       folder: navRef.current.entries[navRef.current.index].folder,
@@ -593,24 +604,29 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     if (changes.folder !== undefined && Object.keys(changes).length === 1) {
       // LibraryView calls save synchronously for each selected meeting.
       const batch = folderBatch.current;
-      batch.push({ before: m, next });
+      const revision = (folderMoveSeqRef.current.get(m.id) ?? 0) + 1;
+      folderMoveSeqRef.current.set(m.id, revision);
+      if (!confirmedFolderRef.current.has(m.id))
+        confirmedFolderRef.current.set(m.id, m.folder);
+      batch.push({ before: m, next, revision });
       if (batch.length > 1) return;
       queueMicrotask(() => {
         folderBatch.current = [];
       });
       enqueue(async () => {
         const failures: string[] = [];
-        for (const { before, next } of batch) {
+        for (const { before, next, revision } of batch) {
+          const folder = confirmedFolderRef.current.get(before.id)!;
           try {
-            await api.save(next, before);
+            await api.save(next, { ...before, folder });
+            confirmedFolderRef.current.set(before.id, next.folder);
           } catch (e) {
             failures.push(`${before.title}: ${String(e)}`);
+            if (folderMoveSeqRef.current.get(before.id) !== revision) continue;
             set((old) => ({
               ...old,
               meetings: old.meetings.map((item) =>
-                item.id === before.id && item.folder === next.folder
-                  ? { ...item, folder: before.folder }
-                  : item,
+                item.id === before.id ? { ...item, folder } : item,
               ),
             }));
           }
@@ -622,7 +638,11 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
       });
       return;
     }
-    enqueue(() => api.save(next, m)).catch(() => replace(m));
+    enqueue(() => {
+      // Full-document saves must not persist a failed optimistic move.
+      const folder = confirmedFolderRef.current.get(m.id) ?? m.folder;
+      return api.save({ ...next, folder }, { ...m, folder });
+    }).catch(() => replace(m, next));
   }
   function addFolder(name: string) {
     set((old) => ({ ...old, folders: [...old.folders, name] }));
