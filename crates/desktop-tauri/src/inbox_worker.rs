@@ -3,7 +3,7 @@ use super::*;
 use notetaker_core::policy::ManagedPolicy;
 use notetaker_pipeline::{
     ImportOptions, ImportSource, StopHandle, import_batch,
-    watch_inbox::{WatchInboxConfig, WatchInboxState, scan_once},
+    watch_inbox::{WatchInboxConfig, WatchInboxState, scan_once_cancellable},
 };
 use serde::Serialize;
 use std::{
@@ -247,20 +247,28 @@ fn scan_files(
         stability_ms: 1500,
     };
     let mut enrichment_error = None;
-    let mut imported = false;
-    let result = scan_and_count(&watch, &library.local_state_dir(), live, |path| {
-        let meeting = import_batch(&options, [ImportSource::File(path.into())], stop, |_, _| {})
+    let mut imported = Vec::new();
+    let result = scan_and_count(&watch, &library.local_state_dir(), live, stop, |source| {
+        let meeting = import_batch(&options, [source], stop, |_, _| {})
             .pop()
             .context("Импорт отменён")??;
-        imported = true;
         // Commit the media hash even if optional enrichment fails.
-        if let Err(e) = enrich(&meeting, settings, watch.auto_summary, cancel, cloud) {
+        if let Err(e) = enrich(&meeting, settings, watch.auto_summary, cancel, cloud)
+            && !cancel.is_cancelled()
+        {
             enrichment_error = Some(e);
         }
+        imported.push(meeting);
         Ok(())
     });
-    if imported {
-        let _ = library.reindex_incremental();
+    if !imported.is_empty() {
+        library.reindex_incremental()?;
+        for meeting in imported {
+            match meeting.read_meta() {
+                Ok(meta) => cloud.meeting_imported(&meta),
+                Err(e) => enrichment_error = Some(e.into()),
+            }
+        }
     }
     result?;
     if let Some(error) = enrichment_error {
@@ -273,13 +281,15 @@ fn scan_and_count(
     watch: &WatchInboxConfig,
     state_dir: &Path,
     live: &Live,
-    mut import: impl FnMut(&Path) -> Result<()>,
+    stop: &StopHandle,
+    mut import: impl FnMut(ImportSource) -> Result<()>,
 ) -> Result<()> {
-    let result = scan_once(watch, state_dir, |path, _| {
+    // cancel_import stops the pipeline before cancelling the optional summary.
+    let result = scan_once_cancellable(watch, state_dir, stop, |path, _| {
         live.lock().unwrap().last_file = path.file_name().map(|s| s.to_string_lossy().into_owned());
-        import(path)
+        import(ImportSource::UntrustedFile(path.into()))
     });
-    // scan_once can report an error after committing other files in this batch.
+    // A scan can report an error after committing other files in this batch.
     let journal: WatchInboxState = match fs::read(state_dir.join("watch-inbox.json")) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
         Err(e) if e.kind() == ErrorKind::NotFound => WatchInboxState::default(),
@@ -405,6 +415,7 @@ mod tests {
         let dir = temp.path();
         let state_dir = dir.join("state");
         let live = Live::default();
+        let stop = StopHandle::default();
         let watch = WatchInboxConfig {
             watch_dir: dir.into(),
             processed_dir: None,
@@ -419,7 +430,10 @@ mod tests {
         let mut attempts = 0;
         for _ in 0..3 {
             assert!(
-                scan_and_count(&watch, &state_dir, &live, |path| {
+                scan_and_count(&watch, &state_dir, &live, &stop, |source| {
+                    let ImportSource::UntrustedFile(path) = source else {
+                        panic!("watch folder must use native-only decoding");
+                    };
                     attempts += 1;
                     ensure!(path.ends_with("a.wav"), "decode");
                     Ok(())
@@ -431,7 +445,7 @@ mod tests {
         assert!(dir.join("processed/a.wav").exists());
         assert!(dir.join("failed/bad.mp3").exists());
         fs::write(dir.join("copy.wav"), "good")?;
-        scan_and_count(&watch, &state_dir, &live, |_| panic!("duplicate"))?;
+        scan_and_count(&watch, &state_dir, &live, &stop, |_| panic!("duplicate"))?;
         let status = live.lock().unwrap();
         assert_eq!(status.last_file.as_deref(), Some("bad.mp3"));
         assert_eq!((status.processed_count, status.quarantined_count), (1, 1));

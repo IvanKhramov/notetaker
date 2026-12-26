@@ -192,6 +192,31 @@ pub(crate) struct DictationWorker {
     warm: Arc<Mutex<Option<Warm>>>,
 }
 
+// A detached task has no caller to restore the session if capture unwinds.
+struct SessionGuard<'a, F: FnOnce(&Session)> {
+    worker: &'a DictationWorker,
+    on_failure: Option<F>,
+}
+
+impl<F: FnOnce(&Session)> Drop for SessionGuard<'_, F> {
+    fn drop(&mut self) {
+        let Some(notify) = self.on_failure.take() else {
+            return;
+        };
+        // Never reuse an engine interrupted partway through transcription.
+        self.worker
+            .warm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.worker.warm.clear_poison();
+        let mut session = self.worker.lock();
+        session.finish(Some("Сбой диктовки. Попробуйте ещё раз.".into()));
+        // A failure in the window runtime must not cause a second panic on unwind.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notify(&session)));
+    }
+}
+
 impl DictationWorker {
     pub(crate) fn new() -> Self {
         let worker = Self::default();
@@ -277,6 +302,15 @@ impl DictationWorker {
         output: Output,
         ready: tauri::async_runtime::Sender<Reply<Value>>,
     ) {
+        let mut guard = SessionGuard {
+            worker: self,
+            on_failure: Some(|session: &Session| {
+                if output.show_indicator {
+                    let _ = tray::set_indicator(&app, false);
+                }
+                let _ = app.emit(EVENT, session.status(&s));
+            }),
+        };
         let focus = output.dictation_auto_paste.then(focused_window).flatten();
         let result = self
             .record(&app, &s, &lib, output.show_indicator, &ready)
@@ -301,6 +335,7 @@ impl DictationWorker {
         let cancelled = session.phase == Phase::Cancelling;
         let error = result.as_ref().err().map(ToString::to_string);
         session.finish(error.clone());
+        guard.on_failure = None;
         let idle = session.status(&s);
         if !cancelled {
             let mut event = idle.clone();
@@ -619,6 +654,35 @@ mod tests {
         session.begin(s, RecordingPhase::Idle, false).unwrap();
         assert!(session.listen());
         assert_eq!(session.status(s)["phase"], "listening");
+    }
+
+    #[test]
+    fn panic_releases_busy_slot_and_allows_the_next_dictation() {
+        let worker = DictationWorker::default();
+        let s = enabled();
+        let mut hidden = false;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            listening(&mut worker.lock(), &s);
+            let _guard = SessionGuard {
+                worker: &worker,
+                on_failure: Some(|session: &Session| {
+                    hidden = session.phase == Phase::Idle;
+                }),
+            };
+            let _engine = worker.warm.lock().unwrap();
+            worker.lock().stop().unwrap();
+            panic!("transcription panic");
+        }));
+        assert!(result.is_err());
+        assert!(hidden);
+        assert!(!worker.busy());
+        assert!(worker.warm.try_lock().unwrap().is_none());
+        let mut session = worker.lock();
+        assert_eq!(
+            session.last_error.as_deref(),
+            Some("Сбой диктовки. Попробуйте ещё раз.")
+        );
+        listening(&mut session, &s);
     }
 
     #[test]

@@ -1,7 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { Template } from "./desktop";
 
-export type StudioTemplate = Template & { body: string };
+// Drafts may omit the path. Rust includes it even for built-in templates.
+export type StudioTemplate = Template & { body: string; path?: string | null };
+export type StudioTemplateDetail = StudioTemplate & { path: string | null };
 export type Snippet = { trigger: string; text: string };
 export type DictationConfig = {
   enabled: boolean;
@@ -12,9 +14,20 @@ export type DictationConfig = {
 };
 export type DictationStatus = DictationConfig & {
   phase: "idle" | "starting" | "listening" | "transcribing" | "cancelling";
-  last_error?: string | null;
+  last_error: string | null;
+  last_text: string | null;
+  history_count: number;
 };
-export type DictationEntry = { text: string; timestamp: string };
+export type DictationEntry = {
+  text: string;
+  timestamp: string;
+  cancelled: boolean;
+};
+export type DictationUndo = {
+  undone: DictationEntry;
+  previous_text: string | null;
+  history_count: number;
+};
 export type InboxConfig = {
   enabled: boolean;
   watch_dir: string | null;
@@ -27,7 +40,9 @@ export type InboxStatus = InboxConfig & {
   processed_count: number;
   quarantined_count: number;
   running: boolean;
-  last_error?: string | null;
+  last_file: string | null;
+  last_error: string | null;
+  last_scan_at: string | null;
 };
 
 export const isPreview = () => !("__TAURI_INTERNALS__" in window);
@@ -41,9 +56,10 @@ export function studioError(error: unknown) {
 
 // Browser previews last for the current page only. A native error must never
 // turn a real save, scan or undo into a successful demo operation.
-let templates: StudioTemplate[] = [
+let templates: StudioTemplateDetail[] = [
   {
     id: "general",
+    path: null,
     name: "Общий",
     builtin: true,
     description: "Основные итоги любой встречи",
@@ -51,6 +67,7 @@ let templates: StudioTemplate[] = [
   },
   {
     id: "standup",
+    path: null,
     name: "Стендап",
     builtin: true,
     description: "Ежедневная встреча команды",
@@ -58,6 +75,7 @@ let templates: StudioTemplate[] = [
   },
   {
     id: "one-on-one",
+    path: null,
     name: "Один на один",
     builtin: true,
     description: "Личная встреча и обратная связь",
@@ -74,9 +92,11 @@ let inbox: InboxStatus = {
   processed_count: 12,
   quarantined_count: 1,
   running: false,
+  last_file: null,
+  last_error: null,
+  last_scan_at: null,
 };
-let dictation: DictationStatus = {
-  phase: "idle",
+let dictation: DictationConfig = {
   enabled: false,
   hotkey: "",
   auto_paste: false,
@@ -86,10 +106,12 @@ let dictation: DictationStatus = {
 let history: DictationEntry[] = [
   {
     text: "Давайте обсудим макеты завтра в десять.",
+    cancelled: false,
     timestamp: new Date().toISOString(),
   },
   {
     text: "Спасибо за встречу!",
+    cancelled: false,
     timestamp: new Date(Date.now() - 3600000).toISOString(),
   },
 ];
@@ -98,26 +120,36 @@ export const studio = {
   async templates() {
     return isPreview()
       ? templates
-      : invoke<StudioTemplate[]>("list_templates_detailed");
+      : invoke<StudioTemplateDetail[]>("list_templates_detailed");
   },
   async saveTemplate(item: StudioTemplate) {
     const { id, name, description, body } = item;
     if (!isPreview())
-      return invoke("save_user_template", { id, name, description, body });
-    templates = [...templates.filter((t) => t.id !== id), item];
+      return invoke<StudioTemplateDetail>("save_user_template", {
+        id,
+        name,
+        description,
+        body,
+      });
+    const saved = { ...item, path: null };
+    templates = [...templates.filter((t) => t.id !== id), saved];
+    return saved;
   },
   async duplicateTemplate(sourceId: string, copy: StudioTemplate) {
     if (!isPreview())
-      return invoke("duplicate_template", {
+      return invoke<StudioTemplateDetail>("duplicate_template", {
         sourceId,
         newId: copy.id,
         newName: copy.name,
       });
-    templates = [...templates, copy];
+    const saved = { ...copy, path: null };
+    templates = [...templates, saved];
+    return saved;
   },
   async deleteTemplate(id: string) {
-    if (!isPreview()) return invoke("delete_user_template", { id });
+    if (!isPreview()) return invoke<null>("delete_user_template", { id });
     templates = templates.filter((t) => t.id !== id);
+    return null;
   },
   async inbox() {
     return isPreview() ? inbox : invoke<InboxStatus>("watch_inbox_status");
@@ -130,7 +162,11 @@ export const studio = {
   },
   async scanInbox() {
     if (!isPreview()) return invoke<InboxStatus>("scan_watch_inbox_now");
-    inbox = { ...inbox, processed_count: inbox.processed_count + 1 };
+    inbox = {
+      ...inbox,
+      processed_count: inbox.processed_count + 1,
+      last_scan_at: new Date().toISOString(),
+    };
     return inbox;
   },
   async pickFolder() {
@@ -139,12 +175,19 @@ export const studio = {
       : invoke<string | null>("pick_folder");
   },
   async dictation(): Promise<DictationStatus> {
-    return isPreview() ? dictation : invoke("dictation_status");
+    if (!isPreview()) return invoke<DictationStatus>("dictation_status");
+    return {
+      ...dictation,
+      phase: "idle",
+      last_error: null,
+      last_text: history[0]?.text ?? null,
+      history_count: history.length,
+    };
   },
   async saveDictation(config: DictationConfig) {
     const { enabled, hotkey, snippets, auto_paste, show_indicator } = config;
     if (!isPreview())
-      return invoke("save_dictation_config", {
+      return invoke<null>("save_dictation_config", {
         enabled,
         hotkey,
         snippets,
@@ -152,14 +195,22 @@ export const studio = {
         showIndicator: show_indicator,
       });
     dictation = { ...dictation, ...config };
+    return null;
   },
   async history() {
     return isPreview()
       ? history
       : invoke<DictationEntry[]>("dictation_history");
   },
-  async undo() {
-    if (!isPreview()) return invoke("undo_last_dictation");
+  async undo(): Promise<DictationUndo> {
+    if (!isPreview()) return invoke<DictationUndo>("undo_last_dictation");
+    const undone = history[0];
+    if (!undone) throw new Error("История диктовки пуста");
     history = history.slice(1);
+    return {
+      undone,
+      previous_text: history[0]?.text ?? null,
+      history_count: history.length,
+    };
   },
 };

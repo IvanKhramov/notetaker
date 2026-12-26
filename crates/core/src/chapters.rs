@@ -177,7 +177,7 @@ pub fn chapters_from_transcript(
                 continue;
             }
             speakers.insert(transcript.speaker_name(&s.speaker.0).to_owned());
-            if summary.len() < 240 && !s.text.trim().is_empty() {
+            if summary.chars().count() < 240 && !s.text.trim().is_empty() {
                 if !summary.is_empty() {
                     summary.push(' ');
                 }
@@ -244,6 +244,23 @@ mod tests {
         assert_eq!(chapters[3].end_ms, 90_000);
         assert_eq!(meeting.read_meta().unwrap(), meta);
         assert_eq!(meeting.read_transcript().unwrap(), t);
+    }
+
+    #[test]
+    fn cyrillic_summary_uses_the_full_character_limit_across_segments() {
+        let meta = MeetingMeta::new("Встреча", Utc::now());
+        let transcript = Transcript {
+            segments: vec![
+                segment("a", 0, 1000, &"я".repeat(120)),
+                segment("b", 1000, 2000, &"ю".repeat(120)),
+            ],
+            ..Default::default()
+        };
+        let chapters = chapters_from_transcript(&meta, &transcript, "");
+        assert_eq!(
+            chapters[0].summary,
+            format!("{} {}…", "я".repeat(120), "ю".repeat(119))
+        );
     }
 
     #[test]
