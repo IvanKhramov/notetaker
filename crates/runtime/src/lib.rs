@@ -1,4 +1,6 @@
 //! Desktop distribution utilities, shared by GUI and CLI without UI/ML dependencies.
+#[cfg(feature = "distribution")]
+pub mod bundle;
 pub mod diagnostics;
 pub mod file_lock;
 pub mod gpu_addon;

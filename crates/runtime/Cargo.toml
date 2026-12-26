@@ -8,7 +8,7 @@ license.workspace = true
 workspace = true
 
 [features]
-distribution = ["dep:semver", "dep:sha2", "dep:zip", "dep:serde", "dep:toml", "dep:ring"]
+distribution = ["dep:semver", "dep:sha2", "dep:zip", "dep:serde", "dep:toml", "dep:ring", "dep:serde_json", "dep:tempfile"]
 
 [dependencies]
 anyhow = "1"
@@ -17,6 +17,8 @@ semver = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
 zip = { version = "9.1.2", default-features = false, features = ["deflate"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+tempfile = { version = "3", optional = true }
 toml = { version = "1", optional = true }
 # Already in the tree through rustls; used to verify the release signature.
 ring = { version = "0.17", optional = true }

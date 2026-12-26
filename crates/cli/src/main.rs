@@ -10,6 +10,7 @@ mod cmd_import;
 mod cmd_ktalk;
 mod cmd_list;
 mod cmd_mcp;
+mod cmd_models;
 mod cmd_people;
 mod cmd_probe;
 mod cmd_prosody;
@@ -74,6 +75,8 @@ enum Command {
     SelfUpdateApply(cmd_self_update::Args),
     /// Run a read-only MCP server over stdio.
     Mcp(cmd_mcp::Options),
+    /// Verify or transfer offline model files.
+    Models(cmd_models::Args),
     /// Export a transcript or speaker timing log to stdout.
     Export(cmd_export::Args),
     /// Import audio or video and create a meeting with a final transcript.
@@ -122,6 +125,7 @@ fn main() -> anyhow::Result<()> {
         Command::Tasks(args) => cmd_tasks::run(args),
         Command::SelfUpdateApply(args) => cmd_self_update::run(args),
         Command::Mcp(args) => cmd_mcp::run(args),
+        Command::Models(args) => cmd_models::run(args),
         Command::Export(args) => cmd_export::run(args),
         Command::Import(args) => cmd_import::run(args),
         Command::Watch(args) => cmd_watch::run(args),
