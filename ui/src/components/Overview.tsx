@@ -43,9 +43,8 @@ export function Tasks() {
               : 3;
   return (
     <section className="column">
-      <h1>Задачи</h1>
       <form
-        className="line wrap"
+        className="line wrap day-card task-form"
         onSubmit={(e) => {
           e.preventDefault();
           if (id && title.trim()) {
@@ -92,48 +91,50 @@ export function Tasks() {
         if (!rows.length) return null;
         return (
           <section key={label}>
-            <h3 className={i === 0 ? "danger" : ""}>{label}</h3>
-            {rows.map((t) => (
-              <div className="task item" key={t.meeting + ":" + t.line}>
-                <input
-                  type="checkbox"
-                  aria-label={t.title}
-                  checked={t.done}
-                  onChange={() => update(t, { done: !t.done })}
-                />
-                <input
-                  className="grow"
-                  aria-label="Название задачи"
-                  defaultValue={t.title}
-                  onBlur={(e) => {
-                    if (e.target.value.trim() && t.title !== e.target.value)
-                      update(t, { title: e.target.value });
-                  }}
-                />
-                <input
-                  aria-label="Ответственный"
-                  placeholder="Кто"
-                  defaultValue={t.owner}
-                  onBlur={(e) => {
-                    if (e.target.value !== t.owner)
-                      update(t, { owner: e.target.value });
-                  }}
-                />
-                <input
-                  type="date"
-                  aria-label="Срок"
-                  value={t.due}
-                  onChange={(e) => update(t, { due: e.target.value })}
-                />
-                <button
-                  aria-label="Открыть источник"
-                  title="Открыть источник"
-                  onClick={() => open(t.meeting)}
-                >
-                  <ArrowUpRight />
-                </button>
-              </div>
-            ))}
+            <h3 className={i === 0 ? "day danger" : "day"}>{label}</h3>
+            <div className="day-card">
+              {rows.map((t) => (
+                <div className="task item" key={t.meeting + ":" + t.line}>
+                  <input
+                    type="checkbox"
+                    aria-label={t.title}
+                    checked={t.done}
+                    onChange={() => update(t, { done: !t.done })}
+                  />
+                  <input
+                    className="grow"
+                    aria-label="Название задачи"
+                    defaultValue={t.title}
+                    onBlur={(e) => {
+                      if (e.target.value.trim() && t.title !== e.target.value)
+                        update(t, { title: e.target.value });
+                    }}
+                  />
+                  <input
+                    aria-label="Ответственный"
+                    placeholder="Кто"
+                    defaultValue={t.owner}
+                    onBlur={(e) => {
+                      if (e.target.value !== t.owner)
+                        update(t, { owner: e.target.value });
+                    }}
+                  />
+                  <input
+                    type="date"
+                    aria-label="Срок"
+                    value={t.due}
+                    onChange={(e) => update(t, { due: e.target.value })}
+                  />
+                  <button
+                    aria-label="Открыть источник"
+                    title="Открыть источник"
+                    onClick={() => open(t.meeting)}
+                  >
+                    <ArrowUpRight />
+                  </button>
+                </div>
+              ))}
+            </div>
           </section>
         );
       })}
@@ -149,11 +150,10 @@ export function People({ name }: { name: string }) {
   const related = library.meetings.filter((m) => m.people.includes(name));
   return (
     <section className="column">
-      <h1>Люди</h1>
       {name ? (
         <>
           <button onClick={() => person("")}>← Все участники</button>
-          <div className="panel detail">
+          <div className="day-card detail">
             <h2>{name}</h2>
             <p>
               Встреч · {related.length} · Открытых задач ·{" "}
@@ -171,12 +171,14 @@ export function People({ name }: { name: string }) {
           </div>
         </>
       ) : (
-        people.map((p) => (
-          <button className="item" key={p} onClick={() => person(p)}>
-            <span className="avatar">{p[0]}</span>
-            {p}
-          </button>
-        ))
+        <div className="day-card">
+          {people.map((p) => (
+            <button className="item" key={p} onClick={() => person(p)}>
+              <span className="avatar">{p[0]}</span>
+              {p}
+            </button>
+          ))}
+        </div>
       )}
     </section>
   );
@@ -186,13 +188,12 @@ export function Series() {
   const series = [...new Set(library.meetings.map((m) => m.series))];
   return (
     <section className="column">
-      <h1>Серии</h1>
       {series.map((s) => {
         if (!s) return null;
         const meetings = library.meetings.filter((m) => m.series === s);
         return (
-          <article key={s}>
-            <div className="line">
+          <article key={s} className="day-card series-card">
+            <div className="line wrap">
               <Users />
               <h3 className="grow">
                 {s} · {meetings.length}
@@ -249,45 +250,46 @@ export function Digest() {
   }
   return (
     <section className="column">
-      <h1>Дайджест</h1>
-      <div className="line wrap">
-        <label>
-          С{" "}
-          <input
-            aria-label="С"
-            type="date"
-            value={start}
-            onChange={(e) => from(e.target.value)}
+      <section className="settings-card">
+        <div className="line wrap">
+          <label>
+            С{" "}
+            <input
+              aria-label="С"
+              type="date"
+              value={start}
+              onChange={(e) => from(e.target.value)}
+            />
+          </label>
+          <label>
+            По{" "}
+            <input
+              aria-label="По"
+              type="date"
+              value={end}
+              onChange={(e) => to(e.target.value)}
+            />
+          </label>
+          <Choices
+            label="Фильтр папки"
+            value={folder || "Вся библиотека"}
+            options={["Вся библиотека", ...library.folders]}
+            change={(s) => choose(s === "Вся библиотека" ? "" : s)}
           />
-        </label>
-        <label>
-          По{" "}
-          <input
-            aria-label="По"
-            type="date"
-            value={end}
-            onChange={(e) => to(e.target.value)}
-          />
-        </label>
-        <Choices
-          label="Фильтр папки"
-          value={folder || "Вся библиотека"}
-          options={["Вся библиотека", ...library.folders]}
-          change={(s) => choose(s === "Вся библиотека" ? "" : s)}
-        />
-      </div>
-      <div className="line">
-        <p className="grow">Встреч · {meetings.length}</p>
-        <button
-          disabled={!meetings.length || !start || !end}
-          className="primary"
-          onClick={build}
-        >
-          Сформировать
-        </button>
-      </div>
+        </div>
+        <div className="line">
+          <p className="grow">Встреч · {meetings.length}</p>
+          <button
+            disabled={!meetings.length || !start || !end}
+            className="primary"
+            onClick={build}
+          >
+            Сформировать
+          </button>
+        </div>
+      </section>
       {result && (
-        <>
+        <section className="settings-card detail">
           {stale && (
             <p role="alert" className="danger">
               Фильтры изменились. Обновите дайджест.
@@ -301,7 +303,7 @@ export function Digest() {
             </button>
           </div>
           <Prose text={result.text} />
-        </>
+        </section>
       )}
     </section>
   );

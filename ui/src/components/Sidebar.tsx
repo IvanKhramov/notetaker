@@ -39,6 +39,7 @@ export function Sidebar({ collapse }: { collapse: () => void }) {
     return (
       <button
         key={p}
+        title={p}
         aria-current={
           page === p && (!folder || p !== "Встречи") ? "page" : undefined
         }
@@ -55,13 +56,20 @@ export function Sidebar({ collapse }: { collapse: () => void }) {
   return (
     <nav aria-label="Навигация">
       <div className="line brand">
-        <AudioLines className="green" />
+        <span className="brand-mark">
+          <AudioLines />
+        </span>
         <strong className="grow ellipsis">Notetaker</strong>
         <button className="icon" aria-label="Скрыть меню" onClick={collapse}>
           <PanelLeft />
         </button>
       </div>
-      <button className="outline" onClick={() => go("Поиск", folder)}>
+      <button
+        title="Поиск"
+        className="outline spotlight"
+        aria-current={page === "Поиск" ? "page" : undefined}
+        onClick={() => go("Поиск", folder)}
+      >
         <Search />
         Поиск<kbd>{navigator.platform.includes("Mac") ? "⌘K" : "Ctrl K"}</kbd>
       </button>
@@ -69,6 +77,7 @@ export function Sidebar({ collapse }: { collapse: () => void }) {
       {nav("Чат")}
       {nav("Задачи")}
       <button
+        title="Обзор"
         className="section"
         aria-expanded={visible}
         onClick={() => show(!visible)}
@@ -92,17 +101,21 @@ export function Sidebar({ collapse }: { collapse: () => void }) {
       {library.folders.map((f) => (
         <button
           key={f}
+          title={f}
           aria-current={folder === f && page === "Встречи" ? "page" : undefined}
           onClick={() => go("Встречи", f)}
         >
           <Folder />
           <span className="ellipsis grow">{f}</span>{" "}
-          <small>{library.meetings.filter((m) => m.folder === f).length}</small>
+          <small className="badge">
+            {library.meetings.filter((m) => m.folder === f).length}
+          </small>
         </button>
       ))}
       <div className="bottom line">
         {nav("Настройки")}
         <button
+          className="icon-pill theme-toggle"
           aria-label="Сменить тему"
           onClick={() => settings({ dark: !library.preferences.dark })}
         >

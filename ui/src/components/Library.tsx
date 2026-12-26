@@ -4,6 +4,8 @@ import {
   CalendarDays,
   Folder,
   FileText,
+  AudioLines,
+  Upload,
   ChevronRight,
   ChevronDown,
   Plus,
@@ -126,23 +128,56 @@ export function FolderForm({
   );
 }
 
-function Status({ m }: { m: Meeting }) {
-  const { recording, merge } = useWorkspace();
-  if (m.conflict !== undefined)
-    return (
-      <button className="danger" onClick={() => merge(m)}>
-        Конфликт синхронизации
-      </button>
-    );
-  const label =
-    m.id === recording?.id
-      ? "Идёт запись"
-      : m.unfinished
-        ? "Не завершена"
-        : m.stage !== undefined && m.stage < 4
-          ? "Обработка"
-          : "";
-  return label ? <span className="tag">{label}</span> : null;
+function Status({ m, live }: { m: Meeting; live: boolean }) {
+  const label = live
+    ? "Идёт запись"
+    : m.unfinished
+      ? "Не завершена"
+      : m.stage !== undefined && m.stage < 4
+        ? "Обработка"
+        : "";
+  return label ? (
+    <span className={live ? "tag green" : "tag"}>{label}</span>
+  ) : null;
+}
+
+export function LibraryHeading() {
+  const { folder, importRecording, create } = useWorkspace();
+  return (
+    <>
+      <h1 className="grow ellipsis" title={folder}>
+        {folder || "Встречи"}
+      </h1>
+      <div className="line library-actions">
+        <button className="outline" onClick={importRecording}>
+          <Upload />
+          Импортировать запись…
+        </button>
+        <button
+          className="outline"
+          onClick={() => create(undefined, "", false)}
+        >
+          <Plus />
+          Заметка
+        </button>
+      </div>
+    </>
+  );
+}
+
+function meetingPreview(m: Meeting) {
+  for (const text of [m.summary, m.notes]) {
+    for (const [line] of text.matchAll(/[^\r\n]+/g)) {
+      if (/^\s*(#|!\[)/.test(line)) continue;
+      const snippet = line
+        .replace(/^\s*(?:[-+*>]+|\d+\.)?\s*(?:\[[ xX]\])?\s*/, "")
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+        .replace(/\*+/g, "")
+        .trim();
+      if (snippet && snippet !== m.title) return snippet;
+    }
+  }
+  return m.people.join(", ");
 }
 
 export function LibraryView() {
@@ -157,10 +192,10 @@ export function LibraryView() {
     addFolder,
     trash,
     trashMany,
+    merge,
     recording,
     calendarBusy,
     refreshCalendar,
-    importRecording,
     ignoreCalendarEvent,
   } = useWorkspace();
   const searching = page === "Поиск";
@@ -187,13 +222,17 @@ export function LibraryView() {
     });
   }
   const anchor = useRef<number | null>(null);
-  const meetings = library.meetings.filter(
+  const filtered = library.meetings.filter(
     (m) => !folder || m.folder === folder || (all && searching),
   );
-  const results = meetings.flatMap((m) => {
-    const hit = search(m, query);
-    return hit ? [{ m, hit }] : [];
-  });
+  const byDate = new Map<string, Meeting[]>();
+  for (const m of filtered) {
+    const group = byDate.get(m.date);
+    if (group) group.push(m);
+    else byDate.set(m.date, [m]);
+  }
+  // Shift-selection follows the visible order, including imported meetings.
+  const meetings = [...byDate.values()].flat();
   function toggle(i: number, range: boolean) {
     const start = range && anchor.current !== null ? anchor.current : i;
     const block = meetings
@@ -213,10 +252,13 @@ export function LibraryView() {
     select([]);
     anchor.current = null;
   }
-  if (searching)
+  if (searching) {
+    const results = filtered.flatMap((m) => {
+      const hit = search(m, query);
+      return hit ? [{ m, hit }] : [];
+    });
     return (
       <section className="column">
-        <h1>Поиск</h1>
         <label className="search line">
           <Search />
           <input
@@ -271,19 +313,9 @@ export function LibraryView() {
         ))}
       </section>
     );
+  }
   return (
-    <section className="column">
-      <div className="line">
-        <h1 className="grow">{folder || "Встречи"}</h1>
-        <button onClick={importRecording}>Импортировать запись…</button>
-        <button
-          className="outline"
-          onClick={() => create(undefined, "", false)}
-        >
-          <Plus />
-          Заметка
-        </button>
-      </div>
+    <section className="column library">
       {!folder &&
         library.preferences.calendar &&
         library.calendar.length > 0 && (
@@ -315,19 +347,23 @@ export function LibraryView() {
             </div>
             {!calendarCollapsed && (
               <div className="upcoming">
-                {library.calendar.map((event) => (
+                {library.calendar.map((event, index) => (
                   <article key={event.time + event.title}>
+                    <small className="event-time">{event.time}</small>
                     <div className="upcoming-meta grow">
-                      <small>
-                        {event.time}
-                        {event.folder ? ` · ${event.folder}` : ""}
-                      </small>
-                      <strong className="ellipsis">{event.title}</strong>
+                      <strong title={event.title}>{event.title}</strong>
+                      {event.folder && (
+                        <span className="tag">{event.folder}</span>
+                      )}
                     </div>
-                    <div className="line">
+                    <div className="line event-actions">
                       <button
                         disabled={!!recording}
-                        className="primary"
+                        className={
+                          index === 0
+                            ? "event-record next"
+                            : "event-record outline"
+                        }
                         aria-label={`Записать «${event.title}»`}
                         title="Начать запись этой встречи (не открывая ссылку звонка)"
                         onClick={() => create(event, "", true, false)}
@@ -350,7 +386,7 @@ export function LibraryView() {
                         <ChevronRight />
                       </button>
                       <button
-                        className="icon muted"
+                        className="icon muted event-ignore"
                         aria-label={`Не записывать «${event.title}»`}
                         title="Не записывать эту встречу (скрыть из календаря)"
                         onClick={() => ignoreCalendarEvent(event.title)}
@@ -413,40 +449,76 @@ export function LibraryView() {
         />
       )}
       {!meetings.length && <p className="muted">Здесь пока нет встреч.</p>}
-      {meetings.map((m, i) => (
-        <div key={m.id}>
-          {m.date !== meetings[i - 1]?.date && (
-            <h3 className="day">{prettyDate(m.date)}</h3>
-          )}
-          <div className={"meeting line " + (ids.length ? "selecting" : "")}>
-            <label className="selection">
-              <FileText />
-              <input
-                aria-label={"Выбрать " + m.title}
-                type="checkbox"
-                checked={ids.includes(m.id)}
-                onChange={() => {}}
-                onClick={(e) => toggle(i, e.shiftKey)}
-              />
-            </label>
-            <button className="grow meetingLink" onClick={() => open(m.id)}>
-              <strong className="ellipsis">{m.title}</strong>
-              {m.folder && <span className="tag">{m.folder}</span>}
-            </button>
-            <Status m={m} />
-            <small>{Math.ceil(m.duration / 60)} мин</small>
-            <small>{m.time}</small>
-            <button
-              className="icon meeting-trash muted"
-              aria-label={"В корзину: " + m.title}
-              title="В корзину"
-              disabled={recording?.id === m.id}
-              onClick={() => trash(m)}
-            >
-              <Trash2 />
-            </button>
+      {[...byDate].map(([date, rows]) => (
+        <section key={date}>
+          <h3 className="day">{prettyDate(date)}</h3>
+          <div className="day-card">
+            {rows.map((m) => {
+              const snippet = meetingPreview(m);
+              const live = recording?.id === m.id;
+              return (
+                <div
+                  key={m.id}
+                  className={"meeting line " + (ids.length ? "selecting" : "")}
+                >
+                  <label className="selection">
+                    <span
+                      className={live ? "meeting-icon live" : "meeting-icon"}
+                    >
+                      {live ? <AudioLines /> : <FileText />}
+                    </span>
+                    <input
+                      aria-label={"Выбрать " + m.title}
+                      type="checkbox"
+                      checked={ids.includes(m.id)}
+                      onChange={() => {}}
+                      onClick={(e) => toggle(meetings.indexOf(m), e.shiftKey)}
+                    />
+                  </label>
+                  <button
+                    className="grow meetingLink"
+                    aria-description={snippet || undefined}
+                    onClick={() => open(m.id)}
+                  >
+                    <span className="line meeting-title">
+                      <strong className="ellipsis" title={m.title}>
+                        {m.title}
+                      </strong>
+                      {m.folder && <span className="tag">{m.folder}</span>}
+                      {m.conflict === undefined && <Status m={m} live={live} />}
+                    </span>
+                    {snippet && (
+                      <span
+                        className="ellipsis muted preview"
+                        aria-hidden="true"
+                      >
+                        {snippet}
+                      </span>
+                    )}
+                  </button>
+                  {m.conflict !== undefined && (
+                    <button className="danger" onClick={() => merge(m)}>
+                      Конфликт синхронизации
+                    </button>
+                  )}
+                  <small className="duration">
+                    {Math.ceil(m.duration / 60)} мин
+                  </small>
+                  <small className="meeting-time">{m.time}</small>
+                  <button
+                    className="icon meeting-trash muted"
+                    aria-label={"В корзину: " + m.title}
+                    title="В корзину"
+                    disabled={recording?.id === m.id}
+                    onClick={() => trash(m)}
+                  >
+                    <Trash2 />
+                  </button>
+                </div>
+              );
+            })}
           </div>
-        </div>
+        </section>
       ))}
     </section>
   );
