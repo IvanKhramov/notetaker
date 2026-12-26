@@ -175,7 +175,7 @@ export function Transcript({
     return () => {
       active = false;
     };
-  }, [api, m.id, m.segments, m.bookmarks]);
+  }, [api, m.id, m.segments, m.bookmarks, m.summary]);
   const [speaker, highlight] = useState("");
   const [follow, setFollow] = useState(true);
   const [query, search] = useState("");

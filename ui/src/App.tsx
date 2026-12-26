@@ -166,6 +166,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   const [analyzeChatOpen, setAnalyzeChatOpen] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const queue = useRef(Promise.resolve());
+  const pendingSave = useRef<Promise<void> | undefined>(undefined);
   const tasks = useMemo(
     () => library.meetings.flatMap(tasksOf),
     [library.meetings],
@@ -331,6 +332,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   function enqueue(work: () => Promise<void>) {
     status("Сохранение…");
     const next = queue.current.then(work);
+    pendingSave.current = next;
     const queued = next.then(
       () => {
         if (queue.current === queued) status("Сохранено");
@@ -340,6 +342,9 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         error(e);
       },
     );
+    void queued.finally(() => {
+      if (pendingSave.current === next) pendingSave.current = undefined;
+    });
     queue.current = queued;
     return next;
   }
@@ -988,7 +993,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         policy,
         saveCalls,
         enqueue,
-        waitForSaves: () => queue.current,
+        waitForSaves: () => pendingSave.current ?? queue.current,
         replace,
         refreshDiagnostics: () => recheck((n) => n + 1),
         importRecording: () => importPaths([]),

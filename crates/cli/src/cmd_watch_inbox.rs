@@ -5,7 +5,7 @@ use notetaker_llm::{
 };
 use notetaker_pipeline::{
     AsrConfig, ImportOptions, ImportSource, RecordingConfig, StopHandle, import_batch,
-    watch_inbox::{WatchInboxConfig, run_watch, scan_once},
+    watch_inbox::{WatchInboxConfig, run_watch, scan_once_cancellable},
 };
 use std::{
     path::{Path, PathBuf},
@@ -156,7 +156,7 @@ pub fn run(args: Args) -> Result<()> {
         Ok(())
     };
     if args.once {
-        scan_once(&config, &state, import)?;
+        scan_once_cancellable(&config, &state, &importer.stop, import)?;
     } else {
         run_watch(
             &config,

@@ -72,13 +72,18 @@ fn followup_for(
     meeting: &Meeting,
     kind: &str,
     offline: bool,
+    force_local: bool,
     config: impl FnOnce() -> Result<Config>,
 ) -> Result<String> {
     if offline || kind == "actions" {
         return llm::format_offline_action_digest(meeting);
     }
     let kind = kind.parse()?;
-    let mode = meeting.read_meta()?.mode;
+    let mode = if force_local {
+        Mode::Local
+    } else {
+        meeting.read_meta()?.mode
+    };
     let selected = config()?.select_scenario(mode, llm::Scenario::Summary, None)?;
     let provider = llm::create_provider(selected, mode, Cancellation::default())?;
     llm::generate_followup(meeting, kind, provider.as_ref())
@@ -92,8 +97,9 @@ pub async fn generate_followup(
     offline: bool,
 ) -> Reply<String> {
     let (lib, settings) = snapshot(&state)?;
+    let force_local = settings.managed_policy.force_local_mode == Some(true);
     blocking(move || {
-        followup_for(&lookup(&lib, id)?, &kind, offline, || {
+        followup_for(&lookup(&lib, id)?, &kind, offline, force_local, || {
             policy_config(&settings)
         })
     })
@@ -343,16 +349,23 @@ mod tests {
         assert_eq!(insights["chapters"][1]["start_ms"], 1375);
         assert_eq!(insights["chapters"][1]["title"], "Обновление");
         for (kind, offline) in [("actions", false), ("email", true)] {
-            let draft = followup_for(&meeting, kind, offline, || panic!("offline"))?;
+            let draft = followup_for(&meeting, kind, offline, false, || panic!("offline"))?;
             assert!(draft.contains("Выпустить обновление"));
         }
-        let error = followup_for(&meeting, "brief", false, || anyhow::bail!("policy")).unwrap_err();
+        let error =
+            followup_for(&meeting, "brief", false, false, || anyhow::bail!("policy")).unwrap_err();
         assert_eq!(error.to_string(), "policy");
-        let remote = serde_json::from_value(json!({
+        let remote: Config = serde_json::from_value(json!({
             "defaults": {"local": "remote", "hybrid": "remote"},
             "providers": [{"id":"remote","kind":"openai","base_url":"https://example.invalid/v1","model":"test"}]
         }))?;
-        let error = followup_for(&meeting, "email", false, || Ok(remote)).unwrap_err();
+        let error =
+            followup_for(&meeting, "email", false, false, || Ok(remote.clone())).unwrap_err();
+        assert!(error.to_string().contains("Local"));
+        let mut hybrid_meta = MeetingMeta::new("Гибрид", Utc::now());
+        hybrid_meta.mode = Mode::Hybrid;
+        let hybrid = Library::open(root.path())?.create_meeting(hybrid_meta)?;
+        let error = followup_for(&hybrid, "email", false, true, || Ok(remote)).unwrap_err();
         assert!(error.to_string().contains("Local"));
         Ok(())
     }
