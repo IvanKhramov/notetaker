@@ -11,6 +11,8 @@ mod config;
 pub mod config_write;
 mod credentials;
 mod drafts;
+pub mod followup;
+pub use followup::{FollowUpKind, format_offline_action_digest, generate_followup};
 pub mod ktalk;
 pub mod live;
 mod people;

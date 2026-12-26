@@ -716,7 +716,14 @@ impl Server {
                     result.into_iter().map(|(_, row)| row).collect::<Vec<_>>()
                 ))
             }
-            "get_meeting" | "get_speaker_timeline" => {
+            "get_meeting" | "get_speaker_timeline" | "get_meeting_analytics" => {
+                if name == "get_meeting_analytics" {
+                    ensure!(
+                        args.as_object().is_some_and(|obj| obj.len() == 1
+                            && (args["id"].is_string() || args["path"].is_string())),
+                        Validation("Укажите id или path")
+                    );
+                }
                 let timeline_meeting = if name == "get_speaker_timeline" {
                     #[derive(Deserialize)]
                     #[serde(deny_unknown_fields)]
@@ -803,6 +810,26 @@ impl Server {
                             if name == "get_speaker_timeline" {
                                 return Ok(serde_json::to_value(transcript.speaker_timeline())?);
                             }
+                            if name == "get_meeting_analytics" {
+                                let analytics = notetaker_core::MeetingAnalytics::from_transcript(
+                                    &meta,
+                                    &transcript,
+                                );
+                                let chapters = notetaker_core::chapters::chapters_from_transcript(
+                                    &meta,
+                                    &transcript,
+                                    &meeting.read_enhanced()?,
+                                );
+                                let chapters: Vec<_> = chapters
+                                    .iter()
+                                    .map(|chapter| {
+                                        let mut value = json!(chapter);
+                                        value["speaker_count"] = json!(chapter.speakers.len());
+                                        value
+                                    })
+                                    .collect();
+                                return Ok(json!({"analytics": analytics, "chapters": chapters}));
+                            }
                             if input.segment_offset.is_some()
                                 || input.segment_limit.is_some()
                                 || input.from_ms.is_some()
@@ -864,6 +891,7 @@ fn tools(writes: bool) -> Value {
         {"name":"search_meetings","description":"Поиск встреч: keyword, semantic или hybrid (по умолчанию). Local-встречи скрыты по настройке; удалённые embeddings только для Hybrid.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"mode":{"type":"string","enum":["keyword","semantic","hybrid"],"default":"hybrid"},"limit":{"type":"integer","minimum":0,"maximum":100}},"required":["query"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":true}},
         {"name":"search_transcripts","description":"Поиск подстроки в репликах с таймкодами. context добавляет соседние реплики.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"meeting_id":{"type":"string"},"speaker":{"type":"string"},"context":{"type":"boolean"},"limit":{"type":"integer","minimum":0,"maximum":100,"default":20}},"required":["query"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
         {"name":"get_meeting","description":"Заметки, конспект и транскрипт с именами. Укажите id или path внутри библиотеки.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"},"include_transcript":{"type":"boolean","default":true},"segment_offset":{"type":"integer","minimum":0},"segment_limit":{"type":"integer","minimum":1,"maximum":500},"from_ms":{"type":"integer","minimum":0},"to_ms":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":0,"description":"Лимит символов отдельно для заметок, конспекта и транскрипта"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+        {"name":"get_meeting_analytics","description":"Статистика речи и главы встречи без LLM. Укажите id или path внутри библиотеки.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"}},"oneOf":[{"required":["id"]},{"required":["path"]}],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
         {"name":"get_speaker_timeline","description":"Таймлайн спикеров, суммарное время, доли, реплики и монологи. meeting: UUID или путь внутри библиотеки. Политика Local применяется.","inputSchema":{"type":"object","properties":{"meeting":{"type":"string"}},"required":["meeting"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
         {"name":"list_recent","description":"Последние доступные встречи.","inputSchema":{"type":"object","properties":{"n":{"type":"integer","minimum":0,"maximum":100}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}
     ]});
@@ -1250,6 +1278,33 @@ mod tests {
         assert_eq!(page["total_segments"], 2);
         assert_eq!(page["segments"][0]["text"], "TARGET");
         assert_eq!(page["has_more"], true);
+        let stats = server
+            .call(
+                "get_meeting_analytics",
+                json!({"id":ids[0],"folder":"team/project"}),
+            )
+            .unwrap();
+        assert_eq!(stats["analytics"]["total_words"], 3);
+        assert_eq!(stats["analytics"]["speech_duration_ms"], 3000);
+        assert_eq!(stats["chapters"][0]["speakers"], json!(["team/project"]));
+        assert_eq!(stats["chapters"][0]["speaker_count"], 1);
+        assert!(stats.get("transcript").is_none());
+        for (meeting, meta) in server.library.list_meetings_with_meta().unwrap() {
+            assert_eq!(
+                server
+                    .call("get_meeting_analytics", json!({"path":meeting.path()}))
+                    .is_ok(),
+                meta.id == ids[0]
+            );
+        }
+        for args in [
+            json!({"path":"../outside"}),
+            json!({"id":ids[0],"path":"other"}),
+            json!({"id":ids[0],"include_transcript":false}),
+            json!({"id":ids[0],"folder":"team-secret"}),
+        ] {
+            assert!(server.call("get_meeting_analytics", args).is_err());
+        }
         let last = server
             .call(
                 "get_meeting",
@@ -1284,6 +1339,11 @@ mod tests {
                     .is_err()
             );
             assert!(server.call("get_meeting", json!({"id":id})).is_err());
+            assert!(
+                server
+                    .call("get_meeting_analytics", json!({"id":id}))
+                    .is_err()
+            );
             assert!(
                 server
                     .call("get_speaker_timeline", json!({"meeting":id}))
@@ -1404,6 +1464,12 @@ mod tests {
                 json!({"id":id,"include_transcript":false,"max_chars":3}),
             );
             assert_eq!(data.is_ok(), visible);
+            assert_eq!(
+                server
+                    .call("get_meeting_analytics", json!({"id":id}))
+                    .is_ok(),
+                visible
+            );
             if let Ok(data) = data {
                 assert_eq!(data["notes"], "При");
                 assert!(data.get("transcript").is_none());
@@ -1747,6 +1813,11 @@ mod tests {
         symlink(secret, public.path().join("notes.md")).unwrap();
         assert!(public.read_notes().is_err());
         assert!(server.call("get_meeting", json!({"id":id})).is_err());
+        assert!(
+            server
+                .call("get_meeting_analytics", json!({"id":id}))
+                .is_err()
+        );
         server.library.reindex_full().unwrap();
         assert!(
             server
@@ -1850,7 +1921,7 @@ mod tests {
         assert_eq!(responses.len(), 10);
         assert_eq!(
             responses[1]["result"]["tools"].as_array().unwrap().len(),
-            11
+            12
         );
         for response in &responses[2..5] {
             assert_eq!(response["result"]["isError"], false);
