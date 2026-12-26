@@ -6,7 +6,7 @@ import {
   Vocabulary,
 } from "./DesktopSettings";
 import { useState, useEffect, useRef } from "react";
-import { Readiness } from "./Readiness";
+import { AudioCheckCard, Readiness } from "./Readiness";
 import {
   AudioLines,
   BookOpen,
@@ -16,13 +16,12 @@ import {
   Search,
   Shield,
   SlidersHorizontal,
-  Volume2,
   X,
 } from "lucide-react";
 import type { AppInfo } from "../api/bridge";
 import { useWorkspace } from "../context";
 import { providers, type LlmScenarios } from "../model";
-import { Choices, Modal, Meter, SettingsCard } from "./Common";
+import { Choices, Modal, SettingsCard } from "./Common";
 import { CloudSyncSettings } from "./CloudSyncSettings";
 import { TemplateStudio } from "./TemplateStudio";
 import "../styles/studio-settings.css";
@@ -44,7 +43,7 @@ const categories = [
     name: "Запись и MCP",
     icon: Mic,
     terms:
-      "звонки автозапись горячие клавиши сочетания агенты skill asr распознавание",
+      "микрофон звук проверка звонки автозапись горячие клавиши сочетания агенты skill asr распознавание",
   },
   {
     name: "Диктовка и импорт",
@@ -195,7 +194,10 @@ export function Settings({
           ) : group === "Словарь" ? (
             <Vocabulary />
           ) : group === "Запись и MCP" ? (
-            <DesktopSettings />
+            <>
+              <AudioCheckCard settings />
+              <DesktopSettings />
+            </>
           ) : group === "Основные" ? (
             <>
               <SettingsCard
@@ -452,99 +454,11 @@ export function Settings({
 }
 
 export function Onboarding({ close }: { close: () => void }) {
-  const { api, library, settings, showExample, recording } = useWorkspace();
-  const [seconds, set] = useState<number>();
-  const [levels, meter] = useState([0, 0]);
-  const context = useRef<AudioContext | null>(null);
-  const [result, report] = useState("");
-  const testing = !!seconds;
-  useEffect(() => {
-    if (!testing) return;
-    const started = Date.now();
-    let disposed = false;
-    const measure = api.rehearse?.(meter);
-    if (measure)
-      measure
-        .then((signals) => {
-          if (disposed) return;
-          report(
-            signals
-              .map(
-                (ok, i) =>
-                  (i ? "Система" : "Микрофон") +
-                  (ok
-                    ? " · сигнал есть"
-                    : " · нет сигнала, проверьте разрешения"),
-              )
-              .join(". "),
-          );
-          set(0);
-        })
-        .catch((e) => {
-          if (!disposed) {
-            report(String(e));
-            set(0);
-          }
-        });
-    const timer = setInterval(() => {
-      const elapsed = (Date.now() - started) / 1000;
-      set(Math.max(measure ? 1 : 0, Math.ceil(5 - elapsed)));
-      if (measure) return;
-      meter([
-        0.45 + 0.35 * Math.sin(elapsed * 8),
-        0.53 + 0.3 * Math.cos(elapsed * 7),
-      ]);
-    }, 100);
-    return () => {
-      clearInterval(timer);
-      disposed = true;
-      if (measure) void api.cancelRehearsal?.().catch(() => undefined);
-      void context.current?.close();
-      context.current = null;
-    };
-  }, [api, testing]);
-  function test() {
-    report("");
-    set(5);
-    if (!window.AudioContext) return;
-    const ctx = new AudioContext();
-    context.current = ctx;
-    const tone = ctx.createOscillator(),
-      gain = ctx.createGain();
-    gain.gain.value = 0.04;
-    tone.connect(gain);
-    gain.connect(ctx.destination);
-    tone.start();
-    tone.stop(ctx.currentTime + 0.6);
-  }
+  const { library, settings, showExample } = useWorkspace();
   return (
     <Modal title="Быстрый старт" close={close}>
       <div className="onboarding">
-        <SettingsCard
-          title="Проверка звука"
-          description="Скажите пару слов после сигнала."
-        >
-          <div className="line wrap sound-check">
-            <button
-              className="primary"
-              disabled={testing || !!recording}
-              onClick={test}
-            >
-              <Volume2 />
-              {testing ? "Осталось " + seconds + " с" : "Проверить звук · 5 с"}
-            </button>
-            <div className="levels">
-              <Meter name="Микрофон" value={testing ? levels[0] : 0} />
-              <Meter name="Система" value={testing ? levels[1] : 0} />
-            </div>
-          </div>
-          <small role="status">
-            {seconds === 0 ? "Репетиция завершена. " : ""}
-            {api.demo
-              ? "Демонстрация индикаторов. Проверьте разрешения для обоих каналов."
-              : result}
-          </small>
-        </SettingsCard>
+        <AudioCheckCard />
         <label className="settings-card name-card">
           <strong>Ваше имя</strong>
           <input
