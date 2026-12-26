@@ -26,6 +26,35 @@ async function start() {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Студия шаблонов", () => {
+  it("обновляет список шаблонов после каждого изменения без перезапуска", async () => {
+    const api = preview();
+    const reload = vi.spyOn(api, "templates");
+    render(<App backend={api} />);
+    fireEvent.click(await screen.findByText("Начать"));
+    click("Настройки");
+    click("Шаблоны");
+    await screen.findByText("Встроенный");
+    click("Дублировать");
+    await screen.findByText("Копия создана");
+    change("Название шаблона", "Мой обзор");
+    click("Сохранить шаблон");
+    await screen.findByText("Шаблон сохранён");
+    expect(reload).toHaveBeenCalledTimes(3);
+    click("Встречи");
+    fireEvent.click(await screen.findByText(/Толк · Команда/));
+    expect(
+      within(screen.getByLabelText("Шаблон")).getByText("Мой обзор"),
+    ).toBeInTheDocument();
+    click("Настройки");
+    click("Шаблоны");
+    await screen.findByText("Встроенный");
+    change("Выбор шаблона", "general-copy");
+    click("Удалить шаблон");
+    click("Удалить");
+    await screen.findByText("Шаблон удалён");
+    expect(reload).toHaveBeenCalledTimes(4);
+  });
+
   it("защищает встроенный шаблон и позволяет редактировать и удалять копию", async () => {
     render(<TemplateStudio />);
     await screen.findByText("Встроенный");

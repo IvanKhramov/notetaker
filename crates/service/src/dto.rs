@@ -49,6 +49,8 @@ pub struct MeetingDetail {
     pub enhanced: String,
     pub merged_blocks: Vec<MergedBlock>,
     pub grouped_transcript: Vec<TranscriptGroup>,
+    #[serde(default)]
+    pub bookmarks: Vec<BookmarkDto>,
     pub unresolved_speakers: Vec<UnresolvedSpeaker>,
     pub attachments: Vec<String>,
     pub audio_status: AudioStatus,
@@ -56,6 +58,13 @@ pub struct MeetingDetail {
     pub sync_conflicts: Vec<SyncConflictDto>,
     pub open_tasks_count: usize,
     pub template_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BookmarkDto {
+    pub id: Uuid,
+    pub timestamp_ms: u64,
+    pub label: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

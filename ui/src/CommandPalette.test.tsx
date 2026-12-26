@@ -45,6 +45,28 @@ const transcript = () =>
 const seek = () => screen.getByLabelText("Позиция аудио");
 
 describe("Палитра команд", () => {
+  it("оставляет Ctrl+K редактору, IME и обработчикам страницы", async () => {
+    await launch();
+    const keys = { key: "k", ctrlKey: true };
+    fireEvent.keyDown(document, { ...keys, isComposing: true });
+    const handled = new KeyboardEvent("keydown", {
+      ...keys,
+      bubbles: true,
+      cancelable: true,
+    });
+    handled.preventDefault();
+    fireEvent(document, handled);
+    for (const tag of ["textarea", "input", "div"]) {
+      const target = document.createElement(tag);
+      if (tag === "div") target.setAttribute("contenteditable", "true");
+      document.body.append(target);
+      fireEvent.keyDown(target, keys);
+      target.remove();
+    }
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(palette()).toBeVisible();
+  });
+
   it("открывается из меню и по Cmd+K, перемещает выбор и закрывается по Escape", async () => {
     await launch();
     fireEvent.click(screen.getByTitle("Поиск"));
@@ -167,6 +189,41 @@ describe("Палитра команд", () => {
 });
 
 describe("Транскрипт", () => {
+  it("сохраняет паузы и наложения, достраивает только отсутствующие границы", () => {
+    const stats = talkTime(
+      [
+        { id: "1", seconds: 0, endSeconds: 1.25, speaker: "А", text: "Раз" },
+        { id: "2", seconds: 3, endSeconds: 7, speaker: "Б", text: "Два" },
+        { id: "3", seconds: 5, speaker: "А", text: "Три" },
+        { id: "4", seconds: 8, endSeconds: 8, speaker: "Б", text: "Четыре" },
+      ],
+      10,
+    );
+    expect(stats.blocks.map((b) => [b.start, b.end])).toEqual([
+      [0, 1.25],
+      [3, 7],
+      [5, 8],
+      [8, 8],
+    ]);
+    expect(stats.speakers.map((s) => s.percent)).toEqual([52, 48]);
+  });
+
+  it("открывает главу с точностью до миллисекунд и показывает аналитику", async () => {
+    await launch((m) => {
+      m.bookmarks = [{ id: "ch", at_ms: 27125, label: "Метрика" }];
+    });
+    await chooseAsync("воронку");
+    const chapter = await transcript().findByRole("button", {
+      name: /Метрика/,
+    });
+    fireEvent.click(chapter);
+    expect(seek()).toHaveValue("27.125");
+    expect(transcript().getByText(/Вопросов · 1/)).toBeVisible();
+    expect(
+      document.querySelector('.turn[aria-current="time"]'),
+    ).toHaveTextContent("Согласен");
+  });
+
   it("строит огибающую из амплитуд WAV и меняет её вместе с каналом", async () => {
     const api = await launch();
     const pcm = new Int16Array(800);

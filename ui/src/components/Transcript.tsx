@@ -14,7 +14,7 @@ import {
   RotateCw,
   ListStart,
 } from "lucide-react";
-import type { AudioChannel } from "../api/bridge";
+import type { AudioChannel, MeetingInsights } from "../api/bridge";
 import { clock, type Meeting, type Segment } from "../model";
 import { useWorkspace } from "../context";
 
@@ -23,8 +23,6 @@ const channels = [
   ["system", "Собеседники"],
   ["mic", "Я"],
 ] as const;
-
-type Bookmark = { id: string; at_ms: number; label?: string };
 
 // meeting_audio writes canonical 16-bit mono WAV. Sample short windows instead
 // of decoding a second full copy of a potentially hours-long recording.
@@ -61,8 +59,7 @@ function readWaveform(blob: Blob, ready: (clip: string) => void) {
   return reader;
 }
 
-// The bridge exposes starts only. Split a shared interval by word count when
-// several turns have the same timestamp, including entirely untimed imports.
+// Only split intervals by word count for imports without end times.
 export function talkTime(segments: Segment[], duration: number) {
   const totals = new Map<string, number>();
   const blocks: { segment: Segment; start: number; end: number }[] = [];
@@ -74,16 +71,25 @@ export function talkTime(segments: Segment[], duration: number) {
     while (ordered[next]?.seconds === start) next++;
     const span = (ordered[next]?.seconds ?? end) - start;
     const group = ordered.slice(i, next);
-    const weights = group.map((s) => s.text.match(/\S+/g)?.length || 1);
+    const weights = group.map((s) =>
+      s.endSeconds == null ? s.text.match(/\S+/g)?.length || 1 : 0,
+    );
     const words = weights.reduce((sum, w) => sum + w, 0);
     let offset = start;
     group.forEach((segment, j) => {
-      const length = (span * weights[j]) / words;
+      const from = segment.endSeconds == null ? offset : start;
+      const until =
+        segment.endSeconds == null
+          ? offset + (span * weights[j]) / words
+          : Math.max(start, segment.endSeconds);
       const name = segment.speaker;
-      const weight = end === ordered[0].seconds ? weights[j] : length;
+      const weight =
+        segment.endSeconds == null && end === ordered[0].seconds
+          ? weights[j]
+          : until - from;
       totals.set(name, (totals.get(name) ?? 0) + weight);
-      blocks.push({ segment, start: offset, end: offset + length });
-      offset += length;
+      blocks.push({ segment, start: from, end: until });
+      if (segment.endSeconds == null) offset = until;
     });
     i = next;
   }
@@ -91,8 +97,8 @@ export function talkTime(segments: Segment[], duration: number) {
   const speakers = [...totals].map(([name, time], i) => ({
     name,
     color: "color" + (i % 6),
-    percent: Math.round((100 * time) / total),
-    share: time / total,
+    percent: total ? Math.round((100 * time) / total) : 0,
+    share: total ? time / total : 0,
   }));
   const colors = new Map(speakers.map((s) => [s.name, s.color]));
   return { speakers, colors, blocks };
@@ -138,14 +144,38 @@ export function Transcript({
   stats,
   close,
 }: {
-  m: Meeting & { bookmarks?: Bookmark[] };
+  m: Meeting;
   target?: { id: string };
   stats: ReturnType<typeof talkTime>;
   close: () => void;
 }) {
-  const { api, save, error, copy, enqueue, replace, undo, notify } =
-    useWorkspace();
+  const {
+    api,
+    save,
+    error,
+    copy,
+    enqueue,
+    replace,
+    undo,
+    notify,
+    waitForSaves,
+  } = useWorkspace();
   const speakers = stats.speakers.map((s) => s.name);
+  const [insights, setInsights] = useState<MeetingInsights>();
+  useEffect(() => {
+    let active = true;
+    waitForSaves()
+      .then(() => (active ? api.meetingAnalytics(m.id) : undefined))
+      .then((result) => {
+        if (active) setInsights(result);
+      })
+      .catch((e) => {
+        if (active) error(e);
+      });
+    return () => {
+      active = false;
+    };
+  }, [api, m.id, m.segments, m.bookmarks]);
   const [speaker, highlight] = useState("");
   const [follow, setFollow] = useState(true);
   const [query, search] = useState("");
@@ -262,6 +292,19 @@ export function Transcript({
     if (audio.current && url) audio.current.currentTime = seconds;
     seek(seconds);
   }
+  function openChapter(seconds: number) {
+    search("");
+    highlight("");
+    jump(seconds);
+    const block =
+      stats.blocks.findLast((b) => b.start <= seconds && seconds < b.end) ??
+      stats.blocks.find((b) => b.start >= seconds) ??
+      stats.blocks.at(-1);
+    if (block)
+      document
+        .getElementById("turn-" + block.segment.id)
+        ?.scrollIntoView({ block: "center" });
+  }
   const targetTime = m.segments.find((s) => s.id === target?.id)?.seconds;
   useEffect(() => {
     if (target && targetTime !== undefined) {
@@ -377,10 +420,36 @@ export function Transcript({
           <ChevronDown />
         </button>
       </div>
+      {insights && (
+        <div className="meeting-insights">
+          <small>
+            Слов · {insights.analytics.total_words} · Реплик ·{" "}
+            {insights.analytics.total_turns} · Вопросов ·{" "}
+            {insights.analytics.question_count}
+          </small>
+          {!!insights.chapters.length && (
+            <div
+              role="group"
+              aria-label="Главы встречи"
+              className="chapter-list"
+            >
+              {insights.chapters.map(({ start_ms, title }) => (
+                <button
+                  key={start_ms}
+                  title={title}
+                  onClick={() => openChapter(start_ms / 1000)}
+                >
+                  {clock(start_ms / 1000)} · {title}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
       {!!speakers.length && (
         <div
           className="talk-distribution"
-          title="Примерные доли речи по времени начала реплик"
+          title="Доли речи по длительности реплик"
         >
           <TalkBar speakers={stats.speakers} />
         </div>
@@ -621,7 +690,7 @@ export function Transcript({
               type="range"
               min={0}
               max={m.duration}
-              step="0.01"
+              step="0.001"
               disabled={!m.duration}
               value={time}
               onChange={(e) => jump(+e.target.value)}

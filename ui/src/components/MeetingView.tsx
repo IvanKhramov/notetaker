@@ -30,6 +30,7 @@ import type { QuickKind } from "../api/desktop";
 import { Choices, Modal, Prose } from "./Common";
 import { Template } from "./Compare";
 import { AnalyzeModal } from "./AnalyzeModal";
+import { FollowUpModal } from "./FollowUpModal";
 
 function withoutAttachment(markdown: string, path: string) {
   return markdown.replace(
@@ -51,6 +52,16 @@ const formats = [
   "Решения и задачи",
   "Транскрипт",
   "Для Loop / Slack / Telegram",
+];
+const exportFormats = [
+  ["txt", "TXT"],
+  ["md", "Markdown"],
+  ["srt", "SRT"],
+  ["vtt", "VTT"],
+  ["csv", "CSV"],
+  ["json", "JSON"],
+  ["html", "HTML-отчёт (печать / PDF)"],
+  ["obsidian", "Obsidian Markdown"],
 ];
 function formatted(m: Meeting, i: number) {
   switch (i) {
@@ -93,6 +104,7 @@ export function MeetingView({
     library,
     templates,
     enqueue,
+    waitForSaves,
     replace,
     policy,
     save,
@@ -143,6 +155,7 @@ export function MeetingView({
   const [find, setFind] = useState(false);
   const [comparison, compare] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [followUp, setFollowUp] = useState(false);
   const [syncingCloud, setSyncingCloud] = useState(false);
   const [confirmAudioDelete, setConfirmAudioDelete] = useState(false);
   const [generating, setGenerating] = useState(false);
@@ -311,6 +324,14 @@ export function MeetingView({
                   <button
                     onClick={() => {
                       setMenu("");
+                      setFollowUp(true);
+                    }}
+                  >
+                    Follow-up
+                  </button>
+                  <button
+                    onClick={() => {
+                      setMenu("");
                       api.clean(m.id).then(copy).catch(error);
                     }}
                   >
@@ -340,19 +361,18 @@ export function MeetingView({
               </button>
               {menu === "export" && (
                 <div className="menu panel">
-                  {["TXT", "Markdown", "SRT", "VTT", "CSV", "JSON"].map((f) => (
+                  {exportFormats.map(([format, label]) => (
                     <button
-                      key={f}
+                      key={format}
                       onClick={() =>
                         exported(
-                          api.exportText(
-                            m.id,
-                            f === "Markdown" ? "md" : f.toLowerCase(),
+                          waitForSaves().then(() =>
+                            api.exportText(m.id, format),
                           ),
                         )
                       }
                     >
-                      {f}
+                      {label}
                     </button>
                   ))}
                   <strong className="menu-label">Аудио WAV</strong>
@@ -636,6 +656,13 @@ export function MeetingView({
         />
       )}
       {find && <Find root={root} close={() => setFind(false)} />}
+      {followUp && (
+        <FollowUpModal
+          key={m.id}
+          meeting={m}
+          close={() => setFollowUp(false)}
+        />
+      )}
       {comparison && (
         <Template
           m={m}

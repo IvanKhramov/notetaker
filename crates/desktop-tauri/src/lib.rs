@@ -1263,6 +1263,8 @@ pub fn run() -> Result<()> {
             documents::list_vocabulary_presets,
             documents::save_vocabulary_options,
             documents::clean_transcript_text,
+            documents::meeting_analytics,
+            documents::generate_followup,
             documents::export_meeting,
             documents::export_meeting_wav,
             documents::rename_or_merge_speaker,

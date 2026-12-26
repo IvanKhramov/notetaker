@@ -112,19 +112,42 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   const [policy, setPolicy] = useState<Policy>();
   const [paths, importPaths] = useState<string[]>();
   const [diagnosticVersion, recheck] = useState(0);
+  const templateRequest = useRef(0);
+  async function reloadTemplates() {
+    const request = ++templateRequest.current;
+    const list = await api.templates();
+    if (request !== templateRequest.current) return;
+    setTemplates(list);
+    configure((old) => ({
+      ...old,
+      template: list.some((t) => t.id === old.template)
+        ? old.template
+        : (list.find((t) => t.id === "general")?.id ?? list[0]?.id ?? ""),
+    }));
+  }
   useEffect(() => {
-    api
-      .templates()
-      .then((list) => {
-        setTemplates(list);
-        configure((old) => ({
-          ...old,
-          template:
-            list.find((t) => t.id === "general")?.id ?? list[0]?.id ?? "",
-        }));
+    reloadTemplates().catch(error);
+    api.policy().then(setPolicy).catch(error);
+  }, [api]);
+  async function addImported(ids: string[]) {
+    const list = await Promise.all(ids.map((id) => api.getMeeting(id)));
+    set((old) => ({
+      ...old,
+      meetings: [...list, ...old.meetings.filter((m) => !ids.includes(m.id))],
+    }));
+  }
+  useEffect(() => {
+    if (!api.onMeetingImported) return;
+    let active = true;
+    const subscription = api
+      .onMeetingImported((id) => {
+        if (active) addImported([id]).catch(error);
       })
       .catch(error);
-    api.policy().then(setPolicy).catch(error);
+    return () => {
+      active = false;
+      void subscription.then((stop) => stop?.());
+    };
   }, [api]);
   useEffect(() => {
     configure((old) => ({
@@ -859,6 +882,13 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         : e.key.toLowerCase();
       switch (key) {
         case "k":
+          if (
+            e.defaultPrevented ||
+            e.isComposing ||
+            (e.target instanceof Element &&
+              e.target.closest('input, textarea, [contenteditable="true"]'))
+          )
+            return;
           go("Поиск", folder);
           break;
         case "j":
@@ -954,9 +984,11 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
       value={{
         api,
         templates,
+        reloadTemplates,
         policy,
         saveCalls,
         enqueue,
+        waitForSaves: () => queue.current,
         replace,
         refreshDiagnostics: () => recheck((n) => n + 1),
         importRecording: () => importPaths([]),
@@ -1162,18 +1194,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
           <ImportModal
             paths={paths}
             close={() => importPaths(undefined)}
-            complete={async (ids) => {
-              const list = await Promise.all(
-                ids.map((id) => api.getMeeting(id)),
-              );
-              set((old) => ({
-                ...old,
-                meetings: [
-                  ...list,
-                  ...old.meetings.filter((m) => !ids.includes(m.id)),
-                ],
-              }));
-            }}
+            complete={addImported}
           />
         )}
         {onboarding && <Onboarding close={closeWelcome} />}

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 import { Copy, Plus, Trash2 } from "lucide-react";
 import {
   isPreview,
@@ -7,6 +7,7 @@ import {
   type StudioTemplate,
 } from "../api/studio";
 import { Modal, Prose, SettingsCard } from "./Common";
+import { Context } from "../context";
 
 const empty: StudioTemplate = {
   id: "",
@@ -17,6 +18,7 @@ const empty: StudioTemplate = {
 };
 
 export function TemplateStudio() {
+  const workspace = useContext(Context);
   const [items, setItems] = useState<StudioTemplate[]>([]);
   const [selected, select] = useState("");
   const [draft, edit] = useState(empty);
@@ -79,7 +81,10 @@ export function TemplateStudio() {
     report("");
     try {
       await action();
-      const list = await studio.templates();
+      const [list] = await Promise.all([
+        studio.templates(),
+        workspace?.reloadTemplates(),
+      ]);
       setItems(list);
       choose(list.find((t) => t.id === id) ?? list[0]);
       report(success);

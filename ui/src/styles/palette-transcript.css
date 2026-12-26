@@ -156,6 +156,25 @@
 .transcript > :not(.turns, .speakers) {
   flex: none;
 }
+.chapter-list {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding-block: 5px;
+  scrollbar-width: thin;
+}
+.chapter-list button {
+  display: block;
+  flex: none;
+  max-width: 90%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  background: var(--mint);
+  border-radius: 99px;
+  padding: 5px 10px;
+}
 .transcript .turns {
   min-height: 84px;
   scroll-padding-block: 12px;
