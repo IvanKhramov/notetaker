@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { ArrowUpRight, Copy, Plus, Users } from "lucide-react";
+import { ArrowUpRight, Copy, Plus, Search, Users } from "lucide-react";
+import "../styles/studio-settings.css";
 import { useWorkspace } from "../context";
 import { day, prettyDate, writeTask, type Task } from "../model";
 import { Choices, Prose } from "./Common";
@@ -8,6 +9,16 @@ export function Tasks() {
   const { tasks, library, open, save } = useWorkspace();
   const [title, set] = useState("");
   const [id, source] = useState(library.meetings[0]?.id);
+  const [filter, setFilter] = useState("Все");
+  const [search, setSearch] = useState("");
+  const query = search.trim().toLowerCase();
+  const matching = tasks.filter((t) =>
+    [t.title, t.owner].some((s) => s.toLowerCase().includes(query)),
+  );
+  const completed = matching.filter((t) => t.done).length;
+  const visible = matching.filter(
+    (t) => filter === "Все" || t.done === (filter === "Выполненные"),
+  );
   function update(t: Task, patch: Partial<Task>) {
     const m = library.meetings.find((m) => m.id === t.meeting)!;
     if (patch.done !== undefined) {
@@ -43,6 +54,42 @@ export function Tasks() {
               : 3;
   return (
     <section className="column">
+      <div className="task-overview">
+        <div className="line wrap">
+          <div className="segmented" role="group" aria-label="Статус задачи">
+            {["Все", "Открытые", "Выполненные"].map((label) => (
+              <button
+                key={label}
+                aria-pressed={filter === label}
+                onClick={() => setFilter(label)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <label className="studio-search grow">
+            <Search />
+            <input
+              type="search"
+              aria-label="Поиск по задаче или ответственному"
+              placeholder="Задача или ответственный"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </label>
+        </div>
+        <div className="line">
+          <progress
+            className="grow"
+            aria-label="Выполнение задач"
+            value={completed}
+            max={matching.length || 1}
+          />
+          <small>
+            Выполнено {completed} из {matching.length}
+          </small>
+        </div>
+      </div>
       <form
         className="line wrap day-card task-form"
         onSubmit={(e) => {
@@ -60,6 +107,8 @@ export function Tasks() {
               {},
             );
             set("");
+            setFilter("Все");
+            setSearch("");
           }
         }}
       >
@@ -87,7 +136,7 @@ export function Tasks() {
         </button>
       </form>
       {groups.map((label, i) => {
-        const rows = tasks.filter((t) => group(t) === i);
+        const rows = visible.filter((t) => group(t) === i);
         if (!rows.length) return null;
         return (
           <section key={label}>
@@ -141,28 +190,73 @@ export function Tasks() {
       {!tasks.length && (
         <p>Задач пока нет. Добавьте первую в конспект встречи.</p>
       )}
+      {!!tasks.length && !visible.length && (
+        <div className="line wrap">
+          <p className="muted">Нет задач по выбранным условиям.</p>
+          <button
+            onClick={() => {
+              setFilter("Все");
+              setSearch("");
+            }}
+          >
+            Сбросить фильтры
+          </button>
+        </div>
+      )}
     </section>
   );
 }
 export function People({ name }: { name: string }) {
   const { library, open, person, tasks } = useWorkspace();
-  const people = [...new Set(library.meetings.flatMap((m) => m.people))];
-  const related = library.meetings.filter((m) => m.people.includes(name));
+  const meetings = new Map<string, typeof library.meetings>();
+  for (const meeting of library.meetings) {
+    for (const p of new Set(meeting.people)) {
+      if (!meetings.has(p)) meetings.set(p, []);
+      meetings.get(p)!.push(meeting);
+    }
+  }
+  const people = [...meetings.keys()];
+  const firstNames = new Map<string, string>();
+  for (const p of people) {
+    const first = p.split(" ")[0];
+    firstNames.set(first, firstNames.has(first) ? "" : p);
+  }
+  const counts = new Map<string, number>();
+  for (const task of tasks) {
+    if (task.done) continue;
+    const owner = meetings.has(task.owner)
+      ? task.owner
+      : firstNames.get(task.owner);
+    if (owner) counts.set(owner, (counts.get(owner) ?? 0) + 1);
+  }
+  function profile(p: string) {
+    return (
+      <>
+        <span className="avatar" aria-hidden="true">
+          {p
+            .trim()
+            .split(/\s+/)
+            .slice(0, 2)
+            .map((part) => part[0])
+            .join("")
+            .toUpperCase()}
+        </span>
+        <span className="grow">{p}</span>
+        <small>Встреч · {meetings.get(p)?.length ?? 0}</small>
+        <span className={counts.has(p) ? "tag studio-accent" : "tag"}>
+          Открытых задач · {counts.get(p) ?? 0}
+        </span>
+      </>
+    );
+  }
   return (
     <section className="column">
       {name ? (
         <>
           <button onClick={() => person("")}>← Все участники</button>
           <div className="day-card detail">
-            <h2>{name}</h2>
-            <p>
-              Встреч · {related.length} · Открытых задач ·{" "}
-              {
-                tasks.filter((t) => !t.done && t.owner === name.split(" ")[0])
-                  .length
-              }
-            </p>
-            {related.map((m) => (
+            <h2 className="line wrap person-profile">{profile(name)}</h2>
+            {meetings.get(name)?.map((m) => (
               <button className="item" key={m.id} onClick={() => open(m.id)}>
                 {m.title}
                 <small>{prettyDate(m.date)}</small>
@@ -170,12 +264,17 @@ export function People({ name }: { name: string }) {
             ))}
           </div>
         </>
+      ) : !people.length ? (
+        <p className="muted">Пока нет участников встреч.</p>
       ) : (
         <div className="day-card">
           {people.map((p) => (
-            <button className="item" key={p} onClick={() => person(p)}>
-              <span className="avatar">{p[0]}</span>
-              {p}
+            <button
+              className="item wrap person-profile"
+              key={p}
+              onClick={() => person(p)}
+            >
+              {profile(p)}
             </button>
           ))}
         </div>
@@ -185,19 +284,23 @@ export function People({ name }: { name: string }) {
 }
 export function Series() {
   const { library, open, prepare } = useWorkspace();
-  const series = [...new Set(library.meetings.map((m) => m.series))];
+  const series = [
+    ...new Set(library.meetings.map((m) => m.series).filter(Boolean)),
+  ];
   return (
     <section className="column">
+      {!series.length && <p className="muted">Пока нет серий встреч.</p>}
       {series.map((s) => {
         if (!s) return null;
         const meetings = library.meetings.filter((m) => m.series === s);
         return (
           <article key={s} className="day-card series-card">
             <div className="line wrap">
-              <Users />
-              <h3 className="grow">
-                {s} · {meetings.length}
-              </h3>
+              <span className="avatar">
+                <Users />
+              </span>
+              <h3 className="grow">{s}</h3>
+              <span className="tag">Встреч · {meetings.length}</span>
               <button
                 onClick={() =>
                   prepare({
@@ -229,28 +332,38 @@ export function Digest() {
     [end, to] = useState(day()),
     [folder, choose] = useState("");
   const [result, set] = useState<{ stamp: string; text: string }>();
+  const [building, setBuilding] = useState(false);
   const stamp = [start, end, folder || "Вся библиотека"].join(" · ");
   const meetings = library.meetings.filter(
     (m) => m.date >= start && m.date <= end && (!folder || m.folder === folder),
   );
   const stale = result && stamp !== result.stamp;
   function build() {
-    if (api.digest)
+    if (api.digest) {
+      setBuilding(true);
       api
         .digest(start, end, folder)
         .then((text) => set({ stamp, text }))
-        .catch(error);
-    else
+        .catch(error)
+        .finally(() => setBuilding(false));
+    } else
       set({
         stamp,
         text: meetings
-          .map((m) => "## " + m.title + "\n\n" + (m.summary || m.notes))
+          .map(
+            (m) =>
+              "## " +
+              m.title +
+              "\n\n" +
+              (m.summary || m.notes).replace(/^#{1,2} /gm, "### "),
+          )
           .join("\n\n"),
       });
   }
   return (
     <section className="column">
       <section className="settings-card">
+        <h3>Период и папка</h3>
         <div className="line wrap">
           <label>
             С{" "}
@@ -280,26 +393,35 @@ export function Digest() {
         <div className="line">
           <p className="grow">Встреч · {meetings.length}</p>
           <button
-            disabled={!meetings.length || !start || !end}
+            disabled={building || !meetings.length || !start || !end}
             className="primary"
             onClick={build}
           >
-            Сформировать
+            {building ? "Собираю…" : "Сформировать"}
           </button>
         </div>
       </section>
       {result && (
-        <section className="settings-card detail">
+        <section className="settings-card detail digest-result">
           {stale && (
             <p role="alert" className="danger">
               Фильтры изменились. Обновите дайджест.
             </p>
           )}
-          <div className="line">
-            <small className="grow">{result.stamp}</small>
-            <button disabled={stale} onClick={() => copy(result.text)}>
+          <div className="line wrap">
+            <header className="grow">
+              <h3>Итоги встреч</h3>
+              <small>{result.stamp}</small>
+            </header>
+            <button
+              className="outline"
+              aria-label="Копировать"
+              title="Копировать весь дайджест"
+              disabled={stale || building || !result.text}
+              onClick={() => copy(result.text)}
+            >
               <Copy />
-              Копировать
+              Копировать всё
             </button>
           </div>
           <Prose text={result.text} />
