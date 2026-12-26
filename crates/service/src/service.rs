@@ -713,7 +713,8 @@ mod template_tests {
             serde_json::to_value(copy)?,
             serde_json::json!({
                 "id":"copy", "name":"Another", "description":"Description",
-                "body":"Instructions", "builtin":false, "path":temp.path().join(".templates/copy.md"),
+                "body":"Instructions", "builtin":false,
+                "path":service.library.root().join(".templates").join("copy.md"),
             })
         );
         service.delete_user_template("demo")?;
