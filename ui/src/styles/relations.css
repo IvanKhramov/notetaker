@@ -1,0 +1,212 @@
+.related-meetings {
+  margin-top: 26px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+
+.related-meetings h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-size: 15px;
+  letter-spacing: -0.01em;
+}
+
+.related-meetings h3 svg,
+.topic-entry button svg {
+  color: var(--green);
+}
+
+.related-meetings .related-row {
+  width: calc(100% + 20px);
+  margin-inline: -10px;
+  padding: 10px;
+  gap: 10px;
+  border-radius: 11px;
+}
+
+.related-row strong {
+  font-size: 15px;
+  font-weight: 580;
+}
+
+.related-row > svg,
+.related-row time,
+.topic-timeline time {
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.related-row > svg {
+  transition:
+    color var(--ease),
+    transform var(--ease);
+}
+
+.related-row:is(:hover, :focus-visible) > svg {
+  color: var(--green);
+  transform: translate(1px, -1px);
+}
+
+.relation-reasons {
+  display: flex;
+  flex-wrap: wrap;
+  margin-top: 5px;
+  gap: 5px;
+}
+
+.relation-reasons > span,
+.relation-folder,
+.topic-count {
+  max-width: 100%;
+  border-radius: 7px;
+  padding: 2px 7px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.relation-reasons > span {
+  background: var(--tint);
+  color: color-mix(in srgb, var(--muted) 78%, var(--ink));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.relation-folder {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--side);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.relation-folder svg {
+  width: 13px;
+  height: 13px;
+}
+
+@container (max-width: 450px) {
+  .related-meetings .related-row {
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 5px;
+  }
+
+  .related-row .grow {
+    flex-basis: 100%;
+  }
+}
+
+.digest-mode {
+  width: fit-content;
+  margin-bottom: 18px;
+}
+
+.topic-filters .studio-search {
+  flex: 1 1 300px;
+  min-width: 0;
+}
+
+.topic-filters select {
+  max-width: min(100%, 240px);
+  min-height: 37px;
+}
+
+.topic-timeline > p {
+  font-size: 14px;
+  margin-block: 18px;
+}
+
+.topic-timeline ol {
+  list-style: none;
+  padding: 0;
+  margin: 24px 0 0 6px;
+}
+
+.topic-timeline li {
+  position: relative;
+  padding: 0 0 20px 24px;
+}
+
+.topic-timeline li:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 12px;
+  bottom: -12px;
+  border-left: 1px solid color-mix(in srgb, var(--green) 22%, var(--line));
+}
+
+.topic-timeline time {
+  display: block;
+  margin-bottom: 7px;
+  line-height: 24px;
+  font-weight: 550;
+}
+
+.topic-timeline time::before {
+  content: "";
+  position: absolute;
+  left: -4px;
+  top: 8px;
+  width: 9px;
+  height: 9px;
+  background: var(--green);
+  border-radius: 50%;
+  box-shadow: 0 0 0 4px var(--mint);
+}
+
+.topic-entry {
+  padding: 14px 18px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  box-shadow: var(--raised);
+  overflow-wrap: anywhere;
+}
+
+.topic-entry button {
+  font-size: 16px;
+  font-weight: 620;
+  letter-spacing: -0.015em;
+  padding: 3px 6px;
+  margin: -3px -6px;
+}
+
+.topic-count {
+  margin-left: auto;
+  background: var(--mint);
+  color: var(--green);
+}
+
+.topic-entry p {
+  font-size: 14px;
+  line-height: 1.6;
+  margin: 8px 0 0;
+  color: color-mix(in srgb, var(--ink) 78%, var(--muted));
+}
+
+.topic-entry mark {
+  color: var(--amber-ink);
+  background: var(--amber-bg);
+  border-radius: 4px;
+  padding-inline: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .related-meetings .related-row,
+  .related-row > svg,
+  .digest-mode button,
+  .topic-timeline :is(button, input, select) {
+    transition: none;
+  }
+
+  .related-row:is(:hover, :focus-visible) > svg {
+    transform: none;
+  }
+}

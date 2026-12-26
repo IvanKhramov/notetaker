@@ -68,6 +68,54 @@ pub async fn meeting_analytics(state: State<'_, Shared>, id: Uuid) -> Reply<Valu
     blocking(move || analytics_for(&lookup(&lib, id)?)).await
 }
 
+fn related_for(service: &NotetakerService, id: Uuid, limit: Option<usize>) -> Result<Value> {
+    Ok(serde_json::to_value(
+        service.related_meetings(id, limit.unwrap_or(4).clamp(1, 12))?,
+    )?)
+}
+
+#[tauri::command]
+pub async fn related_meetings(
+    state: State<'_, Shared>,
+    id: Uuid,
+    limit: Option<usize>,
+) -> Reply<Value> {
+    let (lib, settings) = snapshot(&state)?;
+    blocking(move || related_for(&NotetakerService::new(lib, settings), id, limit)).await
+}
+
+fn timeline_for(
+    service: &NotetakerService,
+    query: &str,
+    folder: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Value> {
+    Ok(serde_json::to_value(service.topic_timeline(
+        query,
+        folder,
+        limit.unwrap_or(20).clamp(1, 50),
+    )?)?)
+}
+
+#[tauri::command]
+pub async fn topic_timeline(
+    state: State<'_, Shared>,
+    query: String,
+    folder: Option<String>,
+    limit: Option<usize>,
+) -> Reply<Value> {
+    let (lib, settings) = snapshot(&state)?;
+    blocking(move || {
+        timeline_for(
+            &NotetakerService::new(lib, settings),
+            &query,
+            folder.as_deref(),
+            limit,
+        )
+    })
+    .await
+}
+
 fn followup_for(
     meeting: &Meeting,
     kind: &str,
@@ -330,6 +378,52 @@ pub async fn run_quick_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn related_rows_exclude_source_and_bound_limits() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let lib = Library::open(root.path())?;
+        let source = MeetingMeta::new("Запуск", Utc::now());
+        let id = source.id;
+        lib.create_meeting(source)?;
+        for i in 0..13 {
+            lib.create_meeting(MeetingMeta::new(format!("Запуск {i}"), Utc::now()))?;
+        }
+        let service = NotetakerService::new(lib, AppSettings::default());
+        for (limit, count) in [(None, 4), (Some(0), 1), (Some(99), 12)] {
+            let rows = related_for(&service, id, limit)?;
+            let rows = rows.as_array().unwrap();
+            assert_eq!(rows.len(), count);
+            assert!(rows.iter().all(|row| row["id"] != json!(id)));
+            assert_eq!(rows[0]["reasons"], json!(["Общие темы: запуск"]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn timeline_filters_before_limiting_and_returns_mentions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let lib = Library::open(root.path())?;
+        let now = Utc::now();
+        for i in 0..51 {
+            let mut meta = MeetingMeta::new("План", now + chrono::Duration::minutes(i));
+            if i == 50 {
+                meta.folder = Some("Проект/Бета".into());
+            }
+            lib.create_meeting(meta)?.write_notes("Запуск и запуск")?;
+        }
+        let service = NotetakerService::new(lib, AppSettings::default());
+        for (limit, count) in [(None, 20), (Some(0), 1), (Some(99), 50)] {
+            let rows = timeline_for(&service, "запуск", None, limit)?;
+            assert_eq!(rows.as_array().unwrap().len(), count);
+        }
+        let rows = timeline_for(&service, "запуск", Some("Проект"), Some(1))?;
+        assert_eq!(rows[0]["folder"], "Проект/Бета");
+        assert_eq!(rows[0]["match_count"], 2);
+        assert_eq!(rows[0]["excerpt"], "Запуск и запуск");
+        assert!(rows[0]["meeting_id"].is_string());
+        Ok(())
+    }
 
     #[test]
     fn offline_insights_and_actions_do_not_load_provider_settings() -> Result<()> {

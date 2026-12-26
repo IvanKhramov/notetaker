@@ -1,11 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
+  ArrowUpRight,
   ChevronDown,
   CloudUpload,
   Download,
   Ellipsis,
+  Folder,
+  Link2,
   Maximize,
   PanelRight,
   Paperclip,
@@ -18,7 +21,14 @@ import {
 } from "lucide-react";
 import { useWorkspace } from "../context";
 import {
+  relatedMeetings,
+  scheduleRelationRead,
+  type RelatedMeeting,
+} from "../api/relations";
+import "../styles/relations.css";
+import {
   clock,
+  day,
   decisions,
   prettyDate,
   steps,
@@ -93,6 +103,71 @@ const modes = [
   "Править мои заметки",
   "Править конспект",
 ];
+
+function RelatedMeetings({ m }: { m: Meeting }) {
+  const { library, open, waitForSaves, error } = useWorkspace();
+  const [rows, setRows] = useState<RelatedMeeting[]>([]);
+  const saved = useEffectEvent(waitForSaves);
+  const report = useEffectEvent(error);
+  const read = useEffectEvent(() => relatedMeetings(library.meetings, m.id));
+  // Live transcript and progress ticks also replace the meetings array.
+  // Only rescan on relevant document edits or library additions/removals.
+  useEffect(() => {
+    return scheduleRelationRead(saved, read, setRows, (e) => {
+      setRows([]);
+      report(e);
+    });
+  }, [
+    library.meetings.length,
+    m.id,
+    m.title,
+    m.notes,
+    m.summary,
+    m.folder,
+    m.people,
+  ]);
+
+  if (!rows.length) return null;
+  return (
+    <section className="related-meetings" aria-labelledby="related-heading">
+      <h3 id="related-heading">
+        <Link2 />
+        Похожие встречи
+      </h3>
+      {rows.map((row) => (
+        <button
+          className="related-row"
+          key={row.id}
+          onClick={() => open(row.id)}
+        >
+          <span className="grow">
+            <span className="line wrap">
+              <strong>{row.title}</strong>
+              {row.folder && (
+                <span className="relation-folder">
+                  <Folder />
+                  {row.folder}
+                </span>
+              )}
+            </span>
+            <span className="relation-reasons">
+              {row.reasons.slice(0, 2).map((reason) => (
+                <span key={reason} title={reason}>
+                  {reason}
+                </span>
+              ))}
+            </span>
+          </span>
+          <time dateTime={row.started_at}>
+            {prettyDate(day(0, new Date(row.started_at)))}
+          </time>
+          <ArrowUpRight />
+        </button>
+      ))}
+    </section>
+  );
+}
+
 export function MeetingView({
   m,
   segment,
@@ -676,6 +751,7 @@ export function MeetingView({
             </span>
           ))}
         </div>
+        <RelatedMeetings key={m.id} m={m} />
       </article>
       {split && (
         <Transcript

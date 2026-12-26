@@ -1279,6 +1279,8 @@ pub fn run() -> Result<()> {
             documents::save_vocabulary_options,
             documents::clean_transcript_text,
             documents::meeting_analytics,
+            documents::related_meetings,
+            documents::topic_timeline,
             documents::generate_followup,
             documents::export_meeting,
             documents::export_meeting_wav,
