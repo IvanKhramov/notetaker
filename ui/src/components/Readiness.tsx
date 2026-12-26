@@ -1,4 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { Volume2 } from "lucide-react";
+import {
+  audioCheckRunning,
+  demoAudio,
+  startAudioCheck,
+  type AudioSample,
+} from "../api/audioCheck";
+import { Meter, SettingsCard } from "./Common";
 import type { Check, Plan, Progress } from "../api/desktop";
 import { useWorkspace } from "../context";
 
@@ -156,5 +164,166 @@ export function Readiness() {
         <small>Проверка моделей…</small>
       )}
     </>
+  );
+}
+
+type CheckView = {
+  running: boolean;
+  stopping?: boolean;
+  sample?: AudioSample;
+  error?: string;
+  stopped?: boolean;
+};
+
+export function AudioCheckCard({ settings = false }: { settings?: boolean }) {
+  const { recording } = useWorkspace();
+  const [{ running, stopping, sample, error, stopped }, show] =
+    useState<CheckView>({
+      running: false,
+      stopping: !demoAudio(),
+    });
+  const cancel = useRef<(() => void | Promise<void>) | undefined>(undefined);
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    async function reconcile() {
+      try {
+        const busy = await audioCheckRunning();
+        if (!active) return;
+        if (busy) timer = window.setTimeout(reconcile, 200);
+        else show({ running: false });
+      } catch (e) {
+        if (active) show({ running: false, error: String(e) });
+      }
+    }
+    if (!demoAudio()) void reconcile();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      const cleanup = cancel.current;
+      cancel.current = undefined;
+      void cleanup?.()?.catch(() => {});
+    };
+  }, []);
+
+  function start() {
+    show({ running: true });
+    try {
+      const cleanup = startAudioCheck(
+        (sample) => {
+          if (cancel.current !== cleanup) return;
+          show(
+            sample.error
+              ? { running: false, error: sample.summary }
+              : { running: sample.running, sample },
+          );
+          if (!sample.running) cancel.current = undefined;
+        },
+        (error) => {
+          if (cancel.current !== cleanup) return;
+          show({ running: false, error });
+          cancel.current = undefined;
+        },
+      );
+      cancel.current = cleanup;
+    } catch (e) {
+      show({ running: false, error: String(e) });
+    }
+  }
+  async function stop() {
+    const cleanup = cancel.current;
+    if (!cleanup) return;
+    cancel.current = undefined;
+    show({ running: false, stopping: true });
+    try {
+      await cleanup();
+      show({ running: false, stopped: true });
+    } catch (e) {
+      show({ running: false, error: String(e) });
+    }
+  }
+
+  const seconds = sample
+    ? Math.ceil((sample.duration_ms - sample.elapsed_ms) / 1000)
+    : 5;
+  const warning = sample?.mic_clipping || sample?.mic_silent;
+  const diagnostic =
+    sample?.summary ||
+    (sample?.mic_clipping
+      ? "Клиппинг · уменьшите громкость микрофона"
+      : sample?.mic_silent
+        ? "Микрофон не слышен"
+        : "Микрофон слышен");
+  return (
+    <SettingsCard
+      title={settings ? "Проверить микрофон" : "Проверка звука"}
+      description={
+        demoAudio()
+          ? "Демонстрация индикаторов. Звук не записывается."
+          : "Скажите пару слов. Для проверки системного звука включите звук в другом приложении."
+      }
+    >
+      <div className="line wrap sound-check">
+        <div className="line wrap">
+          <button
+            className="primary"
+            disabled={running || stopping || !!recording}
+            onClick={start}
+          >
+            <Volume2 />
+            {stopping
+              ? "Останавливаю…"
+              : running
+                ? "Осталось " + seconds + " с"
+                : "Проверить звук · 5 с"}
+          </button>
+          {running && <button onClick={stop}>Остановить проверку</button>}
+        </div>
+        <div className="levels">
+          <Meter
+            name="Микрофон"
+            value={running && sample ? sample.mic_level : 0}
+          />
+          <Meter
+            name="Система"
+            value={running && sample ? sample.system_level : 0}
+          />
+        </div>
+      </div>
+      {error ? (
+        <small role="alert" className="badge badge-error">
+          {error}
+        </small>
+      ) : (
+        <div className="line wrap" role="status">
+          {stopped && <small>Проверка остановлена</small>}
+          {sample &&
+            (demoAudio() ? (
+              <small>{sample.summary}</small>
+            ) : (
+              <>
+                <small
+                  className={
+                    warning ? "badge badge-warning" : "badge badge-ready"
+                  }
+                >
+                  {diagnostic}
+                </small>
+                <small
+                  className={
+                    sample.system_silent
+                      ? "badge badge-muted"
+                      : "badge badge-ready"
+                  }
+                >
+                  {sample.system_silent
+                    ? "Система · нет сигнала"
+                    : "Система · сигнал есть"}
+                </small>
+              </>
+            ))}
+        </div>
+      )}
+    </SettingsCard>
   );
 }

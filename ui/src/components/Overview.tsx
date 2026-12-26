@@ -1,6 +1,14 @@
-import { useState } from "react";
-import { ArrowUpRight, Copy, Plus, Search, Users } from "lucide-react";
+import { useEffect, useEffectEvent, useState } from "react";
+import { ArrowUpRight, Copy, Folder, Plus, Search, Users } from "lucide-react";
 import "../styles/studio-settings.css";
+import "../styles/relations.css";
+import {
+  inTopicFolder,
+  scheduleRelationRead,
+  topicPattern,
+  topicTimeline,
+  type TopicMention,
+} from "../api/relations";
 import { useWorkspace } from "../context";
 import { day, prettyDate, writeTask, type Task } from "../model";
 import { Choices, Prose } from "./Common";
@@ -327,6 +335,168 @@ export function Series() {
   );
 }
 export function Digest() {
+  const [timeline, showTimeline] = useState(false);
+  return (
+    <section className="column">
+      <div
+        className="segmented digest-mode"
+        role="group"
+        aria-label="Обзор встреч"
+      >
+        <button aria-pressed={!timeline} onClick={() => showTimeline(false)}>
+          Дайджест
+        </button>
+        <button aria-pressed={timeline} onClick={() => showTimeline(true)}>
+          Хронология темы
+        </button>
+      </div>
+      <div hidden={timeline}>
+        <DigestReport />
+      </div>
+      {timeline && <TopicTimeline />}
+    </section>
+  );
+}
+
+function highlight(excerpt: string, query: string) {
+  if (!query) return excerpt;
+  const pattern = topicPattern(query.replace(/\s+/g, " "));
+  // The service flattens Markdown to one line. Keep the matching section
+  // without exposing the next heading and its unrelated tasks.
+  const section = excerpt
+    .split(/(?:^|\s)#{1,6}\s+/)
+    .find((part) => part.search(pattern) >= 0);
+  if (section) excerpt = section.trim();
+  const parts = [];
+  let from = 0;
+  for (const match of excerpt.matchAll(pattern)) {
+    parts.push(
+      excerpt.slice(from, match.index),
+      <mark key={match.index}>{match[0]}</mark>,
+    );
+    from = match.index + match[0].length;
+  }
+  return [...parts, excerpt.slice(from)];
+}
+
+const plurals = new Intl.PluralRules("ru");
+function matchCount(n: number) {
+  const form = plurals.select(n);
+  return (
+    n +
+    " " +
+    (form === "one"
+      ? "совпадение"
+      : form === "few"
+        ? "совпадения"
+        : "совпадений")
+  );
+}
+
+function TopicTimeline() {
+  const { library, open, notify, waitForSaves } = useWorkspace();
+  const [search, setSearch] = useState("");
+  const [folder, setFolder] = useState("");
+  const [rows, setRows] = useState<TopicMention[]>();
+  const [failure, setFailure] = useState("");
+  const query = search.trim();
+  const saved = useEffectEvent(waitForSaves);
+  const read = useEffectEvent(() =>
+    topicTimeline(library.meetings, query, folder || null),
+  );
+  useEffect(() => {
+    setRows(undefined);
+    setFailure("");
+    if (!query) return;
+    return scheduleRelationRead(saved, read, setRows, (e) =>
+      setFailure(String(e)),
+    );
+  }, [library.meetings.length, query, folder]);
+
+  function openMention(row: TopicMention) {
+    const targetFolder = row.folder ?? "";
+    if (
+      !inTopicFolder(targetFolder, folder || null) ||
+      !library.meetings.some(
+        (m) => m.id === row.meeting_id && m.folder === targetFolder,
+      )
+    ) {
+      notify("Встреча не найдена в указанной папке. Обновите поиск.");
+      return;
+    }
+    open(row.meeting_id);
+  }
+
+  return (
+    <section className="topic-timeline">
+      <div className="line wrap topic-filters">
+        <label className="studio-search">
+          <Search />
+          <input
+            type="search"
+            aria-label="Поиск по теме"
+            placeholder="Введите тему, решение или клиента…"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </label>
+        <select
+          aria-label="Папка хронологии"
+          value={folder}
+          onChange={(e) => setFolder(e.target.value)}
+        >
+          <option value="">Все папки</option>
+          {library.folders.map((name) => (
+            <option key={name}>{name}</option>
+          ))}
+        </select>
+      </div>
+      {failure ? (
+        <p role="alert" className="danger">
+          {failure}
+        </p>
+      ) : !query || !rows?.length ? (
+        <p className="muted" role="status">
+          {!query
+            ? "Ищите в названиях, конспектах, заметках и транскриптах встреч."
+            : rows
+              ? "Совпадений не найдено."
+              : "Ищу встречи…"}
+        </p>
+      ) : (
+        <ol aria-label="Упоминания темы">
+          {rows.map((row) => (
+            <li key={row.meeting_id}>
+              <time dateTime={row.started_at}>
+                {prettyDate(day(0, new Date(row.started_at)))}
+              </time>
+              <div className="topic-entry">
+                <div className="line wrap">
+                  <button onClick={() => openMention(row)}>
+                    {row.title}
+                    <ArrowUpRight />
+                  </button>
+                  {row.folder && (
+                    <span className="relation-folder">
+                      <Folder />
+                      {row.folder}
+                    </span>
+                  )}
+                  <span className="topic-count">
+                    {matchCount(row.match_count)}
+                  </span>
+                </div>
+                <p>{highlight(row.excerpt, query)}</p>
+              </div>
+            </li>
+          ))}
+        </ol>
+      )}
+    </section>
+  );
+}
+
+function DigestReport() {
   const { library, copy, api, error } = useWorkspace();
   const [start, from] = useState(day(-7)),
     [end, to] = useState(day()),
@@ -361,7 +531,7 @@ export function Digest() {
       });
   }
   return (
-    <section className="column">
+    <>
       <section className="settings-card">
         <h3>Период и папка</h3>
         <div className="line wrap">
@@ -427,6 +597,6 @@ export function Digest() {
           <Prose text={result.text} />
         </section>
       )}
-    </section>
+    </>
   );
 }

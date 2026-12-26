@@ -1,0 +1,205 @@
+dialog:has(> .shortcuts-grid) {
+  width: min(760px, 94vw);
+}
+.shortcuts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 32px;
+}
+.shortcuts-grid h3 {
+  font-size: 14px;
+  color: var(--green);
+  margin: 4px 0 8px;
+}
+.shortcuts-grid section + section {
+  margin-top: 22px;
+}
+.shortcuts-grid dl,
+.shortcuts-grid dd {
+  margin: 0;
+}
+.shortcuts-grid dl > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-block: 8px;
+  min-height: 42px;
+  font-size: 14px;
+}
+.shortcuts-grid dl > div + div {
+  border-top: 1px solid var(--line);
+}
+.shortcuts-grid dd {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.shortcuts-grid kbd,
+.focus-exit kbd {
+  text-align: center;
+  min-width: 25px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  box-shadow: 0 1px 0 var(--line);
+  font-weight: 550;
+  font-size: 12px;
+  line-height: 1.45;
+  font-family: inherit;
+  background: var(--paper);
+  color: var(--ink);
+}
+.app > nav {
+  max-width: 248px;
+}
+.app.focus-mode > nav {
+  visibility: hidden;
+  opacity: 0;
+  max-width: 0;
+  padding-inline: 0;
+  border: none;
+  overflow: hidden;
+}
+.app.focus-mode {
+  --column: min(100% - 2 * var(--gutter), 960px);
+}
+.focus-mode .workspace:not(:has(.transcript)) .meeting-sheet {
+  margin-inline: max(var(--gutter), (100% - 960px) / 2);
+  padding-inline: clamp(18px, 5vw, 66px);
+}
+.topbar .focus-exit {
+  margin-left: auto;
+  border-radius: 99px;
+  border-color: var(--line);
+  background: var(--paper);
+  color: var(--muted);
+  font-size: 13px;
+  box-shadow: var(--raised);
+  padding: 5px 8px 5px 12px;
+}
+.topbar .focus-exit:hover {
+  color: var(--green);
+  background: var(--mint);
+}
+.focus-exit kbd {
+  font-size: 11px;
+  background: var(--bg);
+  color: inherit;
+}
+.library:has(> .batch-bar) {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 14px;
+}
+.library > .batch-bar {
+  position: sticky;
+  bottom: 14px;
+  z-index: 4;
+  align-self: center;
+  margin-top: auto;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px;
+  border-radius: 24px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  box-shadow: var(--floating);
+  font-size: 13px;
+}
+.library > section:last-of-type:has(+ .batch-bar) {
+  margin-bottom: 20px;
+}
+.batch-bar strong {
+  color: var(--green);
+  background: var(--mint);
+  border-radius: 99px;
+  padding: 7px 12px;
+  font-variant-numeric: tabular-nums;
+}
+.batch-bar button,
+.batch-bar select {
+  padding: 7px 9px;
+  border-radius: 99px;
+  font-size: 13px;
+}
+.batch-bar svg {
+  width: 15px;
+  height: 15px;
+}
+.batch-bar .danger:hover:enabled {
+  background: var(--red-bg);
+}
+.batch-folder {
+  position: relative;
+  max-width: 100%;
+}
+.batch-folder svg {
+  position: absolute;
+  left: 10px;
+  pointer-events: none;
+  color: var(--muted);
+}
+.library .batch-folder select {
+  padding-left: 30px;
+  max-width: 224px;
+  border-color: transparent;
+  field-sizing: content;
+}
+.batch-folder select:hover {
+  background: var(--hover);
+}
+.selection .meeting-icon {
+  pointer-events: none;
+}
+.batch-cancel svg {
+  display: none;
+}
+@container (max-width: 700px) {
+  .batch-bar :is(.batch-new, .batch-cancel) {
+    font-size: 0;
+    gap: 0;
+  }
+  .batch-cancel svg {
+    display: block;
+  }
+}
+.meeting.selecting .meeting-trash {
+  visibility: hidden;
+}
+.app:has(.batch-bar) .toast {
+  top: 12px;
+  bottom: auto;
+}
+@media (max-width: 700px) {
+  .shortcuts-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 22px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .app > nav {
+    transition:
+      max-width var(--ease),
+      padding-inline var(--ease),
+      opacity var(--ease),
+      visibility var(--ease);
+  }
+  .workspace .meeting-sheet {
+    transition:
+      margin-inline var(--ease),
+      padding-inline var(--ease);
+  }
+  .batch-bar,
+  .focus-exit {
+    animation: power-appear var(--ease);
+  }
+}
+@keyframes power-appear {
+  from {
+    transform: translateY(4px);
+    opacity: 0;
+  }
+}

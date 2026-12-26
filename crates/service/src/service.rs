@@ -93,6 +93,28 @@ impl NotetakerService {
         self.meetings(&[id])?.pop().context("Встреча не найдена")
     }
 
+    pub fn related_meetings(&self, id: Uuid, limit: usize) -> Result<Vec<RelatedMeetingDto>> {
+        Ok(notetaker_core::find_related_meetings(
+            &self.library,
+            id,
+            limit,
+            None,
+        )?)
+    }
+
+    pub fn topic_timeline(
+        &self,
+        query: &str,
+        folder: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<TopicMentionDto>> {
+        let mut meetings = self.library.list_meetings_with_meta()?;
+        meetings.retain(|(_, meta)| matches_folder(meta, folder));
+        Ok(notetaker_core::relations::build_topic_timeline_in(
+            meetings, query, limit,
+        )?)
+    }
+
     /// Empty text lists newest first. A nonempty query uses core's ranked FTS.
     /// `None` includes every folder, `Some("")` selects unassigned meetings.
     pub fn list_meetings(
@@ -694,6 +716,32 @@ fn task_at(meta: &MeetingMeta, summary: &str, line: usize) -> Result<Task> {
     task.meeting_id = meta.id;
     task.meeting_title.clone_from(&meta.title);
     Ok(task)
+}
+
+#[cfg(test)]
+#[test]
+fn relations_use_the_open_library_and_folder_subtree() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let service = NotetakerService::new(Library::open(temp.path())?, AppSettings::default());
+    let mut ids = Vec::new();
+    for folder in [None, Some("team/app"), Some("team-other")] {
+        let mut meta = MeetingMeta::new("Релиз", chrono::Utc::now());
+        meta.folder = folder.map(str::to_owned);
+        ids.push(meta.id);
+        service.library.create_meeting(meta)?;
+    }
+    let related = service.related_meetings(ids[0], 1)?;
+    assert_eq!(related.len(), 1);
+    assert_eq!(related[0].id, ids[2]);
+    let scoped = service.topic_timeline("релиз", Some("team"), 10)?;
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped[0].meeting_id, ids[1]);
+    assert_eq!(
+        service.topic_timeline("релиз", Some(""), 10)?[0].meeting_id,
+        ids[0]
+    );
+    assert_eq!(service.topic_timeline("релиз", None, 10)?.len(), 3);
+    Ok(())
 }
 
 #[cfg(test)]

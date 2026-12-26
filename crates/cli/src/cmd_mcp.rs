@@ -392,6 +392,25 @@ impl Server {
 }
 
 impl Server {
+    // Keep the filtered paths paired with their metadata throughout the query.
+    // A UUID may also occur in a copy outside the server's scope.
+    fn relation_sources(
+        &self,
+        folder: Option<&str>,
+        exclude_local: bool,
+    ) -> Result<Vec<(Meeting, notetaker_core::MeetingMeta)>> {
+        let mut sources = Vec::new();
+        for (meeting, meta) in self.library.list_meetings_with_meta()? {
+            if notetaker_core::folders::matches_folder(&meta, folder)
+                && (!exclude_local || meta.mode != Mode::Local)
+                && self.allowed(&meeting, exclude_local)?
+            {
+                sources.push((meeting, meta));
+            }
+        }
+        Ok(sources)
+    }
+
     fn allowed(&self, meeting: &Meeting, exclude_local: bool) -> Result<bool> {
         // No arbitrary paths or symlinks outside the configured library.
         let path = meeting.path().canonicalize()?;
@@ -427,6 +446,74 @@ impl Server {
             .transpose()?;
         let folder = effective_folder(self.scope_folder.as_deref(), folder)?;
         match name {
+            "get_related_meetings" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input {
+                    id: Option<String>,
+                    path: Option<PathBuf>,
+                    #[serde(default = "five")]
+                    limit: usize,
+                }
+                ensure!(
+                    args.get("id").is_some() != args.get("path").is_some(),
+                    Validation("Укажите id или path")
+                );
+                let input: Input = serde_json::from_value(args)?;
+                ensure!(
+                    (1..=20).contains(&input.limit),
+                    Validation("limit от 1 до 20")
+                );
+                let requested = input
+                    .path
+                    .and_then(|p| self.library.root().join(p).canonicalize().ok());
+                let sources = self.relation_sources(folder.as_deref(), exclude_local)?;
+                let mut matches = sources.iter().filter(|(meeting, meta)| {
+                    input.id.as_deref() == Some(&meta.id.to_string())
+                        || requested.as_deref() == Some(meeting.path())
+                });
+                let (target, _) = matches
+                    .next()
+                    .context(Validation("Встреча не найдена или недоступна"))?;
+                ensure!(
+                    matches.next().is_none(),
+                    Validation("Несколько встреч с таким id. Укажите path нужной встречи")
+                );
+                let path = target.path().to_owned();
+                Ok(serde_json::to_value(
+                    notetaker_core::relations::find_related_meetings_by_path_in(
+                        sources,
+                        &path,
+                        input.limit,
+                    )?,
+                )?)
+            }
+            "topic_timeline" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input {
+                    query: String,
+                    #[serde(default = "twenty")]
+                    limit: usize,
+                }
+                let input: Input = serde_json::from_value(args)?;
+                ensure!(
+                    !input.query.trim().is_empty() && input.query.len() <= 16384,
+                    Validation("Некорректный запрос")
+                );
+                ensure!(
+                    (1..=50).contains(&input.limit),
+                    Validation("limit от 1 до 50")
+                );
+                let sources = self.relation_sources(folder.as_deref(), exclude_local)?;
+                Ok(serde_json::to_value(
+                    notetaker_core::relations::build_topic_timeline_in(
+                        sources,
+                        &input.query,
+                        input.limit,
+                    )?,
+                )?)
+            }
             "search_transcripts" => self.search_transcripts(args, folder.as_deref(), exclude_local),
             "rename_meeting" | "set_speaker_names" | "add_vocabulary_terms"
                 if self.allow_safe_writes =>
@@ -877,8 +964,14 @@ impl Server {
         }
     }
 }
+fn five() -> usize {
+    5
+}
 fn ten() -> usize {
     10
+}
+fn twenty() -> usize {
+    20
 }
 fn tools(writes: bool) -> Value {
     let mut result = json!({"tools":[
@@ -886,6 +979,8 @@ fn tools(writes: bool) -> Value {
         {"name":"list_people","description":"Люди из доступных встреч и задач. Соблюдает фильтр Local.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
         {"name":"get_person","description":"Встречи, задачи и время речи человека по имени, email или id.","inputSchema":{"type":"object","properties":{"person":{"type":"string"}},"required":["person"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
         {"name":"get_series","description":"Серия по UUID или пути доступной встречи.","inputSchema":{"type":"object","properties":{"meeting":{"type":"string"}},"required":["meeting"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+        {"name":"get_related_meetings","description":"Похожие встречи по серии, участникам, папке и темам. Укажите id или path.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":20,"default":5}},"oneOf":[{"required":["id"]},{"required":["path"]}],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+        {"name":"topic_timeline","description":"Упоминания темы от ранних встреч к поздним с фрагментом и числом совпадений.","inputSchema":{"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":50,"default":20}},"required":["query"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
         {"name":"get_digest","description":"Дайджест без LLM и записи на диск. Локальные даты start включительно, end исключительно; по умолчанию текущая ISO-неделя.","inputSchema":{"type":"object","properties":{"start":{"type":"string"},"end":{"type":"string"},"prev":{"type":"boolean"},"person":{"type":"string"},"series":{"type":"string"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
         {"name":"list_tasks","description":"Задачи из конспектов. Соблюдает фильтр Local.","inputSchema":{"type":"object","properties":{"status":{"type":"string","enum":["all","open","completed","done"]},"owner":{"type":"string"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
         {"name":"search_meetings","description":"Поиск встреч: keyword, semantic или hybrid (по умолчанию). Local-встречи скрыты по настройке; удалённые embeddings только для Hybrid.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"mode":{"type":"string","enum":["keyword","semantic","hybrid"],"default":"hybrid"},"limit":{"type":"integer","minimum":0,"maximum":100}},"required":["query"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":true}},
@@ -1421,6 +1516,194 @@ mod tests {
         }
     }
     #[test]
+    fn related_meetings_require_path_for_duplicate_visible_ids() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path())?;
+        let create = |title: &str| {
+            let mut meta = MeetingMeta::new(title, chrono::Utc::now());
+            meta.mode = Mode::Hybrid;
+            library.create_meeting(meta)
+        };
+        let first = create("Redis")?;
+        let second = create("Postgres")?;
+        let peer = create("Redis Cluster")?;
+        let id = first.read_meta()?.id;
+        second.update_meta(|m| m.id = id)?;
+        let server = Server {
+            library,
+            scope_folder: None,
+            exclude_local: true,
+            allow_safe_writes: false,
+            preferences: Box::new(|| Ok(Preferences::default())),
+        };
+        let error = server
+            .call("get_related_meetings", json!({"id":id}))
+            .unwrap_err();
+        assert!(error.is::<Validation>() && error.to_string().contains("path"));
+        let rows = server.call("get_related_meetings", json!({"path":first.path()}))?;
+        assert_eq!(rows[0]["id"], json!(peer.read_meta()?.id));
+        assert_eq!(
+            server.call("get_related_meetings", json!({"path":second.path()}))?,
+            json!([])
+        );
+        second.update_meta(|m| m.mode = Mode::Local)?;
+        // Excluding the copy also changes IDF. Compare within the same scope.
+        assert_eq!(
+            server.call("get_related_meetings", json!({"id":id}))?,
+            server.call("get_related_meetings", json!({"path":first.path()}))?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn relation_tools_filter_before_scoring_matching_and_limiting() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path())?;
+        let create = |title: &str, folder: &str, mode: Mode| -> Result<Meeting> {
+            let mut meta = MeetingMeta::new(title, chrono::Utc::now());
+            meta.mode = mode;
+            meta.folder = Some(folder.into());
+            let meeting = library.create_meeting(meta)?;
+            meeting.write_notes("релиз")?;
+            Ok(meeting)
+        };
+        let target = create("Проект", "team", Mode::Hybrid)?;
+        let id = target.read_meta()?.id;
+        let peer = create("План", "team/app", Mode::Hybrid)?;
+        let peer_id = peer.read_meta()?.id;
+        let server = Server {
+            library: library.clone(),
+            scope_folder: Some("team".into()),
+            exclude_local: false,
+            allow_safe_writes: false,
+            preferences: Box::new(|| {
+                Ok(Preferences {
+                    mcp_exclude_local: true,
+                    ..Default::default()
+                })
+            }),
+        };
+        let related = server.call("get_related_meetings", json!({"id":id}))?;
+        assert_eq!(related.as_array().unwrap().len(), 1);
+        assert_eq!(related[0]["id"], json!(peer_id));
+        let timeline = server.call("topic_timeline", json!({"query":"релиз"}))?;
+        assert_eq!(timeline.as_array().unwrap().len(), 2);
+        let local = create("Проект Local", "team/app", Mode::Local)?;
+        let outside = create("Проект Outside", "team-secret", Mode::Hybrid)?;
+        for hidden in [&local, &outside] {
+            hidden.update_meta(|m| m.started_at = chrono::DateTime::UNIX_EPOCH)?;
+            for args in [
+                json!({"id":hidden.read_meta()?.id}),
+                json!({"path":hidden.path()}),
+            ] {
+                assert!(server.call("get_related_meetings", args).is_err());
+            }
+        }
+        // A copied UUID must not make a hidden path readable.
+        outside.update_meta(|m| m.id = peer_id)?;
+        assert_eq!(
+            server.call("get_related_meetings", json!({"path":target.path()}))?,
+            related
+        );
+        assert_eq!(
+            server.call("get_related_meetings", json!({"id":id,"limit":1}))?,
+            related
+        );
+        assert_eq!(
+            server.call("topic_timeline", json!({"query":"релиз","folder":null}))?,
+            timeline
+        );
+        let narrow = server.call(
+            "topic_timeline",
+            json!({"query":"релиз","folder":"team/app","limit":1}),
+        )?;
+        assert_eq!(narrow, json!([timeline[1]]));
+        assert!(
+            server
+                .call(
+                    "topic_timeline",
+                    json!({"query":"релиз","folder":"team-secret"})
+                )
+                .is_err()
+        );
+        assert!(
+            server
+                .call("get_related_meetings", json!({"id":id,"folder":"team/app"}))
+                .is_err()
+        );
+        peer.update_meta(|m| m.mode = Mode::Local)?;
+        assert_eq!(
+            server.call("get_related_meetings", json!({"id":id}))?,
+            json!([])
+        );
+        assert_eq!(
+            server.call("topic_timeline", json!({"query":"релиз"}))?,
+            json!([timeline[0]])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn relation_tools_publish_and_enforce_read_only_schemas() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = Library::open(root.path())?;
+        let mut meta = MeetingMeta::new("Релиз", chrono::Utc::now());
+        meta.mode = Mode::Hybrid;
+        let id = meta.id;
+        let meeting = library.create_meeting(meta)?;
+        let server = Server {
+            library,
+            scope_folder: None,
+            exclude_local: true,
+            allow_safe_writes: false,
+            preferences: Box::new(|| Ok(Preferences::default())),
+        };
+        let tools = tools(false);
+        for (name, args, default, max) in [
+            ("get_related_meetings", json!({"id":id}), 5, 20),
+            ("topic_timeline", json!({"query":"Релиз"}), 20, 50),
+        ] {
+            let tool = tools["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap();
+            assert_eq!(
+                tool["annotations"],
+                json!({"readOnlyHint":true,"openWorldHint":false})
+            );
+            assert_eq!(
+                tool["inputSchema"]["properties"]["limit"],
+                json!({"type":"integer","minimum":1,"maximum":max,"default":default})
+            );
+            for limit in [0, 1, max, max + 1] {
+                let mut input = args.clone();
+                input["limit"] = json!(limit);
+                assert_eq!(server.call(name, input).is_ok(), (1..=max).contains(&limit));
+            }
+            let mut extra = args;
+            extra["exclude_local"] = json!(false);
+            assert!(server.call(name, extra).is_err());
+        }
+        assert!(server.call("get_related_meetings", json!({})).is_err());
+        assert!(
+            server
+                .call(
+                    "get_related_meetings",
+                    json!({"id":id,"path":meeting.path()})
+                )
+                .is_err()
+        );
+        assert!(
+            server
+                .call("topic_timeline", json!({"query":"  "}))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn policy_reloads_per_call_and_fails_closed() {
         let root = tempfile::tempdir().unwrap();
         let library = Library::open(root.path()).unwrap();
@@ -1464,6 +1747,21 @@ mod tests {
                 json!({"id":id,"include_transcript":false,"max_chars":3}),
             );
             assert_eq!(data.is_ok(), visible);
+            assert_eq!(
+                server
+                    .call("get_related_meetings", json!({"id":id}))
+                    .is_ok(),
+                visible
+            );
+            assert_eq!(
+                server
+                    .call("topic_timeline", json!({"query":"Привет"}))
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                usize::from(visible)
+            );
             assert_eq!(
                 server
                     .call("get_meeting_analytics", json!({"id":id}))
@@ -1776,6 +2074,18 @@ mod tests {
             fs::remove_file(&path).unwrap();
             symlink(local.path().join(name), &path).unwrap();
             assert!(
+                server
+                    .call("get_related_meetings", json!({"id":id}))
+                    .is_err()
+            );
+            assert_eq!(
+                server
+                    .call("topic_timeline", json!({"query":"word"}))
+                    .unwrap(),
+                json!([]),
+                "{name}"
+            );
+            assert!(
                 server.call("get_meeting", json!({"id":id})).is_err(),
                 "{name}"
             );
@@ -1921,7 +2231,7 @@ mod tests {
         assert_eq!(responses.len(), 10);
         assert_eq!(
             responses[1]["result"]["tools"].as_array().unwrap().len(),
-            12
+            14
         );
         for response in &responses[2..5] {
             assert_eq!(response["result"]["isError"], false);

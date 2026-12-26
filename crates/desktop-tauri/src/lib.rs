@@ -1,5 +1,6 @@
 //! Local Tauri IPC. Only the host resolves meeting ids to files and reads credentials.
 mod audio;
+mod audio_check;
 mod cloud_worker;
 mod probe;
 mod updates;
@@ -57,6 +58,7 @@ struct Backend {
     feed_errors: HashMap<String, String>,
     import: Option<(notetaker_pipeline::StopHandle, Cancellation)>,
     dictation: dictation_worker::DictationWorker,
+    audio_check: audio_check::AudioCheck,
     completed: Option<RecordingStateDto>,
     itn: bool,
     hotkey_error: Option<String>,
@@ -112,7 +114,7 @@ fn snapshot(state: &Shared) -> Reply<(Library, AppSettings)> {
 }
 impl Backend {
     // Service completion is a one-shot snapshot. Internal polls must preserve it for the UI.
-    fn poll(&mut self) -> RecordingStateDto {
+    fn poll_meeting(&mut self) -> RecordingStateDto {
         let mut status = self.service.recording_status();
         if status.phase == RecordingPhase::Idle
             && let Some(id) = status.meeting_id
@@ -126,9 +128,19 @@ impl Backend {
         }
         status
     }
+    // Dictation and tray actions also use poll() directly for admission.
+    // Keep this reservation out of the meeting status sent to the UI.
+    fn poll(&mut self) -> RecordingStateDto {
+        if self.audio_check.busy() {
+            return RecordingStateDto {
+                phase: RecordingPhase::Starting,
+                ..Default::default()
+            };
+        }
+        self.poll_meeting()
+    }
     fn phase(&mut self) -> RecordingPhase {
         // Shared admission check for recording, import, call detection and exit.
-        // Keep poll() limited to real meetings so the UI never sees a fake meeting.
         if self.dictation.busy() {
             return RecordingPhase::Starting;
         }
@@ -464,7 +476,7 @@ async fn recording_status(
         let mut b = shared
             .lock()
             .map_err(|_| anyhow::anyhow!("Сервис недоступен"))?;
-        let status = b.poll();
+        let status = b.poll_meeting();
         Ok(if main {
             b.completed.take().unwrap_or(status)
         } else {
@@ -1183,6 +1195,7 @@ pub fn run() -> Result<()> {
     let cloud_library = library.clone();
     let cloud_user_name = settings.user_name.clone();
     let dictation = dictation_worker::DictationWorker::new();
+    let audio_check = audio_check::AudioCheck::default();
     let shared: Shared = Arc::new(Mutex::new(Backend {
         service: NotetakerService::new(library.clone(), settings.clone()),
         library,
@@ -1192,6 +1205,7 @@ pub fn run() -> Result<()> {
         feed_errors: HashMap::new(),
         import: None,
         dictation: dictation.clone(),
+        audio_check: audio_check.clone(),
         completed: None,
         itn: false,
         hotkey_error: None,
@@ -1203,6 +1217,7 @@ pub fn run() -> Result<()> {
         .manage(CloudAuthCancel::default())
         .manage(downloads::Download::default())
         .manage(dictation)
+        .manage(audio_check)
         .manage(shared)
         .setup(move |app| {
             let worker = cloud_worker::CloudWorker::start(
@@ -1264,6 +1279,8 @@ pub fn run() -> Result<()> {
             documents::save_vocabulary_options,
             documents::clean_transcript_text,
             documents::meeting_analytics,
+            documents::related_meetings,
+            documents::topic_timeline,
             documents::generate_followup,
             documents::export_meeting,
             documents::export_meeting_wav,
@@ -1298,6 +1315,9 @@ pub fn run() -> Result<()> {
             cloud_worker::cloud_preview_sync,
             probe::rehearse,
             probe::cancel_rehearsal,
+            audio_check::start_audio_check,
+            audio_check::stop_audio_check,
+            audio_check::audio_check_status,
             list_meetings,
             list_meeting_entries,
             get_meeting,

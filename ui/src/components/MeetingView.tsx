@@ -1,11 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
+  ArrowUpRight,
   ChevronDown,
   CloudUpload,
   Download,
   Ellipsis,
+  Folder,
+  Link2,
+  Maximize,
   PanelRight,
   Paperclip,
   Quote,
@@ -17,7 +21,14 @@ import {
 } from "lucide-react";
 import { useWorkspace } from "../context";
 import {
+  relatedMeetings,
+  scheduleRelationRead,
+  type RelatedMeeting,
+} from "../api/relations";
+import "../styles/relations.css";
+import {
   clock,
+  day,
   decisions,
   prettyDate,
   steps,
@@ -92,12 +103,81 @@ const modes = [
   "Править мои заметки",
   "Править конспект",
 ];
+
+function RelatedMeetings({ m }: { m: Meeting }) {
+  const { library, open, waitForSaves, error } = useWorkspace();
+  const [rows, setRows] = useState<RelatedMeeting[]>([]);
+  const saved = useEffectEvent(waitForSaves);
+  const report = useEffectEvent(error);
+  const read = useEffectEvent(() => relatedMeetings(library.meetings, m.id));
+  // Live transcript and progress ticks also replace the meetings array.
+  // Only rescan on relevant document edits or library additions/removals.
+  useEffect(() => {
+    return scheduleRelationRead(saved, read, setRows, (e) => {
+      setRows([]);
+      report(e);
+    });
+  }, [
+    library.meetings.length,
+    m.id,
+    m.title,
+    m.notes,
+    m.summary,
+    m.folder,
+    m.people,
+  ]);
+
+  if (!rows.length) return null;
+  return (
+    <section className="related-meetings" aria-labelledby="related-heading">
+      <h3 id="related-heading">
+        <Link2 />
+        Похожие встречи
+      </h3>
+      {rows.map((row) => (
+        <button
+          className="related-row"
+          key={row.id}
+          onClick={() => open(row.id)}
+        >
+          <span className="grow">
+            <span className="line wrap">
+              <strong>{row.title}</strong>
+              {row.folder && (
+                <span className="relation-folder">
+                  <Folder />
+                  {row.folder}
+                </span>
+              )}
+            </span>
+            <span className="relation-reasons">
+              {row.reasons.slice(0, 2).map((reason) => (
+                <span key={reason} title={reason}>
+                  {reason}
+                </span>
+              ))}
+            </span>
+          </span>
+          <time dateTime={row.started_at}>
+            {prettyDate(day(0, new Date(row.started_at)))}
+          </time>
+          <ArrowUpRight />
+        </button>
+      ))}
+    </section>
+  );
+}
+
 export function MeetingView({
   m,
   segment,
+  focusMode,
+  enterFocus,
 }: {
   m: Meeting;
   segment?: { id: string };
+  focusMode: boolean;
+  enterFocus: () => void;
 }) {
   const {
     api,
@@ -220,12 +300,23 @@ export function MeetingView({
   const evidence = m.segments.find((s) => s.id === m.evidence);
   useEffect(() => {
     function key(e: KeyboardEvent) {
-      if (document.querySelector("dialog[open]")) return;
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+      if (
+        e.defaultPrevented ||
+        e.isComposing ||
+        document.querySelector("dialog[open]")
+      )
+        return;
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        (e.code === "KeyF" || e.key.toLowerCase() === "f")
+      ) {
         e.preventDefault();
         setFind(true);
       }
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && (menu || find || split)) {
+        e.preventDefault();
         if (menu) setMenu("");
         else if (find) setFind(false);
         else toggle(false);
@@ -233,7 +324,7 @@ export function MeetingView({
     }
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
-  }, [menu, find]);
+  }, [menu, find, split]);
   function show(name: string) {
     setMenu(menu === name ? "" : name);
   }
@@ -304,6 +395,20 @@ export function MeetingView({
               change={(folder) => save(m, { folder })}
             />
             <span className="grow" />
+            {!focusMode && (
+              <button
+                className="icon-pill"
+                aria-label="Режим фокуса"
+                title={
+                  navigator.platform.includes("Mac")
+                    ? "Режим фокуса (⌘⇧F)"
+                    : "Режим фокуса (Ctrl+Shift+F)"
+                }
+                onClick={enterFocus}
+              >
+                <Maximize />
+              </button>
+            )}
             <div className="popup line split">
               <button
                 disabled={!m.summary && !m.notes}
@@ -646,6 +751,7 @@ export function MeetingView({
             </span>
           ))}
         </div>
+        <RelatedMeetings key={m.id} m={m} />
       </article>
       {split && (
         <Transcript

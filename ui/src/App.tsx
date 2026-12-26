@@ -1,9 +1,17 @@
 import { Calls } from "./components/Calls";
 import { CommandPalette } from "./components/CommandPalette";
+import { ShortcutsModal } from "./components/ShortcutsModal";
 import { DropZone, ImportModal } from "./components/ImportModal";
 import type { Template, Policy } from "./api/desktop";
 import { useState, useEffect, useRef, useMemo } from "react";
-import { ChevronLeft, ChevronRight, PanelLeft, X } from "lucide-react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Keyboard,
+  Minimize,
+  PanelLeft,
+  X,
+} from "lucide-react";
 import {
   bridge,
   type AppInfo,
@@ -98,6 +106,15 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   const [calendarBusy, setCalendarBusy] = useState(false);
   const [hidden, hide] = useState(false);
   const [palette, showPalette] = useState(false);
+  const [shortcuts, showShortcuts] = useState(false);
+  const [focusMode, setFocusMode] = useState(false);
+  useEffect(() => setFocusMode(false), [page, id]);
+  function toggleSidebar() {
+    if (focusMode) {
+      setFocusMode(false);
+      hide(false);
+    } else hide((v) => !v);
+  }
   const [toast, message] = useState<{ text: string; undo?: () => void }>();
   const [saved, status] = useState("Сохранено");
   const [busy, lock] = useState(false);
@@ -115,7 +132,8 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   const templateRequest = useRef(0);
   async function reloadTemplates() {
     const request = ++templateRequest.current;
-    const list = await api.templates();
+    const raw = await api.templates();
+    const list = Array.isArray(raw) ? raw : [];
     if (request !== templateRequest.current) return;
     setTemplates(list);
     configure((old) => ({
@@ -165,8 +183,16 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   const [history, chat] = useState<Record<string, ChatMessage[]>>({});
   const [analyzeChatOpen, setAnalyzeChatOpen] = useState(false);
   const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (page === "Чат" && !focusMode) input.current?.focus();
+  }, [page, focusMode]);
   const queue = useRef(Promise.resolve());
-  const pendingSave = useRef<Promise<void> | undefined>(undefined);
+  const pendingSaves = useRef(new Set<Promise<void>>());
+  const folderMoveSeqRef = useRef(new Map<string, number>());
+  const confirmedFolderRef = useRef(new Map<string, string>());
+  const folderBatch = useRef<
+    { before: Meeting; next: Meeting; revision: number }[]
+  >([]);
   const tasks = useMemo(
     () => library.meetings.flatMap(tasksOf),
     [library.meetings],
@@ -302,6 +328,13 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     visit({ page: p, folder: f, id: "", name: "" });
   }
   function open(meetingId: string, s?: string) {
+    // Routes and native commands can only address a meeting by ID.
+    if (library.meetings.filter((m) => m.id === meetingId).length > 1) {
+      notify(
+        "Невозможно открыть встречу. В библиотеке несколько встреч с одинаковым идентификатором.",
+      );
+      return;
+    }
     visit({
       page: "Встреча",
       folder: navRef.current.entries[navRef.current.index].folder,
@@ -332,7 +365,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   function enqueue(work: () => Promise<void>) {
     status("Сохранение…");
     const next = queue.current.then(work);
-    pendingSave.current = next;
+    pendingSaves.current.add(next);
     const queued = next.then(
       () => {
         if (queue.current === queued) status("Сохранено");
@@ -343,10 +376,14 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
       },
     );
     void queued.finally(() => {
-      if (pendingSave.current === next) pendingSave.current = undefined;
+      pendingSaves.current.delete(next);
     });
     queue.current = queued;
     return next;
+  }
+  async function waitForSaves() {
+    // The queue recovers after each error, so its tail alone can hide a failed edit.
+    while (pendingSaves.current.size) await Promise.all(pendingSaves.current);
   }
   useEffect(() => {
     if (!api.appInfo) return;
@@ -565,7 +602,48 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   function save(m: Meeting, changes: Partial<Meeting>) {
     const next = { ...m, ...changes };
     replace(next);
-    enqueue(() => api.save(next, m)).catch(() => replace(m));
+    if (changes.folder !== undefined && Object.keys(changes).length === 1) {
+      // LibraryView calls save synchronously for each selected meeting.
+      const batch = folderBatch.current;
+      const revision = (folderMoveSeqRef.current.get(m.id) ?? 0) + 1;
+      folderMoveSeqRef.current.set(m.id, revision);
+      if (!confirmedFolderRef.current.has(m.id))
+        confirmedFolderRef.current.set(m.id, m.folder);
+      batch.push({ before: m, next, revision });
+      if (batch.length > 1) return;
+      queueMicrotask(() => {
+        folderBatch.current = [];
+      });
+      enqueue(async () => {
+        const failures: string[] = [];
+        for (const { before, next, revision } of batch) {
+          const folder = confirmedFolderRef.current.get(before.id)!;
+          try {
+            await api.save(next, { ...before, folder });
+            confirmedFolderRef.current.set(before.id, next.folder);
+          } catch (e) {
+            failures.push(`${before.title}: ${String(e)}`);
+            if (folderMoveSeqRef.current.get(before.id) !== revision) continue;
+            set((old) => ({
+              ...old,
+              meetings: old.meetings.map((item) =>
+                item.id === before.id ? { ...item, folder } : item,
+              ),
+            }));
+          }
+        }
+        if (failures.length)
+          throw new Error(
+            `Не удалось переместить встреч · ${failures.length}. ${failures.join(" · ")}`,
+          );
+      });
+      return;
+    }
+    enqueue(() => {
+      // Full-document saves must not persist a failed optimistic move.
+      const folder = confirmedFolderRef.current.get(m.id) ?? m.folder;
+      return api.save({ ...next, folder }, { ...m, folder });
+    }).catch(() => replace(m, next));
   }
   function addFolder(name: string) {
     set((old) => ({ ...old, folders: [...old.folders, name] }));
@@ -595,40 +673,63 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
       })
       .catch(error);
   }
-  function trashMany(list: Meeting[]) {
+  async function trashMany(list: Meeting[]) {
     const targets = list.filter((m) => m.id !== recording?.id);
     if (!targets.length) return;
+    try {
+      await waitForSaves();
+    } catch {
+      return; // enqueue already reported the failed save.
+    }
     if (targets.length === 1) {
       trash(targets[0]);
       return;
     }
-    const targetIds = new Set(targets.map((m) => m.id));
+    // The bridge moves one meeting at a time. Keep undo available even if the batch stops early.
+    const moved: Meeting[] = [];
+    let failure = "";
+    try {
+      await enqueue(async () => {
+        for (const m of targets) {
+          await api.trash(m.id);
+          moved.push(m);
+        }
+      });
+    } catch (e) {
+      if (!moved.length) return; // enqueue already reported the error.
+      failure = " · " + String(e);
+    }
+    const movedIds = new Set(moved.map((m) => m.id));
+    set((old) => ({
+      ...old,
+      meetings: old.meetings.filter((item) => !movedIds.has(item.id)),
+    }));
+    if (page === "Встреча" && movedIds.has(id)) go("Встречи");
+    message({
+      text: `В корзине встреч · ${moved.length}${failure}`,
+      undo: () => restoreMany([...moved].reverse()),
+    });
+  }
+  function restoreMany(targets: Meeting[]) {
+    const failed: Meeting[] = [];
     enqueue(async () => {
-      for (const m of targets) await api.trash(m.id);
-    })
-      .then(() => {
-        set((old) => ({
-          ...old,
-          meetings: old.meetings.filter((item) => !targetIds.has(item.id)),
-        }));
-        if (page === "Встреча" && targetIds.has(id)) go("Встречи");
-        message({
-          text: `В корзине встреч · ${targets.length}`,
-          undo: () => {
-            enqueue(async () => {
-              for (const m of [...targets].reverse()) await api.restore(m.id);
-            })
-              .then(() => {
-                set((old) => ({
-                  ...old,
-                  meetings: [...targets, ...old.meetings],
-                }));
-              })
-              .catch(error);
-          },
-        });
-      })
-      .catch(error);
+      let reason = "";
+      for (const m of targets) {
+        try {
+          await api.restore(m.id);
+          set((old) => ({ ...old, meetings: [m, ...old.meetings] }));
+        } catch (e) {
+          failed.push(m);
+          reason ||= String(e);
+        }
+      }
+      if (failed.length) throw new Error(reason);
+    }).catch((e) => {
+      message({
+        text: `Не удалось восстановить встреч · ${failed.length}. ${e.message}. Повторите отмену.`,
+        undo: () => restoreMany(failed),
+      });
+    });
   }
   function deleteAudio(m: Meeting) {
     if (recording?.id === m.id || !api.deleteAudio) return;
@@ -839,7 +940,21 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   }, [api]);
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
+      if (e.defaultPrevented || e.isComposing) return;
+      if (shortcuts && e.key === "Escape") {
+        e.preventDefault();
+        showShortcuts(false);
+        return;
+      }
       if (document.querySelector("dialog[open]")) return;
+      const editing =
+        e.target instanceof Element &&
+        e.target.closest("input, textarea, select, [contenteditable]");
+      if (e.key === "?" && !editing && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        showShortcuts(true);
+        return;
+      }
       if (e.key === "BrowserBack") {
         e.preventDefault();
         step(-1);
@@ -876,7 +991,8 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         }
       }
       if (e.key === "Escape") {
-        if (toast) message(undefined);
+        if (focusMode) setFocusMode(false);
+        else if (toast) message(undefined);
         else if (page === "Поиск") go("Встречи", folder);
         else if (page === "Чат" && current) open(current.id);
         return;
@@ -887,27 +1003,26 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         : e.key.toLowerCase();
       switch (key) {
         case "k":
-          if (
-            e.defaultPrevented ||
-            e.isComposing ||
-            (e.target instanceof Element &&
-              e.target.closest('input, textarea, [contenteditable="true"]'))
-          )
-            return;
+          if (editing && !editing.matches('[contenteditable="false"]')) return;
           go("Поиск", folder);
+          break;
+        case "f":
+          if (editing && !editing.matches('[contenteditable="false"]')) return;
+          if (!e.shiftKey || e.altKey || page !== "Встреча" || !current) return;
+          if (!e.repeat) setFocusMode((v) => !v);
           break;
         case "j":
           visit({
             ...navRef.current.entries[navRef.current.index],
             page: "Чат",
           });
-          input.current?.focus();
+          if (page === "Чат") input.current?.focus();
           break;
         case ",":
           go("Настройки");
           break;
         case "\\":
-          hide((v) => !v);
+          toggleSidebar();
           break;
         default:
           return;
@@ -916,7 +1031,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     }
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
-  }, [page, folder, current, toast]);
+  }, [page, folder, current, toast, shortcuts, focusMode]);
   function closeWelcome() {
     welcome(false);
     settings({ onboarded: true });
@@ -993,7 +1108,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         policy,
         saveCalls,
         enqueue,
-        waitForSaves: () => pendingSave.current ?? queue.current,
+        waitForSaves,
         replace,
         refreshDiagnostics: () => recheck((n) => n + 1),
         importRecording: () => importPaths([]),
@@ -1049,22 +1164,23 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
       }}
     >
       <div
-        className="app"
+        className={focusMode ? "app focus-mode" : "app"}
         data-theme={library.preferences.dark ? "dark" : "light"}
       >
         {!hidden && <Sidebar collapse={() => hide(true)} />}
+        {shortcuts && <ShortcutsModal close={() => showShortcuts(false)} />}
         {palette && (
           <CommandPalette
             close={() => showPalette(false)}
-            hidden={hidden}
+            hidden={hidden || focusMode}
             busy={busy}
-            toggleSidebar={() => hide((v) => !v)}
+            toggleSidebar={toggleSidebar}
           />
         )}
         <main>
           <header className="topbar line">
             <div className="history line">
-              {hidden && (
+              {hidden && !focusMode && (
                 <button
                   className="icon"
                   aria-label="Показать меню"
@@ -1099,7 +1215,25 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
               >
                 <ChevronRight />
               </button>
+              {!focusMode && (
+                <button
+                  className="icon"
+                  aria-label="Сочетания клавиш"
+                  title="Сочетания клавиш (?)"
+                  onClick={() => showShortcuts(true)}
+                >
+                  <Keyboard />
+                </button>
+              )}
             </div>
+            {focusMode && (
+              <button
+                className="focus-exit"
+                onClick={() => setFocusMode(false)}
+              >
+                <Minimize /> Выйти из фокуса <kbd>Esc</kbd>
+              </button>
+            )}
             {(page === "Встречи" || (page === "Встреча" && !current)) && (
               <LibraryHeading />
             )}
@@ -1111,7 +1245,12 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
             {(page === "Встречи" || page === "Поиск") && <LibraryView />}
             {page === "Встреча" &&
               (current ? (
-                <MeetingView m={current} segment={segment} />
+                <MeetingView
+                  m={current}
+                  segment={segment}
+                  focusMode={focusMode}
+                  enterFocus={() => setFocusMode(true)}
+                />
               ) : (
                 <LibraryView />
               ))}
@@ -1173,7 +1312,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
               </>
             )}
           </div>
-          <footer>
+          <footer hidden={focusMode}>
             <div className="dock-shell">
               <Composer send={send} input={input} scope={scope} />
               <Recorder
