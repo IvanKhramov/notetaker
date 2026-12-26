@@ -1,5 +1,6 @@
 //! Command-line entry point for notetaker.
 
+mod cmd_analytics;
 mod cmd_analyze;
 mod cmd_chat;
 mod cmd_dictate;
@@ -49,6 +50,10 @@ enum Command {
     Chat(cmd_chat::Args),
     /// Analyze meetings and chat questions with another configured LLM.
     Analyze(cmd_analyze::Args),
+    /// Show offline conversation and speaker statistics.
+    Stats(cmd_analytics::StatsArgs),
+    /// Print a follow-up draft without sending it. Actions always run offline.
+    Followup(cmd_analytics::FollowupArgs),
     /// Authorize and selectively sync meetings/questions to Yandex Disk or Google Drive.
     Sync(cmd_sync::Args),
     /// Synchronize speakers with Kontur Talk.
@@ -105,6 +110,8 @@ fn main() -> anyhow::Result<()> {
         Command::WatchInbox(args) => cmd_watch_inbox::run(args),
         Command::TelegramBridge(args) => cmd_telegram_bridge::run(args),
         Command::Analyze(args) => cmd_analyze::run(args),
+        Command::Stats(args) => cmd_analytics::stats(args),
+        Command::Followup(args) => cmd_analytics::followup(args),
         Command::Sync(args) => cmd_sync::run(args),
         Command::Ktalk(args) => cmd_ktalk::run(args),
         Command::Search(args) => cmd_search::search(args),

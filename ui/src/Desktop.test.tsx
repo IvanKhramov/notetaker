@@ -186,7 +186,19 @@ it("merges a speaker, supports undo, and exports TXT and microphone WAV", async 
   await screen.findByLabelText("Название встречи");
   click("Экспорт");
   click("TXT");
-  expect(txt).toHaveBeenCalledWith("demo", "txt");
+  await waitFor(() => expect(txt).toHaveBeenCalledWith("demo", "txt"));
+  const download = vi
+    .spyOn(HTMLAnchorElement.prototype, "click")
+    .mockImplementation(() => {});
+  for (const [label, format] of [
+    ["HTML-отчёт (печать / PDF)", "html"],
+    ["Obsidian Markdown", "obsidian"],
+  ]) {
+    click("Экспорт");
+    click(label);
+    await waitFor(() => expect(txt).toHaveBeenCalledWith("demo", format));
+  }
+  expect(download).toHaveBeenCalledTimes(2);
   click("Экспорт");
   click("Я");
   expect(wav).toHaveBeenCalledWith("demo", "mic");
@@ -199,6 +211,68 @@ it("merges a speaker, supports undo, and exports TXT and microphone WAV", async 
   click("Отменить");
   await screen.findByRole("button", { name: "Спикер 3" });
   expect(undo).toHaveBeenCalledOnce();
+});
+it("generates an offline follow-up only on request, copies it and resets on format change", async () => {
+  const api = await launch(preview(), true);
+  const generate = vi.spyOn(api, "generateFollowup");
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    value: { writeText },
+    configurable: true,
+  });
+  try {
+    click("Посмотреть пример встречи");
+    await screen.findByLabelText("Название встречи");
+    click("Форматы копирования");
+    click("Follow-up");
+    const format = screen.getByLabelText("Формат follow-up");
+    fireEvent.change(format, { target: { value: "actions" } });
+    expect(generate).not.toHaveBeenCalled();
+    click("Сформировать");
+    const draft = await screen.findByLabelText("Черновик follow-up");
+    expect(generate).toHaveBeenCalledWith("demo", "actions", true);
+    expect((draft as HTMLTextAreaElement).value).toContain(
+      "Подготовить макеты",
+    );
+    click("Копировать");
+    expect(writeText).toHaveBeenCalledWith(
+      (draft as HTMLTextAreaElement).value,
+    );
+    fireEvent.change(format, { target: { value: "brief" } });
+    expect(screen.queryByLabelText("Черновик follow-up")).toBeNull();
+    generate.mockRejectedValueOnce("Нет локальной модели");
+    click("Сформировать");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Нет локальной модели",
+    );
+    expect(generate).toHaveBeenCalledWith("demo", "brief", false);
+  } finally {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+});
+
+it("inserts watched imports once and unsubscribes when the library closes", async () => {
+  const api = preview();
+  const data = await api.load();
+  data.preferences.onboarded = true;
+  const stop = vi.fn();
+  let receive!: (id: string) => void;
+  api.onMeetingImported = async (handler) => {
+    receive = handler;
+    return stop;
+  };
+  const imported = { ...data.meetings[0], id: "auto", title: "Из папки" };
+  const get = vi.spyOn(api, "getMeeting").mockResolvedValue(imported);
+  const app = render(<App backend={api} />);
+  await screen.findByText("Встречи", { selector: "h1" });
+  await act(async () => {
+    receive("auto");
+    receive("auto");
+  });
+  expect(get).toHaveBeenCalledWith("auto");
+  expect(screen.getAllByTitle("Из папки")).toHaveLength(1);
+  app.unmount();
+  await waitFor(() => expect(stop).toHaveBeenCalledOnce());
 });
 it("imports multiple native paths in one batch and warns about Local URLs", async () => {
   const api = preview();

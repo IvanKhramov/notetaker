@@ -1,4 +1,5 @@
 import { Calls } from "./components/Calls";
+import { CommandPalette } from "./components/CommandPalette";
 import { DropZone, ImportModal } from "./components/ImportModal";
 import type { Template, Policy } from "./api/desktop";
 import { useState, useEffect, useRef, useMemo } from "react";
@@ -56,7 +57,7 @@ type Route = {
   page: Page;
   folder: string;
   id: string;
-  segment?: string;
+  segment?: { id: string };
   name: string;
 };
 
@@ -65,7 +66,7 @@ function sameRoute(a: Route, b: Route) {
     a.page === b.page &&
     a.folder === b.folder &&
     a.id === b.id &&
-    a.segment === b.segment &&
+    a.segment?.id === b.segment?.id &&
     a.name === b.name
   );
 }
@@ -96,6 +97,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [calendarBusy, setCalendarBusy] = useState(false);
   const [hidden, hide] = useState(false);
+  const [palette, showPalette] = useState(false);
   const [toast, message] = useState<{ text: string; undo?: () => void }>();
   const [saved, status] = useState("Сохранено");
   const [busy, lock] = useState(false);
@@ -110,19 +112,42 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   const [policy, setPolicy] = useState<Policy>();
   const [paths, importPaths] = useState<string[]>();
   const [diagnosticVersion, recheck] = useState(0);
+  const templateRequest = useRef(0);
+  async function reloadTemplates() {
+    const request = ++templateRequest.current;
+    const list = await api.templates();
+    if (request !== templateRequest.current) return;
+    setTemplates(list);
+    configure((old) => ({
+      ...old,
+      template: list.some((t) => t.id === old.template)
+        ? old.template
+        : (list.find((t) => t.id === "general")?.id ?? list[0]?.id ?? ""),
+    }));
+  }
   useEffect(() => {
-    api
-      .templates()
-      .then((list) => {
-        setTemplates(list);
-        configure((old) => ({
-          ...old,
-          template:
-            list.find((t) => t.id === "general")?.id ?? list[0]?.id ?? "",
-        }));
+    reloadTemplates().catch(error);
+    api.policy().then(setPolicy).catch(error);
+  }, [api]);
+  async function addImported(ids: string[]) {
+    const list = await Promise.all(ids.map((id) => api.getMeeting(id)));
+    set((old) => ({
+      ...old,
+      meetings: [...list, ...old.meetings.filter((m) => !ids.includes(m.id))],
+    }));
+  }
+  useEffect(() => {
+    if (!api.onMeetingImported) return;
+    let active = true;
+    const subscription = api
+      .onMeetingImported((id) => {
+        if (active) addImported([id]).catch(error);
       })
       .catch(error);
-    api.policy().then(setPolicy).catch(error);
+    return () => {
+      active = false;
+      void subscription.then((stop) => stop?.());
+    };
   }, [api]);
   useEffect(() => {
     configure((old) => ({
@@ -141,11 +166,29 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   const [analyzeChatOpen, setAnalyzeChatOpen] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const queue = useRef(Promise.resolve());
+  const pendingSave = useRef<Promise<void> | undefined>(undefined);
   const tasks = useMemo(
     () => library.meetings.flatMap(tasksOf),
     [library.meetings],
   );
   const current = library.meetings.find((m) => m.id === id);
+  // A diarized speaker may not appear in the calendar's participant list.
+  // Include those meetings on the profile without rewriting stored attendees.
+  const visibleLibrary = useMemo(() => {
+    if (page !== "Люди") return library;
+    return {
+      ...library,
+      meetings: library.meetings.map((m) => ({
+        ...m,
+        people: [
+          ...new Set([
+            ...m.people,
+            ...m.segments.map((s) => s.speaker).filter(Boolean),
+          ]),
+        ],
+      })),
+    };
+  }, [library, page]);
   const scope = current?.title || folder || "Вся библиотека";
   const scopeKey = id ? "meeting:" + id : "folder:" + folder;
 
@@ -174,7 +217,16 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   }
   function visit(next: Route) {
     const cur = navRef.current;
-    if (sameRoute(cur.entries[cur.index], next)) return;
+    if (sameRoute(cur.entries[cur.index], next)) {
+      // A repeated transcript result should seek again without pushing history.
+      if (next.segment) {
+        const entries = cur.entries.slice();
+        entries[cur.index] = next;
+        navRef.current = { ...cur, entries };
+        setNav(navRef.current);
+      }
+      return;
+    }
     const entries = [...cur.entries.slice(0, cur.index + 1), next];
     const index = entries.length - 1;
     navRef.current = { entries, index };
@@ -243,6 +295,10 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     };
   }, []);
   function go(p: Page, f = "") {
+    if (p === "Поиск") {
+      showPalette(true);
+      return;
+    }
     visit({ page: p, folder: f, id: "", name: "" });
   }
   function open(meetingId: string, s?: string) {
@@ -250,7 +306,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
       page: "Встреча",
       folder: navRef.current.entries[navRef.current.index].folder,
       id: meetingId,
-      segment: s,
+      segment: s ? { id: s } : undefined,
       name: "",
     });
   }
@@ -276,6 +332,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   function enqueue(work: () => Promise<void>) {
     status("Сохранение…");
     const next = queue.current.then(work);
+    pendingSave.current = next;
     const queued = next.then(
       () => {
         if (queue.current === queued) status("Сохранено");
@@ -285,6 +342,9 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         error(e);
       },
     );
+    void queued.finally(() => {
+      if (pendingSave.current === next) pendingSave.current = undefined;
+    });
     queue.current = queued;
     return next;
   }
@@ -827,6 +887,13 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         : e.key.toLowerCase();
       switch (key) {
         case "k":
+          if (
+            e.defaultPrevented ||
+            e.isComposing ||
+            (e.target instanceof Element &&
+              e.target.closest('input, textarea, [contenteditable="true"]'))
+          )
+            return;
           go("Поиск", folder);
           break;
         case "j":
@@ -922,9 +989,11 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
       value={{
         api,
         templates,
+        reloadTemplates,
         policy,
         saveCalls,
         enqueue,
+        waitForSaves: () => pendingSave.current ?? queue.current,
         replace,
         refreshDiagnostics: () => recheck((n) => n + 1),
         importRecording: () => importPaths([]),
@@ -947,7 +1016,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
               if (current?.id === id) go("Встречи");
             }
           }),
-        library,
+        library: visibleLibrary,
         tasks,
         page,
         folder,
@@ -984,6 +1053,14 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         data-theme={library.preferences.dark ? "dark" : "light"}
       >
         {!hidden && <Sidebar collapse={() => hide(true)} />}
+        {palette && (
+          <CommandPalette
+            close={() => showPalette(false)}
+            hidden={hidden}
+            busy={busy}
+            toggleSidebar={() => hide((v) => !v)}
+          />
+        )}
         <main>
           <header className="topbar line">
             <div className="history line">
@@ -1122,18 +1199,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
           <ImportModal
             paths={paths}
             close={() => importPaths(undefined)}
-            complete={async (ids) => {
-              const list = await Promise.all(
-                ids.map((id) => api.getMeeting(id)),
-              );
-              set((old) => ({
-                ...old,
-                meetings: [
-                  ...list,
-                  ...old.meetings.filter((m) => !ids.includes(m.id)),
-                ],
-              }));
-            }}
+            complete={addImported}
           />
         )}
         {onboarding && <Onboarding close={closeWelcome} />}

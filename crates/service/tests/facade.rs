@@ -60,6 +60,31 @@ fn link(uid: &str, title: &str) -> EventLink {
 }
 
 #[test]
+fn detail_and_library_entries_preserve_bookmarks_and_exact_end_times() {
+    let (_dir, lib, service) = setup();
+    let (id, meeting) = create(&lib, "План");
+    let mut transcript = Transcript::default();
+    transcript.segments.push(speech("s1", 1234, "План"));
+    transcript.bookmarks.push(notetaker_core::Bookmark {
+        id: Uuid::now_v7(),
+        at_ms: 1678,
+        label: Some("Старт".into()),
+    });
+    meeting.write_transcript(&transcript).unwrap();
+    for value in [
+        serde_json::to_value(service.get_meeting(id).unwrap()).unwrap(),
+        serde_json::to_value(&service.list_meeting_entries().unwrap()[0]).unwrap(),
+    ] {
+        assert_eq!(
+            value["grouped_transcript"][0]["segments"][0]["end_ms"],
+            1734
+        );
+        assert_eq!(value["bookmarks"][0]["timestamp_ms"], 1678);
+        assert_eq!(value["bookmarks"][0]["label"], "Старт");
+    }
+}
+
+#[test]
 fn listing_filters_ranks_and_opens_exact_evidence() {
     let (_dir, lib, service) = setup();
     let (id, meeting) = create(&lib, "План");

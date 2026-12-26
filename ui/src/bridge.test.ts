@@ -5,6 +5,22 @@ import { day, search, tasksOf, writeTask } from "./model";
 import { hunks } from "./components/Compare";
 import css from "./style.css?raw";
 
+it("экспортирует демовстречу в безопасный HTML и заметку Obsidian", async () => {
+  const api = preview();
+  const m = await api.getMeeting("demo");
+  m.title = "<script>bad()</script>";
+  const click = vi
+    .spyOn(HTMLAnchorElement.prototype, "click")
+    .mockImplementation(() => {});
+  const html = await api.exportText("demo", "html");
+  const note = await api.exportText("demo", "obsidian");
+  expect(html.content).toContain("&lt;script&gt;");
+  expect(html.content).not.toContain("<script>");
+  expect(note.content).toMatch(/^---\ndate:/);
+  expect(note.path).toMatch(/\.md$/);
+  expect(click).toHaveBeenCalledTimes(2);
+});
+
 it("вызывает IPC в Tauri, не подменяет сбой демобиблиотекой", async () => {
   const invoke = vi.fn().mockRejectedValue(new Error("Нет доступа"));
   vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
@@ -34,7 +50,8 @@ it("вызывает IPC в Tauri, не подменяет сбой демоби
         version: "0.43.0",
         tag: "v0.43.0",
         highlights: ["Новый релиз"],
-        notes_url: "https://github.com/IvanKhramov/notetaker/releases/tag/v0.43.0",
+        notes_url:
+          "https://github.com/IvanKhramov/notetaker/releases/tag/v0.43.0",
         can_auto_install: true,
       },
     });
@@ -67,10 +84,12 @@ it("вызывает IPC в Tauri, не подменяет сбой демоби
       duration_secs: 60,
       notes: "",
       enhanced: "",
+      bookmarks: [{ id: "b", timestamp_ms: 1234, label: "План" }],
       grouped_transcript: [
         {
-          speaker: "Иван",
-          segments: [{ id: "s1", start_ms: 0, text: "Привет" }],
+          speaker_id: "me",
+          speaker_name: "Иван",
+          segments: [{ id: "s1", start_ms: 0, end_ms: 1456, text: "Привет" }],
         },
       ],
       participants: ["Иван"],
@@ -107,6 +126,20 @@ it("вызывает IPC в Tauri, не подменяет сбой демоби
       }
       return undefined;
     });
+    const detail = await api.getMeeting("m-auto");
+    expect(detail.segments[0].endSeconds).toBe(1.456);
+    expect(detail.bookmarks).toEqual([{ id: "b", at_ms: 1234, label: "План" }]);
+    await api.meetingAnalytics("m-auto");
+    await api.generateFollowup("m-auto", "messenger", false);
+    expect(invoke.mock.calls.slice(-2).map((args) => args.slice(0, 2))).toEqual(
+      [
+        ["meeting_analytics", { id: "m-auto" }],
+        [
+          "generate_followup",
+          { id: "m-auto", kind: "messenger", offline: false },
+        ],
+      ],
+    );
     const stage3 = await api.processing?.();
     expect(stage3?.stage).toBe(3);
     expect(stage3?.segments?.length).toBe(1);

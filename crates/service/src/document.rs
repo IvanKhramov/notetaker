@@ -212,6 +212,15 @@ pub(crate) fn detail(
         enhanced,
         merged_blocks,
         grouped_transcript,
+        bookmarks: transcript
+            .bookmarks
+            .into_iter()
+            .map(|mark| BookmarkDto {
+                id: mark.id,
+                timestamp_ms: mark.at_ms,
+                label: mark.label,
+            })
+            .collect(),
         unresolved_speakers: unresolved.into_values().collect(),
         attachments: attachments.into_iter().collect(),
         audio_status,

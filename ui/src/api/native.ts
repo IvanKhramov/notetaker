@@ -1,5 +1,7 @@
 import type { Check, Progress } from "./desktop";
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { previewInsights, previewFollowup, previewReport } from "./preview";
 import type {
   AppInfo,
   Bridge,
@@ -35,10 +37,11 @@ interface Detail {
   notes: string;
   enhanced: string;
   attachments: string[];
+  bookmarks?: { id: string; timestamp_ms: number; label?: string | null }[];
   grouped_transcript: {
     speaker_id: string;
     speaker_name: string;
-    segments: { id: string; text: string; start_ms: number }[];
+    segments: { id: string; text: string; start_ms: number; end_ms?: number }[];
   }[];
   merged_blocks: { evidence?: { segment_id: string } }[];
   sync_conflicts: { source: string; theirs: string }[];
@@ -66,6 +69,27 @@ function meeting(d: Detail): Meeting {
   const meta = d.meta,
     date = new Date(meta.started_at),
     conflict = d.sync_conflicts[0];
+  const segments = d.grouped_transcript.flatMap((g) =>
+    g.segments.map((s) => ({
+      id: s.id,
+      speakerId: g.speaker_id,
+      speaker: g.speaker_name,
+      text: s.text,
+      seconds: s.start_ms / 1000,
+      endSeconds: s.end_ms == null ? undefined : s.end_ms / 1000,
+    })),
+  );
+  const bookmarks = d.bookmarks?.map((b) => ({
+    id: b.id,
+    at_ms: b.timestamp_ms,
+    label: b.label ?? undefined,
+  }));
+  // duration_secs is truncated. Keep the last partial second seekable.
+  let duration = d.duration_secs;
+  for (const s of segments)
+    duration = Math.max(duration, s.endSeconds ?? s.seconds);
+  for (const b of bookmarks ?? [])
+    duration = Math.max(duration, b.at_ms / 1000);
   return {
     id: meta.id,
     title: meta.title,
@@ -73,22 +97,15 @@ function meeting(d: Detail): Meeting {
     time: date.toTimeString().slice(0, 5),
     folder: meta.folder ?? "",
     hybrid: meta.mode === "hybrid",
-    duration: d.duration_secs,
+    duration,
     series: meta.calendar_event?.title,
     seriesId: meta.calendar_event?.uid,
     people: d.participants,
     notes: d.notes,
     summary: d.enhanced,
     attachments: d.attachments,
-    segments: d.grouped_transcript.flatMap((g) =>
-      g.segments.map((s) => ({
-        id: s.id,
-        speakerId: g.speaker_id,
-        speaker: g.speaker_name,
-        text: s.text,
-        seconds: s.start_ms / 1000,
-      })),
-    ),
+    bookmarks,
+    segments,
     conflict: conflict?.theirs,
     conflictField: conflict?.source === "notes.md" ? "notes" : "summary",
     evidence: d.merged_blocks.find((b) => b.evidence)?.evidence?.segment_id,
@@ -120,12 +137,17 @@ export function nativeBridge(): Bridge {
   let devices: Device[] = [];
   let active = "";
   let provider: string | undefined;
-  let exampleId = "";
+  let example: Meeting | undefined;
   let summaryJob:
     | { id: string; done: boolean; result?: Partial<Meeting>; err?: unknown }
     | undefined;
   return {
     demo: false,
+    onMeetingImported: (receive) =>
+      listen<{ id: string; title?: string }>(
+        "notetaker://meeting-imported",
+        ({ payload }) => receive(payload.id),
+      ),
     openSettings: (uri) => invoke("open_os_settings", { uri }),
     saveDictation: (enabled, hotkey) =>
       invoke("save_dictation_config", { enabled, hotkey }),
@@ -155,8 +177,18 @@ export function nativeBridge(): Bridge {
     saveVocabulary: (presets, enableItn) =>
       invoke("save_vocabulary_options", { presets, enableItn }),
     clean: (id) => invoke("clean_transcript_text", { id }),
-    exportText: (id, format, destPath) =>
-      invoke("export_meeting", { id, format, destPath }),
+    meetingAnalytics: async (id) =>
+      example?.id === id
+        ? previewInsights(example)
+        : invoke("meeting_analytics", { id }),
+    generateFollowup: async (id, kind, offline) =>
+      example?.id === id
+        ? previewFollowup(example, kind, offline)
+        : invoke("generate_followup", { id, kind, offline }),
+    exportText: async (id, format, destPath) =>
+      example?.id === id && (format === "html" || format === "obsidian")
+        ? previewReport(example, format)
+        : invoke("export_meeting", { id, format, destPath }),
     exportWav: (id, channel, destPath) =>
       invoke("export_meeting_wav", { id, channel, destPath }),
     renameSpeaker: (id, speakerId, name) =>
@@ -256,11 +288,14 @@ export function nativeBridge(): Bridge {
     },
     async example() {
       const m = meeting(await invoke<Detail>("demo_meeting"));
-      exampleId = m.id;
+      example = m;
       return m;
     },
     async save(m, old) {
-      if (m.id === exampleId) return;
+      if (m.id === example?.id) {
+        example = m;
+        return;
+      }
       const id = m.id;
       if (m.conflict === undefined && old.conflict !== undefined) {
         const field = old.conflictField ?? "summary";
@@ -330,10 +365,10 @@ export function nativeBridge(): Bridge {
       await invoke("create_folder", { name });
     },
     async trash(id) {
-      if (id !== exampleId) await invoke("trash_meeting", { id });
+      if (id !== example?.id) await invoke("trash_meeting", { id });
     },
     async deleteAudio(id) {
-      if (id !== exampleId) await invoke("delete_meeting_audio", { id });
+      if (id !== example?.id) await invoke("delete_meeting_audio", { id });
     },
     async setRetentionDays(days) {
       const privacy = await invoke<Record<string, string>>(
@@ -349,7 +384,7 @@ export function nativeBridge(): Bridge {
       ];
     },
     async restore(id) {
-      if (id !== exampleId) await invoke("restore_trashed_meeting", { id });
+      if (id !== example?.id) await invoke("restore_trashed_meeting", { id });
     },
     async create(options, title, series, notes, record, _url, openCallLink) {
       let source = options.app;

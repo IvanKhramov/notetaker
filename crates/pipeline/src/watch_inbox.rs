@@ -96,12 +96,31 @@ pub fn scan_once(
     state_dir: &Path,
     import: impl FnMut(&Path, &WatchInboxConfig) -> Result<()>,
 ) -> Result<usize> {
-    scan(config, state_dir, thread::sleep, import)
+    scan(config, state_dir, thread::sleep, || false, import)
 }
+
+/// A cancelled import stays in the inbox without spending a quarantine retry.
+/// Already completed imports still need their journal entry and archive move.
+pub fn scan_once_cancellable(
+    config: &WatchInboxConfig,
+    state_dir: &Path,
+    stop: &StopHandle,
+    import: impl FnMut(&Path, &WatchInboxConfig) -> Result<()>,
+) -> Result<usize> {
+    scan(
+        config,
+        state_dir,
+        thread::sleep,
+        || stop.is_stopped(),
+        import,
+    )
+}
+
 fn scan(
     config: &WatchInboxConfig,
     state_dir: &Path,
     wait: impl FnOnce(Duration),
+    cancelled: impl Fn() -> bool,
     mut import: impl FnMut(&Path, &WatchInboxConfig) -> Result<()>,
 ) -> Result<usize> {
     fs::create_dir_all(state_dir)?;
@@ -154,13 +173,16 @@ fn scan(
     let mut count = 0;
     let mut failure = None;
     for (path, before) in pending {
+        if cancelled() {
+            break;
+        }
         let result = (|| -> Result<()> {
             if stamp(&path)? != before {
                 return Ok(());
             }
             let mut digest = Sha256::new();
             io::copy(&mut fs::File::open(&path)?, &mut digest)?;
-            if stamp(&path)? != before {
+            if cancelled() || stamp(&path)? != before {
                 return Ok(());
             }
             let hash = format!("{:x}", digest.finalize());
@@ -173,6 +195,9 @@ fn scan(
             }
             if !state.hashes.contains(&hash) {
                 if let Err(err) = import(&path, config) {
+                    if cancelled() {
+                        return Ok(());
+                    }
                     let attempts = state.failure_counts.entry(hash.clone()).or_insert(0);
                     *attempts += 1;
                     if *attempts >= MAX_FAILURES {
@@ -213,7 +238,7 @@ pub fn run_watch(
 ) -> Result<()> {
     ensure!(!poll.is_zero(), "Empty polling interval");
     while !stop.is_stopped() {
-        if let Err(e) = scan_once(config, state_dir, &mut import) {
+        if let Err(e) = scan_once_cancellable(config, state_dir, stop, &mut import) {
             eprintln!("Inbox: {e:#}");
         }
         let mut remaining = poll;
@@ -252,6 +277,7 @@ mod tests {
                 assert_eq!(d, Duration::from_millis(5));
                 fs::write(&file, "abc").unwrap()
             },
+            || false,
             |_, _| panic!("unstable"),
         )?;
         assert!(scan_once(&cfg, root, |_, _| anyhow::bail!("decode")).is_err());
@@ -273,6 +299,48 @@ mod tests {
             fs::read_to_string(root.join("watch-inbox.json"))?
                 .contains("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_keeps_previous_retries_and_stops_the_batch() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let cfg = WatchInboxConfig {
+            watch_dir: root.into(),
+            processed_dir: None,
+            folder: None,
+            mode: Mode::Local,
+            template: None,
+            auto_summary: false,
+            stability_ms: 0,
+        };
+        fs::write(root.join("b.wav"), "retry")?;
+        for _ in 1..MAX_FAILURES {
+            assert!(scan_once(&cfg, root, |_, _| anyhow::bail!("decode")).is_err());
+        }
+        fs::write(root.join("a.wav"), "done")?;
+        fs::write(root.join("c.wav"), "later")?;
+        let stop = StopHandle::default();
+        let count = scan_once_cancellable(&cfg, root, &stop, |path, _| {
+            if path.ends_with("a.wav") {
+                return Ok(());
+            }
+            assert!(path.ends_with("b.wav"));
+            stop.stop();
+            anyhow::bail!("cancelled")
+        })?;
+        assert_eq!(count, 1);
+        let state: WatchInboxState =
+            serde_json::from_slice(&fs::read(root.join("watch-inbox.json"))?)?;
+        assert_eq!(
+            state.failure_counts.values().copied().collect::<Vec<_>>(),
+            [MAX_FAILURES - 1]
+        );
+        assert!(state.failed_hashes.is_empty());
+        assert!(root.join("processed/a.wav").exists());
+        assert!(root.join("b.wav").exists());
+        assert!(root.join("c.wav").exists());
         Ok(())
     }
 

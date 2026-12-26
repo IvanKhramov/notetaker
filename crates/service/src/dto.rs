@@ -5,6 +5,8 @@ use notetaker_core::{Channel, MeetingMeta, Mode, Segment, app_config::RecordingS
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use notetaker_llm::TemplateDetail as TemplateDetailDto;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MeetingStatus {
@@ -47,6 +49,8 @@ pub struct MeetingDetail {
     pub enhanced: String,
     pub merged_blocks: Vec<MergedBlock>,
     pub grouped_transcript: Vec<TranscriptGroup>,
+    #[serde(default)]
+    pub bookmarks: Vec<BookmarkDto>,
     pub unresolved_speakers: Vec<UnresolvedSpeaker>,
     pub attachments: Vec<String>,
     pub audio_status: AudioStatus,
@@ -54,6 +58,13 @@ pub struct MeetingDetail {
     pub sync_conflicts: Vec<SyncConflictDto>,
     pub open_tasks_count: usize,
     pub template_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BookmarkDto {
+    pub id: Uuid,
+    pub timestamp_ms: u64,
+    pub label: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

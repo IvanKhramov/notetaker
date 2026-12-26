@@ -1,5 +1,8 @@
 use super::*;
-use notetaker_core::{AudioChannel, ExportFormat, builtin_presets};
+use notetaker_core::{
+    AudioChannel, ExportFormat, analyze_meeting, builtin_presets, derive_chapters,
+    report_export::{export_html_report, export_obsidian_markdown, write_new_export},
+};
 use std::io::Write;
 
 command!(pub(crate)
@@ -52,12 +55,59 @@ pub async fn clean_transcript_text(state: State<'_, Shared>, id: Uuid) -> Reply<
     .await
 }
 
+fn analytics_for(meeting: &Meeting) -> Result<Value> {
+    Ok(json!({
+        "analytics": analyze_meeting(meeting)?,
+        "chapters": derive_chapters(meeting)?,
+    }))
+}
+
+#[tauri::command]
+pub async fn meeting_analytics(state: State<'_, Shared>, id: Uuid) -> Reply<Value> {
+    let lib = library(&state)?;
+    blocking(move || analytics_for(&lookup(&lib, id)?)).await
+}
+
+fn followup_for(
+    meeting: &Meeting,
+    kind: &str,
+    offline: bool,
+    force_local: bool,
+    config: impl FnOnce() -> Result<Config>,
+) -> Result<String> {
+    if offline || kind == "actions" {
+        return llm::format_offline_action_digest(meeting);
+    }
+    let kind = kind.parse()?;
+    let mode = if force_local {
+        Mode::Local
+    } else {
+        meeting.read_meta()?.mode
+    };
+    let selected = config()?.select_scenario(mode, llm::Scenario::Summary, None)?;
+    let provider = llm::create_provider(selected, mode, Cancellation::default())?;
+    llm::generate_followup(meeting, kind, provider.as_ref())
+}
+
+#[tauri::command]
+pub async fn generate_followup(
+    state: State<'_, Shared>,
+    id: Uuid,
+    kind: String,
+    offline: bool,
+) -> Reply<String> {
+    let (lib, settings) = snapshot(&state)?;
+    let force_local = settings.managed_policy.force_local_mode == Some(true);
+    blocking(move || {
+        followup_for(&lookup(&lib, id)?, &kind, offline, force_local, || {
+            policy_config(&settings)
+        })
+    })
+    .await
+}
+
 // Never overwrite an arbitrary path supplied by the webview, even via symlinks.
-fn write_new(
-    path: &std::path::Path,
-    ext: &str,
-    write: impl FnOnce(&mut std::fs::File) -> Result<()>,
-) -> Result<()> {
+fn validate_export_path(path: &std::path::Path, ext: &str) -> Result<()> {
     ensure!(
         path.is_absolute()
             && path
@@ -65,13 +115,69 @@ fn write_new(
                 .is_some_and(|e| e.eq_ignore_ascii_case(ext)),
         "Проверьте путь и расширение файла"
     );
+    Ok(())
+}
+
+fn write_new(
+    path: &std::path::Path,
+    ext: &str,
+    write: impl FnOnce(&mut std::fs::File) -> Result<()>,
+) -> Result<()> {
+    validate_export_path(path, ext)?;
     let mut file = tempfile::NamedTempFile::new_in(path.parent().context("Нет каталога")?)?;
     write(file.as_file_mut())?;
     file.persist_noclobber(path)?;
     Ok(())
 }
+
+fn export_document(
+    meeting: &Meeting,
+    format: ExportFormat,
+    dest: Option<PathBuf>,
+    downloads: impl FnOnce() -> Result<PathBuf>,
+) -> Result<Value> {
+    let content = match format {
+        ExportFormat::Html => export_html_report(meeting)?,
+        ExportFormat::Obsidian => export_obsidian_markdown(meeting)?,
+        _ => {
+            let transcript = meeting.read_transcript()?;
+            let content = transcript.export(format)?;
+            let path = if let Some(path) = dest {
+                write_new(&path, format.extension(), |f| {
+                    Ok(f.write_all(content.as_bytes())?)
+                })?;
+                path
+            } else {
+                meeting.export_transcript(&transcript, format)?
+            };
+            return Ok(json!({"path":path,"content":content}));
+        }
+    };
+    let ext = format.extension();
+    let path = if let Some(path) = dest {
+        validate_export_path(&path, ext)?;
+        path
+    } else {
+        downloads()?.join(format!(
+            "notetaker-{}-{}.{ext}",
+            Local::now().format("%Y%m%d-%H%M%S"),
+            &Uuid::new_v4().simple().to_string()[..8]
+        ))
+    };
+    // Reports may contain private notes. Check the resolved directory even for
+    // explicit destinations so a symlink cannot put a report inside the meeting.
+    let dir = path.parent().context("Нет каталога")?.canonicalize()?;
+    ensure!(
+        !dir.starts_with(meeting.path().canonicalize()?),
+        "Выберите папку вне встречи"
+    );
+    write_new_export(&path, |file| Ok(file.write_all(content.as_bytes())?))?;
+    Ok(json!({"path":path,"content":content}))
+}
+
 #[tauri::command]
 pub async fn export_meeting(
+    app: tauri::AppHandle,
     state: State<'_, Shared>,
     id: Uuid,
     format: String,
@@ -79,20 +185,13 @@ pub async fn export_meeting(
 ) -> Reply<Value> {
     let lib = library(&state)?;
     blocking(move || {
-        let m = lookup(&lib, id)?;
-        let transcript = m.read_transcript()?;
-        let format = format.parse::<ExportFormat>().map_err(anyhow::Error::msg)?;
-        let content = transcript.export(format)?;
-        let path = if let Some(dest) = dest_path {
-            let path = PathBuf::from(dest);
-            write_new(&path, format.extension(), |f| {
-                Ok(f.write_all(content.as_bytes())?)
-            })?;
-            path
-        } else {
-            m.export_transcript(&transcript, format)?
-        };
-        Ok(json!({"path":path,"content":content}))
+        let format = format.parse().map_err(anyhow::Error::msg)?;
+        export_document(
+            &lookup(&lib, id)?,
+            format,
+            dest_path.map(PathBuf::from),
+            || Ok(app.path().download_dir()?),
+        )
     })
     .await
 }
@@ -231,6 +330,70 @@ pub async fn run_quick_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_insights_and_actions_do_not_load_provider_settings() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let meeting =
+            Library::open(root.path())?.create_meeting(MeetingMeta::new("План", Utc::now()))?;
+        meeting.write_enhanced("## Задачи\n- [ ] Выпустить обновление")?;
+        meeting.update_transcript(|t| {
+            t.bookmarks.push(notetaker_core::Bookmark {
+                id: Uuid::new_v4(),
+                at_ms: 1375,
+                label: Some("Обновление".into()),
+            })
+        })?;
+        let insights = analytics_for(&meeting)?;
+        assert_eq!(insights["analytics"]["total_turns"], 0);
+        assert_eq!(insights["chapters"][1]["start_ms"], 1375);
+        assert_eq!(insights["chapters"][1]["title"], "Обновление");
+        for (kind, offline) in [("actions", false), ("email", true)] {
+            let draft = followup_for(&meeting, kind, offline, false, || panic!("offline"))?;
+            assert!(draft.contains("Выпустить обновление"));
+        }
+        let error =
+            followup_for(&meeting, "brief", false, false, || anyhow::bail!("policy")).unwrap_err();
+        assert_eq!(error.to_string(), "policy");
+        let remote: Config = serde_json::from_value(json!({
+            "defaults": {"local": "remote", "hybrid": "remote"},
+            "providers": [{"id":"remote","kind":"openai","base_url":"https://example.invalid/v1","model":"test"}]
+        }))?;
+        let error =
+            followup_for(&meeting, "email", false, false, || Ok(remote.clone())).unwrap_err();
+        assert!(error.to_string().contains("Local"));
+        let mut hybrid_meta = MeetingMeta::new("Гибрид", Utc::now());
+        hybrid_meta.mode = Mode::Hybrid;
+        let hybrid = Library::open(root.path())?.create_meeting(hybrid_meta)?;
+        let error = followup_for(&hybrid, "email", false, true, || Ok(remote)).unwrap_err();
+        assert!(error.to_string().contains("Local"));
+        Ok(())
+    }
+
+    #[test]
+    fn reports_are_new_files_outside_the_meeting() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let downloads = tempfile::tempdir()?;
+        let meeting =
+            Library::open(root.path())?.create_meeting(MeetingMeta::new("План", Utc::now()))?;
+        meeting.write_notes("Детали встречи")?;
+        let files = || std::fs::read_dir(meeting.path()).unwrap().count();
+        let before = files();
+        for format in [ExportFormat::Html, ExportFormat::Obsidian] {
+            let result = export_document(&meeting, format, None, || Ok(downloads.path().into()))?;
+            let path = PathBuf::from(result["path"].as_str().unwrap());
+            assert_eq!(path.parent().unwrap(), downloads.path());
+            assert_eq!(path.extension().unwrap(), format.extension());
+            let content = std::fs::read_to_string(&path)?;
+            assert_eq!(content, result["content"]);
+            assert!(content.contains("Детали встречи"));
+            assert!(export_document(&meeting, format, Some(path), || unreachable!()).is_err());
+            assert!(export_document(&meeting, format, None, || Ok(meeting.path().into())).is_err());
+        }
+        assert_eq!(files(), before);
+        Ok(())
+    }
+
     #[test]
     fn explicit_export_does_not_replace_originals_or_leave_partial_files() -> Result<()> {
         let dir = tempfile::tempdir()?;

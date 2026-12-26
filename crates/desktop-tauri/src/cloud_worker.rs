@@ -6,7 +6,7 @@ use std::{
 };
 
 use notetaker_cloud::{CloudConfig, sync_target};
-use notetaker_core::Library;
+use notetaker_core::{Library, MeetingMeta};
 use notetaker_llm::{Cancellation, OsCredentialStore};
 use serde_json::json;
 use tauri::{AppHandle, Emitter};
@@ -21,6 +21,7 @@ struct PendingJobs {
 
 #[derive(Clone)]
 pub struct CloudWorker {
+    app: AppHandle,
     inner: Arc<(Mutex<PendingJobs>, Condvar)>,
 }
 
@@ -29,9 +30,13 @@ impl CloudWorker {
         let inner = Arc::new((Mutex::new(PendingJobs::default()), Condvar::new()));
         if disabled {
             inner.0.lock().unwrap().shutdown = true;
-            return Self { inner };
+            return Self { app, inner };
         }
         let state = inner.clone();
+        let worker = Self {
+            app: app.clone(),
+            inner,
+        };
         std::thread::spawn(move || {
             let (lock, cvar) = &*state;
             loop {
@@ -65,7 +70,14 @@ impl CloudWorker {
                 run_auto_sync(&app, &library, &user_name, next_job);
             }
         });
-        Self { inner }
+        worker
+    }
+
+    pub(crate) fn meeting_imported(&self, meta: &MeetingMeta) {
+        let _ = self.app.emit(
+            "notetaker://meeting-imported",
+            json!({ "id": meta.id.to_string(), "title": meta.title }),
+        );
     }
 
     /// Schedules an automatic cloud upload for `meeting_id` (or full library when `None`).

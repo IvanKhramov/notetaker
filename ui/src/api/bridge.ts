@@ -19,6 +19,15 @@ import { preview } from "./preview";
 import { nativeBridge } from "./native";
 
 export type AudioChannel = "all" | "system" | "mic";
+export type FollowUpKind = "email" | "messenger" | "actions" | "brief";
+export type MeetingInsights = {
+  analytics: {
+    total_words: number;
+    question_count: number;
+    total_turns: number;
+  };
+  chapters: { title: string; start_ms: number }[];
+};
 
 export interface UpdateAvailable {
   version: string;
@@ -49,6 +58,13 @@ export interface CloudAuthCodeEvent {
 }
 
 export interface Bridge extends Desktop {
+  onMeetingImported?: (receive: (id: string) => void) => Promise<() => void>;
+  meetingAnalytics(id: string): Promise<MeetingInsights>;
+  generateFollowup(
+    id: string,
+    kind: FollowUpKind,
+    offline: boolean,
+  ): Promise<string>;
   pickImportFiles?: () => Promise<string[]>;
   demo: boolean;
   live?: (id: string) => Promise<Meeting["segments"]>;

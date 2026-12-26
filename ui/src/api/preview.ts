@@ -1,5 +1,7 @@
 import {
   day,
+  briefItems,
+  transcript,
   defaultExportSelection,
   tasksOf,
   decisions,
@@ -12,7 +14,74 @@ import {
   type Library,
   type Recording,
 } from "../model";
-import type { Bridge } from "./bridge";
+import type { Bridge, FollowUpKind, MeetingInsights } from "./bridge";
+import { studio } from "./studio";
+
+export function previewInsights(m: Meeting): MeetingInsights {
+  const text = m.segments.map((s) => s.text).join(" ");
+  const starts = new Map<number, string>();
+  if (m.segments.length) starts.set(0, "Начало");
+  for (const mark of m.bookmarks ?? [])
+    starts.set(mark.at_ms, mark.label || "Закладка");
+  return {
+    analytics: {
+      total_turns: m.segments.length,
+      total_words: text.match(/\S+/g)?.length ?? 0,
+      question_count: text.match(/\?/g)?.length ?? 0,
+    },
+    chapters: [...starts]
+      .sort(([a], [b]) => a - b)
+      .map(([start_ms, title]) => ({ start_ms, title })),
+  };
+}
+
+export function previewFollowup(
+  m: Meeting,
+  kind: FollowUpKind,
+  offline: boolean,
+) {
+  const actions = briefItems(m).join("\n");
+  if (offline || kind === "actions")
+    return actions || "Нет решений и открытых задач.";
+  const body = actions || m.summary || m.notes;
+  if (!body.trim())
+    throw new Error("Сначала добавьте заметки или создайте конспект");
+  if (kind === "email")
+    return "Тема: " + m.title + "\n\nКоллеги, спасибо за встречу!\n\n" + body;
+  if (kind === "messenger")
+    return m.title + "\n" + body.split("\n").slice(0, 5).join("\n");
+  return "Краткий бриф · " + m.title + "\n\n" + body.slice(0, 600);
+}
+
+export function previewReport(m: Meeting, format: "html" | "obsidian") {
+  const html = format === "html";
+  const text = [m.summary, m.notes, transcript(m)].filter(Boolean).join("\n\n");
+  const escape = (s: string) =>
+    s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  const content = html
+    ? '<!doctype html><meta charset="utf-8"><style>pre{white-space:pre-wrap}</style><h1>' +
+      escape(m.title) +
+      "</h1><pre>" +
+      escape(text) +
+      "</pre>"
+    : "---\ndate: " +
+      m.date +
+      "\ntags: [meeting]\n---\n# " +
+      m.title +
+      "\n\n" +
+      text;
+  const path = "notetaker-demo." + (html ? "html" : "md");
+  if (URL.createObjectURL) {
+    const link = document.createElement("a");
+    link.download = path;
+    link.href = URL.createObjectURL(
+      new Blob([content], { type: html ? "text/html" : "text/markdown" }),
+    );
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  }
+  return { path, content };
+}
 
 const anna = "Анна Лебедева",
   pavel = "Павел Орлов",
@@ -38,6 +107,7 @@ export function example(): Meeting {
     attachments: ["Программа беты.pdf"],
     audioTracks: { system: true, mic: true },
     evidence: "s2",
+    bookmarks: [{ id: "beta", at_ms: 12000, label: "Запуск беты" }],
     segments: [
       {
         id: "s1",
@@ -345,7 +415,15 @@ export function preview(): Bridge {
         )
         .join("\n");
     },
+    async meetingAnalytics(id) {
+      return previewInsights(lookup(id));
+    },
+    async generateFollowup(id, kind, offline) {
+      return previewFollowup(lookup(id), kind, offline);
+    },
     async exportText(id, format) {
+      if (format === "html" || format === "obsidian")
+        return previewReport(lookup(id), format);
       return {
         path: "Демо · " + id + "." + format,
         content: await this.clean(id),
@@ -389,14 +467,7 @@ export function preview(): Bridge {
         );
       undo.delete(token);
     },
-    async templates() {
-      return ["Обычный", "Кратко", "Протокол", "План действий"].map((name) => ({
-        id: name,
-        name,
-        builtin: true,
-        description: "",
-      }));
-    },
+    templates: studio.templates,
     async quick(id, kind) {
       const m = lookup(id);
       return {
@@ -772,9 +843,12 @@ export function preview(): Bridge {
       );
     },
     async generate(m, template) {
+      const selected = (await studio.templates()).find(
+        (t) => t.id === template,
+      );
       return (
         "## " +
-        template +
+        (selected?.name ?? template) +
         "\n\n" +
         (decisions(m).join("\n") ||
           m.segments.map((s) => s.text).join(" ") ||

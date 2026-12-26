@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -25,11 +25,12 @@ import {
   type Meeting,
 } from "../model";
 import { Editor, Find } from "./Editor";
-import { Transcript } from "./Transcript";
+import { TalkBar, talkTime, Transcript } from "./Transcript";
 import type { QuickKind } from "../api/desktop";
 import { Choices, Modal, Prose } from "./Common";
 import { Template } from "./Compare";
 import { AnalyzeModal } from "./AnalyzeModal";
+import { FollowUpModal } from "./FollowUpModal";
 
 function withoutAttachment(markdown: string, path: string) {
   return markdown.replace(
@@ -51,6 +52,16 @@ const formats = [
   "Решения и задачи",
   "Транскрипт",
   "Для Loop / Slack / Telegram",
+];
+const exportFormats = [
+  ["txt", "TXT"],
+  ["md", "Markdown"],
+  ["srt", "SRT"],
+  ["vtt", "VTT"],
+  ["csv", "CSV"],
+  ["json", "JSON"],
+  ["html", "HTML-отчёт (печать / PDF)"],
+  ["obsidian", "Obsidian Markdown"],
 ];
 function formatted(m: Meeting, i: number) {
   switch (i) {
@@ -81,12 +92,19 @@ const modes = [
   "Править мои заметки",
   "Править конспект",
 ];
-export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
+export function MeetingView({
+  m,
+  segment,
+}: {
+  m: Meeting;
+  segment?: { id: string };
+}) {
   const {
     api,
     library,
     templates,
     enqueue,
+    waitForSaves,
     replace,
     policy,
     save,
@@ -126,9 +144,18 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
   const [menu, setMenu] = useState("");
   const [target, setTarget] = useState(segment);
   const [split, toggle] = useState(!!segment);
+  const stats = useMemo(
+    () => talkTime(m.segments, m.duration),
+    [m.segments, m.duration],
+  );
+  useEffect(() => {
+    setTarget(segment);
+    if (segment) toggle(true);
+  }, [segment]);
   const [find, setFind] = useState(false);
   const [comparison, compare] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [followUp, setFollowUp] = useState(false);
   const [syncingCloud, setSyncingCloud] = useState(false);
   const [confirmAudioDelete, setConfirmAudioDelete] = useState(false);
   const [generating, setGenerating] = useState(false);
@@ -278,9 +305,12 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
             />
             <span className="grow" />
             <div className="popup line split">
-              <button onClick={() => copy(m.summary)}>
+              <button
+                disabled={!m.summary && !m.notes}
+                onClick={() => copy(m.summary || m.notes)}
+              >
                 <Copy />
-                Копировать конспект
+                {m.summary ? "Копировать конспект" : "Копировать заметки"}
               </button>
               <button
                 aria-expanded={menu === "copy"}
@@ -291,6 +321,14 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
               </button>
               {menu === "copy" && (
                 <div className="menu panel">
+                  <button
+                    onClick={() => {
+                      setMenu("");
+                      setFollowUp(true);
+                    }}
+                  >
+                    Follow-up
+                  </button>
                   <button
                     onClick={() => {
                       setMenu("");
@@ -323,19 +361,18 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
               </button>
               {menu === "export" && (
                 <div className="menu panel">
-                  {["TXT", "Markdown", "SRT", "VTT", "CSV", "JSON"].map((f) => (
+                  {exportFormats.map(([format, label]) => (
                     <button
-                      key={f}
+                      key={format}
                       onClick={() =>
                         exported(
-                          api.exportText(
-                            m.id,
-                            f === "Markdown" ? "md" : f.toLowerCase(),
+                          waitForSaves().then(() =>
+                            api.exportText(m.id, format),
                           ),
                         )
                       }
                     >
-                      {f}
+                      {label}
                     </button>
                   ))}
                   <strong className="menu-label">Аудио WAV</strong>
@@ -420,6 +457,20 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
               {prettyDate(m.date)} · {m.time} · {Math.ceil(m.duration / 60)} мин
             </small>
             <span className="tag">{m.hybrid ? "Гибрид" : "Локально"}</span>
+            {stats.speakers.length > 0 && (
+              <button
+                className="talk-preview"
+                title={stats.speakers
+                  .map((s) => s.name + " · " + s.percent + "%")
+                  .join("\n")}
+                aria-label="Доли речи участников"
+                aria-expanded={split}
+                onClick={() => toggle(!split)}
+              >
+                <TalkBar speakers={stats.speakers} />
+                {stats.speakers.length}
+              </button>
+            )}
             {m.people.map((p) => (
               <button className="tag" key={p} onClick={() => person(p)}>
                 {p}
@@ -561,7 +612,7 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
                       <p>{evidence.text}</p>
                       <button
                         onClick={() => {
-                          setTarget(evidence.id);
+                          setTarget({ id: evidence.id });
                           toggle(true);
                           setMenu("");
                         }}
@@ -599,11 +650,19 @@ export function MeetingView({ m, segment }: { m: Meeting; segment?: string }) {
       {split && (
         <Transcript
           m={m}
-          target={m.segments.find((s) => s.id === target)}
+          stats={stats}
+          target={target}
           close={() => toggle(false)}
         />
       )}
       {find && <Find root={root} close={() => setFind(false)} />}
+      {followUp && (
+        <FollowUpModal
+          key={m.id}
+          meeting={m}
+          close={() => setFollowUp(false)}
+        />
+      )}
       {comparison && (
         <Template
           m={m}

@@ -11,6 +11,7 @@ export type Page =
 export type Segment = {
   id: string;
   seconds: number;
+  endSeconds?: number;
   speakerId?: string;
   speaker: string;
   text: string;
@@ -29,6 +30,7 @@ export type Meeting = {
   notes: string;
   summary: string;
   segments: Segment[];
+  bookmarks?: { id: string; at_ms: number; label?: string }[];
   attachments: string[];
   audio?: string;
   audioTracks?: { system: boolean; mic: boolean };

@@ -24,8 +24,15 @@ fn action(app: &AppHandle, key: &str) {
 }
 async fn dispatch(app: &AppHandle, key: &str) -> Reply<()> {
     let state = app.state::<Shared>();
+    if key == "dictate" {
+        dictation_worker::toggle_dictation(app.clone(), state, app.state()).await?;
+        return Ok(());
+    }
     let (status, busy) = {
         let mut b = state.lock().map_err(|_| "Сервис недоступен")?;
+        if b.dictation.busy() && key != "open" {
+            return Err("Сначала завершите диктовку".into());
+        }
         (b.poll(), b.import.is_some())
     };
     match key {
@@ -62,21 +69,21 @@ async fn dispatch(app: &AppHandle, key: &str) -> Reply<()> {
             let record = documents::run_quick_view(state, app.state(), id, "brief".into()).await?;
             let _ = app.emit("notetaker://notice", record.content);
         }
-        "dictate" => {
-            let _ = app.emit("notetaker://dictation-trigger", json!({"source": "hotkey"}));
-        }
         _ => open(app),
     }
     Ok(())
 }
 #[tauri::command]
 pub async fn toggle_indicator(app: AppHandle, show: bool) -> Reply<()> {
+    set_indicator(&app, show)
+}
+pub(crate) fn set_indicator(app: &AppHandle, show: bool) -> Reply<()> {
     if let Some(w) = app.get_webview_window("indicator") {
         return (if show { w.show() } else { w.hide() }).map_err(|e| e.to_string());
     }
     if show {
         WebviewWindowBuilder::new(
-            &app,
+            app,
             "indicator",
             WebviewUrl::App("index.html?window=indicator".into()),
         )
@@ -161,7 +168,8 @@ command!(pub(crate) hotkey_status()->Value,|b|{
         "hotkey":s.hotkey,
         "recap_hotkey":s.recap_hotkey,
         "bookmark_hotkey":s.bookmark_hotkey,
-        "registered":b.hotkey_error.is_none() && [&s.hotkey,&s.recap_hotkey,&s.bookmark_hotkey].iter().any(|k|!k.is_empty()),
+        "dictation_hotkey":s.dictation_hotkey,
+        "registered":b.hotkey_error.is_none() && ([&s.hotkey,&s.recap_hotkey,&s.bookmark_hotkey].iter().any(|k|!k.is_empty()) || (s.dictation_enabled && !s.dictation_hotkey.is_empty())),
         "error":b.hotkey_error
     }))
 });
@@ -198,6 +206,7 @@ pub fn setup(app: &mut tauri::App) -> Result<()> {
         .text("record", "Записать")
         .text("pause", "Пауза / продолжить")
         .text("stop", "Остановить")
+        .text("dictate", "Диктовка: начать / завершить")
         .separator()
         .text("open", "Открыть")
         .text("quit", "Выйти")
