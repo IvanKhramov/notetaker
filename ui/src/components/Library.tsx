@@ -1,8 +1,9 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Search,
   CalendarDays,
   Folder,
+  FolderPlus,
   FileText,
   AudioLines,
   Upload,
@@ -14,6 +15,7 @@ import {
   EyeOff,
   ExternalLink,
   Trash2,
+  X,
 } from "lucide-react";
 import { useWorkspace } from "../context";
 import {
@@ -24,7 +26,7 @@ import {
   type Meeting,
   type Appointment,
 } from "../model";
-import { Choices, Modal } from "./Common";
+import { Modal } from "./Common";
 
 export function Brief({
   event,
@@ -221,7 +223,27 @@ export function LibraryView() {
       return next;
     });
   }
-  const anchor = useRef<number | null>(null);
+  const anchor = useRef<string | undefined>(undefined);
+  function clearSelection() {
+    select([]);
+    anchor.current = undefined;
+  }
+  useEffect(() => {
+    if (!ids.length) return;
+    function cancel(e: KeyboardEvent) {
+      if (
+        e.key !== "Escape" ||
+        e.defaultPrevented ||
+        e.isComposing ||
+        document.querySelector("dialog[open]")
+      )
+        return;
+      e.preventDefault();
+      clearSelection();
+    }
+    document.addEventListener("keydown", cancel);
+    return () => document.removeEventListener("keydown", cancel);
+  }, [ids.length]);
   const filtered = library.meetings.filter(
     (m) => !folder || m.folder === folder || (all && searching),
   );
@@ -234,7 +256,10 @@ export function LibraryView() {
   // Shift-selection follows the visible order, including imported meetings.
   const meetings = [...byDate.values()].flat();
   function toggle(i: number, range: boolean) {
-    const start = range && anchor.current !== null ? anchor.current : i;
+    const previous = range
+      ? meetings.findIndex((m) => m.id === anchor.current)
+      : -1;
+    const start = previous < 0 ? i : previous;
     const block = meetings
       .slice(Math.min(start, i), Math.max(start, i) + 1)
       .map((m) => m.id);
@@ -243,14 +268,13 @@ export function LibraryView() {
         ? ids.filter((id) => !block.includes(id))
         : [...new Set([...ids, ...block])],
     );
-    if (!range) anchor.current = i;
+    if (previous < 0) anchor.current = meetings[i].id;
   }
   function move(to: string) {
     meetings
       .filter((m) => ids.includes(m.id))
       .forEach((m) => save(m, { folder: to }));
-    select([]);
-    anchor.current = null;
+    clearSelection();
   }
   if (searching) {
     const results = filtered.flatMap((m) => {
@@ -400,45 +424,6 @@ export function LibraryView() {
             )}
           </div>
         )}
-      {!!ids.length && (
-        <div className="line bulk wrap">
-          <strong>Выбрано · {ids.length}</strong>
-          <Folder />
-          <Choices
-            label="Переместить"
-            value="Переместить"
-            options={["Переместить", ...library.folders, ""]}
-            change={move}
-          />
-          <button onClick={() => setNew(true)}>Новая папка</button>
-          <button
-            className="danger"
-            disabled={
-              !meetings.some(
-                (m) => ids.includes(m.id) && m.id !== recording?.id,
-              )
-            }
-            onClick={() => {
-              const selected = meetings.filter(
-                (m) => ids.includes(m.id) && m.id !== recording?.id,
-              );
-              select([]);
-              anchor.current = null;
-              trashMany(selected);
-            }}
-          >
-            <Trash2 />В корзину
-          </button>
-          <button
-            onClick={() => {
-              select([]);
-              anchor.current = null;
-            }}
-          >
-            Отмена
-          </button>
-        </div>
-      )}
       {newFolder && (
         <FolderForm
           submit={(s) => {
@@ -478,7 +463,11 @@ export function LibraryView() {
                   <button
                     className="grow meetingLink"
                     aria-description={snippet || undefined}
-                    onClick={() => open(m.id)}
+                    onClick={(e) =>
+                      ids.length
+                        ? toggle(meetings.indexOf(m), e.shiftKey)
+                        : open(m.id)
+                    }
                   >
                     <span className="line meeting-title">
                       <strong className="ellipsis" title={m.title}>
@@ -509,7 +498,7 @@ export function LibraryView() {
                     className="icon meeting-trash muted"
                     aria-label={"В корзину: " + m.title}
                     title="В корзину"
-                    disabled={recording?.id === m.id}
+                    disabled={live}
                     onClick={() => trash(m)}
                   >
                     <Trash2 />
@@ -520,6 +509,63 @@ export function LibraryView() {
           </div>
         </section>
       ))}
+      {!!ids.length && (
+        <div
+          className="batch-bar line wrap"
+          role="group"
+          aria-label="Действия с выбранными встречами"
+        >
+          <strong role="status" aria-label={`Выбрано: ${ids.length}`}>
+            Выбрано · {ids.length}
+          </strong>
+          <label className="batch-folder line">
+            <Folder />
+            <select
+              aria-label="Переместить в папку"
+              value=""
+              onChange={(e) =>
+                move(library.folders[e.target.selectedIndex - 1] ?? "")
+              }
+            >
+              <option disabled value="">
+                Переместить в папку…
+              </option>
+              {library.folders.map((folder) => (
+                <option key={folder} value={folder}>
+                  {folder}
+                </option>
+              ))}
+              <option>Без папки</option>
+            </select>
+          </label>
+          <button
+            className="batch-new"
+            title="Новая папка"
+            onClick={() => setNew(true)}
+          >
+            <FolderPlus />
+            Новая папка
+          </button>
+          <button
+            className="danger"
+            disabled={!ids.some((id) => id !== recording?.id)}
+            onClick={() => {
+              trashMany(meetings.filter((m) => ids.includes(m.id)));
+              clearSelection();
+            }}
+          >
+            <Trash2 />В корзину
+          </button>
+          <button
+            className="batch-cancel muted"
+            title="Снять выбор (Esc)"
+            onClick={clearSelection}
+          >
+            <X />
+            Отмена
+          </button>
+        </div>
+      )}
     </section>
   );
 }

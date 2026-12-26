@@ -6,6 +6,7 @@ import {
   CloudUpload,
   Download,
   Ellipsis,
+  Maximize,
   PanelRight,
   Paperclip,
   Quote,
@@ -95,9 +96,13 @@ const modes = [
 export function MeetingView({
   m,
   segment,
+  focusMode,
+  enterFocus,
 }: {
   m: Meeting;
   segment?: { id: string };
+  focusMode: boolean;
+  enterFocus: () => void;
 }) {
   const {
     api,
@@ -220,12 +225,23 @@ export function MeetingView({
   const evidence = m.segments.find((s) => s.id === m.evidence);
   useEffect(() => {
     function key(e: KeyboardEvent) {
-      if (document.querySelector("dialog[open]")) return;
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+      if (
+        e.defaultPrevented ||
+        e.isComposing ||
+        document.querySelector("dialog[open]")
+      )
+        return;
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        (e.code === "KeyF" || e.key.toLowerCase() === "f")
+      ) {
         e.preventDefault();
         setFind(true);
       }
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && (menu || find || split)) {
+        e.preventDefault();
         if (menu) setMenu("");
         else if (find) setFind(false);
         else toggle(false);
@@ -233,7 +249,7 @@ export function MeetingView({
     }
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
-  }, [menu, find]);
+  }, [menu, find, split]);
   function show(name: string) {
     setMenu(menu === name ? "" : name);
   }
@@ -304,6 +320,20 @@ export function MeetingView({
               change={(folder) => save(m, { folder })}
             />
             <span className="grow" />
+            {!focusMode && (
+              <button
+                className="icon-pill"
+                aria-label="Режим фокуса"
+                title={
+                  navigator.platform.includes("Mac")
+                    ? "Режим фокуса (⌘⇧F)"
+                    : "Режим фокуса (Ctrl+Shift+F)"
+                }
+                onClick={enterFocus}
+              >
+                <Maximize />
+              </button>
+            )}
             <div className="popup line split">
               <button
                 disabled={!m.summary && !m.notes}
