@@ -127,6 +127,9 @@ function Verification({ m }: { m: Meeting }) {
   }, [m.id, m.summary, m.segments]);
   if (!report) return null;
   const flagged = report.flagged_paragraphs;
+  const tokens = report.ungrounded_tokens ?? [];
+  const terms = report.respelled_terms ?? [];
+  const warnings = report.warnings ?? [];
   return (
     <StatusPill
       tone={flagged ? "warning" : "verified"}
@@ -137,23 +140,23 @@ function Verification({ m }: { m: Meeting }) {
         Подтверждено абзацев: {report.verified_paragraphs} из{" "}
         {report.total_paragraphs} · Уточнить: {flagged}
       </p>
-      {report.ungrounded_tokens.length > 0 && (
+      {tokens.length > 0 && (
         <div className="meetlog-issue">
           <strong>Не найдены в источниках</strong>
-          <p>{report.ungrounded_tokens.join(", ")}</p>
+          <p>{tokens.join(", ")}</p>
         </div>
       )}
-      {report.respelled_terms.length > 0 && (
+      {terms.length > 0 && (
         <div className="meetlog-issue">
           <strong>Исправлено написание</strong>
-          {report.respelled_terms.map(({ original, replacement }, index) => (
+          {terms.map(({ original, replacement }, index) => (
             <p key={index}>
               {original} → {replacement}
             </p>
           ))}
         </div>
       )}
-      {report.warnings.map((warning, index) => (
+      {warnings.map((warning, index) => (
         <p key={index}>{warning}</p>
       ))}
     </StatusPill>
@@ -263,18 +266,15 @@ export function MeetingView({
   const [cache, setCache] = useState<Partial<Record<QuickKind, string>>>({});
   const [pending, setPending] = useState(false);
   const [recovering, recover] = useState(false);
-  const [replaying, setReplaying] = useState(false);
+  const { replaying } = workspace;
   async function replay() {
     setMenu("");
-    setReplaying(true);
     try {
       await applyVocabulary(workspace, m);
       view(undefined);
       setCache({});
     } catch {
       // The workspace reports failed saves and replay errors.
-    } finally {
-      setReplaying(false);
     }
   }
   async function selectQuick(kind?: QuickKind) {

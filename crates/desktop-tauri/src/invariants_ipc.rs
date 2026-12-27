@@ -6,11 +6,49 @@ use notetaker_runtime::{
     process::{Kind, max_worker_rss_bytes},
     recording::available_space,
 };
-use std::{fs, io::ErrorKind};
+use std::{fs, io::ErrorKind, time::SystemTime};
+
+#[derive(Clone, Default)]
+pub(crate) struct RecordingCache(Arc<Mutex<Option<ActiveMeeting>>>);
+
+struct ActiveMeeting {
+    id: Uuid,
+    meeting: Meeting,
+    speaker_check: Option<(SystemTime, bool)>,
+}
+
+impl ActiveMeeting {
+    fn has_speakers(&mut self) -> Result<bool> {
+        let modified = fs::metadata(self.meeting.path().join("transcript.json"))?.modified()?;
+        if let Some((cached, present)) = self.speaker_check
+            && cached == modified
+        {
+            return Ok(present);
+        }
+        let meta = self.meeting.read_meta()?;
+        ensure!(meta.id == self.id, "Встреча заменена во время записи");
+        let present = meta.calendar_event.is_some_and(|event| {
+            event
+                .attendees
+                .iter()
+                .any(|participant| !participant.label().trim().is_empty())
+        }) || self
+            .meeting
+            .read_transcript()?
+            .speaker_identities()
+            .any(|(_, speaker)| !speaker.name.trim().is_empty());
+        self.speaker_check = Some((modified, present));
+        Ok(present)
+    }
+}
 
 #[tauri::command]
-pub(crate) async fn runtime_invariants(state: State<'_, Shared>) -> Reply<Value> {
+pub(crate) async fn runtime_invariants(
+    state: State<'_, Shared>,
+    cache: State<'_, RecordingCache>,
+) -> Reply<Value> {
     let shared = state.inner().clone();
+    let cache = cache.inner().clone();
     blocking(move || {
         let (library, status) = {
             let mut backend = shared
@@ -18,12 +56,16 @@ pub(crate) async fn runtime_invariants(state: State<'_, Shared>) -> Reply<Value>
                 .map_err(|_| anyhow::anyhow!("Сервис недоступен"))?;
             (backend.library.clone(), backend.poll_meeting())
         };
-        runtime_report(&library, &status)
+        runtime_report(&library, &status, &cache)
     })
     .await
 }
 
-fn runtime_report(library: &Library, status: &RecordingStateDto) -> Result<Value> {
+fn runtime_report(
+    library: &Library,
+    status: &RecordingStateDto,
+    cache: &RecordingCache,
+) -> Result<Value> {
     const MIB: u64 = 1024 * 1024;
     let mut snapshot = InvariantSnapshot {
         recording_active: status.phase == RecordingPhase::Recording,
@@ -35,10 +77,24 @@ fn runtime_report(library: &Library, status: &RecordingStateDto) -> Result<Value
         // The browser queue is owned by the extension, outside this process.
         ..Default::default()
     };
+    let mut active = cache
+        .0
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Сервис недоступен"))?;
     if snapshot.recording_active
         && let Some(id) = status.meeting_id
     {
-        let meeting = lookup(library, id)?;
+        if active.as_ref().is_none_or(|entry| {
+            entry.id != id || entry.meeting.path().parent() != Some(library.root())
+        }) {
+            *active = Some(ActiveMeeting {
+                id,
+                meeting: lookup(library, id)?,
+                speaker_check: None,
+            });
+        }
+        let entry = active.as_mut().expect("recording cache initialized");
+        let meeting = &entry.meeting;
         // The capture worker writes mono 16-bit PCM WAVs. Opus files already
         // have headers before the first frame, and WAV lengths finalize on close.
         let work = meeting.path().join("audio/.work");
@@ -64,38 +120,21 @@ fn runtime_report(library: &Library, status: &RecordingStateDto) -> Result<Value
             }
         }
         if snapshot.recording_elapsed_secs > 30 {
-            snapshot.has_speaker_names = meeting.read_meta()?.calendar_event.is_some_and(|event| {
-                event
-                    .attendees
-                    .iter()
-                    .any(|participant| !participant.label().trim().is_empty())
-            }) || meeting
-                .read_transcript()?
-                .speaker_identities()
-                .any(|(_, speaker)| !speaker.name.trim().is_empty());
+            snapshot.has_speaker_names = entry.has_speakers()?;
         }
+    } else {
+        *active = None;
     }
     Ok(serde_json::to_value(evaluate_invariants(&snapshot))?)
 }
 
 #[tauri::command]
-pub(crate) async fn summary_verification(state: State<'_, Shared>, id: Uuid) -> Reply<Value> {
+pub(crate) async fn summary_verification(
+    state: State<'_, Shared>,
+    id: Uuid,
+) -> Reply<Option<llm::SummaryVerification>> {
     let lib = library(&state)?;
-    blocking(move || read_verification(&lookup(&lib, id)?)).await
-}
-
-fn read_verification(meeting: &Meeting) -> Result<Value> {
-    let path = meeting.path().join("summary-verification.json");
-    let resolved = match path.canonicalize() {
-        Ok(path) => path,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Value::Null),
-        Err(error) => return Err(error.into()),
-    };
-    ensure!(
-        resolved.starts_with(meeting.path().canonicalize()?) && resolved.is_file(),
-        "Недопустимый путь к результату проверки саммари"
-    );
-    Ok(serde_json::from_slice(&fs::read(resolved)?)?)
+    blocking(move || llm::read_summary_verification(&lookup(&lib, id)?)).await
 }
 
 #[tauri::command]
@@ -145,17 +184,17 @@ mod tests {
     use notetaker_core::{Channel, Segment, Source, SpeakerId, folders::FolderSettings};
 
     #[test]
-    fn verification_is_optional_and_returns_the_original_json() -> Result<()> {
+    fn verification_is_optional_and_rejects_untyped_json() -> Result<()> {
         let root = tempfile::tempdir()?;
         let lib = Library::open(root.path())?;
         let meeting = lib.create_meeting(MeetingMeta::new("План", Utc::now()))?;
-        assert_eq!(read_verification(&meeting)?, Value::Null);
+        assert!(llm::read_summary_verification(&meeting)?.is_none());
         let path = meeting.path().join("summary-verification.json");
         let verification = json!({"claims":[{"supported":true,"sources":[1,2]}]});
         fs::write(&path, serde_json::to_vec(&verification)?)?;
-        assert_eq!(read_verification(&meeting)?, verification);
+        assert!(llm::read_summary_verification(&meeting).is_err());
         fs::write(path, b"{")?;
-        assert!(read_verification(&meeting).is_err());
+        assert!(llm::read_summary_verification(&meeting).is_err());
         Ok(())
     }
 
@@ -170,7 +209,7 @@ mod tests {
             other.path().join("transcript.json"),
             meeting.path().join("summary-verification.json"),
         )?;
-        assert!(read_verification(&meeting).is_err());
+        assert!(llm::read_summary_verification(&meeting).is_err());
         Ok(())
     }
 
@@ -187,13 +226,14 @@ mod tests {
             ..Default::default()
         };
         let meeting = lib.create_meeting(meta)?;
+        let cache = RecordingCache::default();
         let work = meeting.path().join("audio/.work");
         fs::create_dir(&work)?;
         fs::write(work.join("mic.wav"), [0; 44])?;
         #[cfg(unix)]
         fs::File::open(work.join("mic.wav"))?
             .set_modified(std::time::SystemTime::now() - Duration::from_secs(20))?;
-        let report = runtime_report(&lib, &status)?;
+        let report = runtime_report(&lib, &status, &cache)?;
         assert_eq!(report["healthy"], false);
         assert!(report["summary"].is_string());
         let issues = report["issues"].as_array().unwrap();
@@ -203,11 +243,25 @@ mod tests {
         assert_eq!(issues[1]["code"], "missing_speaker_names");
         #[cfg(unix)]
         assert_eq!(issues[2]["code"], "stale_status_heartbeat");
+        // A second scan or transcript read would fail. The unchanged mtime
+        // should reuse both the resolved path and the speaker result.
+        let transcript = meeting.path().join("transcript.json");
+        let saved = fs::read(&transcript)?;
+        let modified = fs::metadata(&transcript)?.modified()?;
+        fs::write(&transcript, b"{")?;
+        fs::File::open(&transcript)?.set_modified(modified)?;
+        let meta = meeting.path().join("meta.yaml");
+        let hidden = meeting.path().join("hidden.yaml");
+        fs::rename(&meta, &hidden)?;
+        runtime_report(&lib, &status, &cache)?;
+        fs::rename(&hidden, &meta)?;
+        fs::write(&transcript, saved)?;
         fs::write(work.join("system.wav"), [0; 46])?;
         meeting.update_transcript(|transcript| {
             transcript.rename_speaker("S1", "Анна");
         })?;
-        let report = runtime_report(&lib, &status)?;
+        fs::File::open(&transcript)?.set_modified(modified + Duration::from_secs(2))?;
+        let report = runtime_report(&lib, &status, &cache)?;
         assert!(
             report["issues"]
                 .as_array()

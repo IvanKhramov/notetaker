@@ -159,6 +159,7 @@ export function Transcript({
     undo,
     notify,
     waitForSaves,
+    replaying,
   } = useWorkspace();
   const speakers = stats.speakers.map((s) => s.name);
   const [insights, setInsights] = useState<MeetingInsights>();
@@ -340,8 +341,10 @@ export function Transcript({
   useEffect(() => {
     if (playing && time >= m.duration) play(false);
   }, [time, m.duration, playing]);
-  function setNames(names: string[]) {
-    save(m, {
+  async function setNames() {
+    const names = await api.names(m);
+    const next = {
+      ...m,
       segments: m.segments.map((s, i) => ({ ...s, speaker: names[i] })),
       people: [
         ...new Set([
@@ -349,7 +352,9 @@ export function Transcript({
           ...names,
         ]),
       ],
-    });
+    };
+    await api.save(next, m);
+    replace(next, m);
   }
   function startPlayback(player: HTMLAudioElement) {
     player.play().catch((e) => {
@@ -465,6 +470,7 @@ export function Transcript({
             <input
               key={name}
               autoFocus
+              disabled={replaying}
               aria-label="Имя спикера"
               defaultValue={name}
               onKeyDown={(e) => {
@@ -476,7 +482,7 @@ export function Transcript({
               }}
               onBlur={(e) => {
                 const next = e.target.value.trim();
-                if (next && next !== name) changeName(name, next);
+                if (!replaying && next && next !== name) changeName(name, next);
                 rename("");
               }}
             />
@@ -491,6 +497,7 @@ export function Transcript({
               <button
                 aria-label={name}
                 title={"Переименовать · " + name}
+                disabled={replaying}
                 onClick={() => rename(name)}
               >
                 <Pencil />
@@ -502,7 +509,10 @@ export function Transcript({
           Без имени ·{" "}
           {speakers.filter((s) => /^Спикер|^speaker/i.test(s)).length}
         </small>
-        <button onClick={() => api.names(m).then(setNames).catch(error)}>
+        <button
+          disabled={replaying}
+          onClick={() => enqueue(setNames).catch(() => {})}
+        >
           Имена из Толка
         </button>
       </div>
@@ -541,6 +551,7 @@ export function Transcript({
               {editing === s.id ? (
                 <textarea
                   autoFocus
+                  disabled={replaying}
                   aria-label="Текст реплики"
                   defaultValue={s.text}
                   onKeyDown={(e) => {
@@ -552,7 +563,7 @@ export function Transcript({
                   }}
                   onBlur={(e) => {
                     const text = e.target.value;
-                    if (text !== s.text) {
+                    if (!replaying && text !== s.text) {
                       suggest({
                         id: s.id,
                         text:
@@ -571,7 +582,11 @@ export function Transcript({
                   }}
                 />
               ) : (
-                <button className="turnText" onClick={() => edit(s.id)}>
+                <button
+                  className="turnText"
+                  disabled={replaying}
+                  onClick={() => edit(s.id)}
+                >
                   {marked(s)}
                 </button>
               )}

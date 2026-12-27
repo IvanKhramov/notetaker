@@ -41,8 +41,9 @@ pub use config::{
     Config, Defaults, KeySource, ModelChoice, ProviderConfig, ProviderKind, Scenario, Scenarios,
 };
 pub use enhance::{
-    EnhanceResult, TitleChange, clean_transcript_for_sharing, enhance, enhance_meeting,
-    enhance_meeting_if_unedited, enhance_meeting_verified, estimate_tokens,
+    EnhanceResult, TitleChange, clean_transcript_for_sharing, create_summary_provider, enhance,
+    enhance_meeting, enhance_meeting_if_unedited, enhance_meeting_verified, estimate_tokens,
+    summary_candidate,
 };
 pub use provider::{CompletionRequest, HttpProvider, OutputLimit, Provider};
 pub use template::{

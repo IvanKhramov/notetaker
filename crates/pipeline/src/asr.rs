@@ -20,7 +20,7 @@ pub trait Asr: Send + 'static {
         None
     }
     /// Run once after the transcript and any speaker turns are available.
-    /// Legacy and remote recognizers without timed words have nothing to save.
+    /// A replaced channel without timed words invalidates its old hypotheses.
     fn finish_final_pass(
         &self,
         meeting: &notetaker_core::Meeting,
@@ -97,10 +97,23 @@ pub(crate) fn convert_final(
             });
         }
     }
-    if !raw.is_empty() {
-        tracks.push((channel, raw));
-    }
+    // An empty track still identifies the channel replaced by this pass.
+    tracks.push((channel, raw));
     crate::session::convert(segments, channel, notetaker_core::Source::Final)
+}
+
+#[test]
+fn unworded_recovery_still_marks_the_replaced_channel() {
+    let mut tracks = Vec::new();
+    convert_final(
+        &mut tracks,
+        vec![Segment {
+            text: "new".into(),
+            ..Default::default()
+        }],
+        Channel::Mic,
+    );
+    assert!(matches!(tracks.as_slice(), [(Channel::Mic, words)] if words.is_empty()));
 }
 
 #[derive(Clone, Debug)]

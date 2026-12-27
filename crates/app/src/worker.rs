@@ -19,7 +19,7 @@ use chrono::Utc;
 use notetaker_capture::{AudioSource, Inventory, LiveOptions, inventory, live_sources};
 use notetaker_core::{Library, Meeting, MeetingMeta, Revision, Transcript};
 use notetaker_llm::{
-    Cancellation, Config, CredentialStore, OsCredentialStore, Template, create_provider,
+    Cancellation, Config, CredentialStore, OsCredentialStore, Template, create_summary_provider,
     enhance_meeting,
 };
 use notetaker_pipeline::{
@@ -1166,7 +1166,8 @@ pub fn spawn() -> (Sender<Command>, Receiver<Event>) {
                             let meta = meeting.read_meta()?;
                             let root = path.parent().context("Нет библиотеки")?;
                             let template_data = Template::load(root, &template)?;
-                            let provider = create_provider(provider, meta.mode, cancel)?;
+                            let provider =
+                                create_summary_provider(provider, meta.mode, cancel, None)?;
                             let enhance = if automatic {
                                 notetaker_llm::enhance_meeting_if_unedited
                             } else {

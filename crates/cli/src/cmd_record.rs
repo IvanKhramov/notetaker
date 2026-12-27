@@ -176,17 +176,20 @@ pub fn run(args: Args) -> Result<()> {
     let meeting = session.wait()?;
     finishing.store(true, std::sync::atomic::Ordering::Release);
     if settings.auto_summary && !args.no_summary && !cancel.is_cancelled() {
-        use notetaker_llm::{Config, Template, create_provider, enhance_meeting_if_unedited};
+        use notetaker_llm::{
+            Config, Template, create_summary_provider, enhance_meeting_if_unedited,
+        };
         let summary = (|| -> Result<()> {
             let meta = meeting.read_meta()?;
             let mode = meta.mode;
             let template_id = meta.template.as_deref().unwrap_or("general");
             let template = Template::load(library.root(), template_id)?;
             let config = Config::load()?;
-            let provider = create_provider(
+            let provider = create_summary_provider(
                 config.select_scenario(mode, notetaker_llm::Scenario::Summary, None)?,
                 mode,
                 cancel,
+                None,
             )?;
             let result = enhance_meeting_if_unedited(
                 &meeting,

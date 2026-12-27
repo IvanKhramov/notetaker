@@ -184,7 +184,10 @@ describe("Словарь", () => {
     expect(recover).not.toHaveBeenCalled();
   });
   it("разрешает повторить после ошибки и не сообщает об успехе", async () => {
-    await launch({ replay_library_vocabulary: new Error("Диск недоступен") });
+    const { api } = await launch({
+      replay_library_vocabulary: new Error("Диск недоступен"),
+    });
+    const reload = vi.spyOn(api, "load");
     vocabulary();
     click(allMeetings);
     expect(
@@ -192,6 +195,7 @@ describe("Словарь", () => {
     ).toBeVisible();
     expect(button(allMeetings)).toBeEnabled();
     expect(screen.queryByText(/Обновлено встреч/)).toBeNull();
+    expect(reload).toHaveBeenCalledOnce();
   });
   it("ждёт сохранения и не затирает правки, сделанные во время пересборки", async () => {
     let save!: () => void;
@@ -225,6 +229,66 @@ describe("Словарь", () => {
     await act(async () => finish(report));
     expect(title).toHaveValue("Новое название");
   });
+  it.each(["встречи", "библиотеки"])(
+    "отменяет пересборку %s при ошибке сохранения",
+    async (scope) => {
+      let fail!: (error: Error) => void;
+      const { api, invoke } = await launch({});
+      vi.spyOn(api, "save").mockReturnValueOnce(
+        new Promise<void>((_, reject) => {
+          fail = reject;
+        }),
+      );
+      openMeeting();
+      fireEvent.change(screen.getByLabelText("Название встречи"), {
+        target: { value: "Изменение" },
+      });
+      if (scope === "встречи") {
+        click("Ещё");
+        click(singleMeeting);
+      } else {
+        vocabulary();
+        click(allMeetings);
+      }
+      await act(async () => fail(new Error("Ошибка записи правок")));
+      expect(await screen.findByText(/Ошибка записи правок/)).toBeVisible();
+      expect(invoke.mock.calls.some(([cmd]) => cmd.startsWith("replay_"))).toBe(
+        false,
+      );
+      expect(screen.queryByText("Применяю словарь…")).toBeNull();
+    },
+  );
+  it("блокирует правку и повторную пересборку после перехода из настроек до обновления данных", async () => {
+    let finish!: (value: ReplayReport) => void;
+    const { api, library } = await launch({
+      replay_library_vocabulary: new Promise<ReplayReport>((resolve) => {
+        finish = resolve;
+      }),
+    });
+    let refresh!: (value: typeof library) => void;
+    vi.spyOn(api, "load").mockReturnValueOnce(
+      new Promise((resolve) => {
+        refresh = resolve;
+      }),
+    );
+    vocabulary();
+    click(allMeetings);
+    click("Встречи");
+    openMeeting();
+    click("Транскрипт");
+    const turn = screen.getByText(library.meetings[0].segments[0].text, {
+      selector: ".turnText",
+    });
+    expect(turn).toBeDisabled();
+    expect(button("Имена из Толка")).toBeDisabled();
+    click("Ещё");
+    expect(button("Применяю словарь…")).toBeDisabled();
+    await act(async () => finish(report));
+    expect(turn).toBeDisabled();
+    await act(async () => refresh(library));
+    expect(turn).toBeEnabled();
+    expect(button(singleMeeting)).toBeEnabled();
+  });
   it("не имитирует изменения и проверку в деморежиме", async () => {
     const { api } = await launch();
     const get = vi.spyOn(api, "getMeeting");
@@ -242,6 +306,23 @@ describe("Словарь", () => {
 });
 
 describe("Проверка конспекта", () => {
+  it("показывает счётчики без необязательных списков", async () => {
+    await launch({
+      summary_verification: {
+        ...verification,
+        ungrounded_tokens: undefined,
+        respelled_terms: null,
+        warnings: undefined,
+      },
+    });
+    openMeeting();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Уточнить (2)" }),
+    );
+    expect(
+      screen.getByRole("region", { name: "Проверка конспекта" }),
+    ).toHaveTextContent("Подтверждено абзацев: 5 из 7");
+  });
   it("раскрывает абзацы, неподтверждённые термины и исправления, закрывается по Escape", async () => {
     const { invoke } = await launch({ summary_verification: verification });
     openMeeting();

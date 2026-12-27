@@ -298,3 +298,28 @@ fn legacy_chained_aliases_stabilize_in_one_replay() {
         0
     );
 }
+
+#[test]
+fn replay_rejects_oversized_and_linked_raw_sidecars() {
+    let root = tempfile::tempdir().unwrap();
+    let library = Library::open(root.path()).unwrap();
+    let meeting = create(&library, None, vec![segment("исходное", 0, false)]);
+    let path = meeting.path().join("asr-raw.json");
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(notetaker_core::cascade::MAX_RAW_BYTES + 1)
+        .unwrap();
+    assert!(replay_meeting(&meeting, &Vocabulary::default(), false).is_err());
+    #[cfg(unix)]
+    {
+        fs::remove_file(&path).unwrap();
+        let other = root.path().join("other.json");
+        fs::write(&other, r#"{"version":1,"tracks":[]}"#).unwrap();
+        std::os::unix::fs::symlink(other, &path).unwrap();
+        assert!(replay_meeting(&meeting, &Vocabulary::default(), false).is_err());
+    }
+    assert_eq!(
+        meeting.read_transcript().unwrap().segments[0].text,
+        "исходное"
+    );
+}

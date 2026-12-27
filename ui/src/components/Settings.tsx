@@ -88,15 +88,12 @@ export function Settings({
   const workspace = useWorkspace();
   const { api, library, settings, policy, setRetentionDays, notify, error } =
     workspace;
-  const [replaying, setReplaying] = useState(false);
+  const { replaying } = workspace;
   async function replay() {
-    setReplaying(true);
     try {
       await applyVocabulary(workspace);
     } catch {
       // The workspace reports failed saves and replay errors.
-    } finally {
-      setReplaying(false);
     }
   }
   const p = library.preferences;
@@ -212,8 +209,9 @@ export function Settings({
                 <div className="vocabulary-guide">
                   <code>{"Deckhouse <= [декхаус*, дэкхаус*]"}</code>
                   <p>
-                    Звёздочка в конце заменяет любое окончание. Например,
-                    «декхаусом» и «дэкхауса» станут Deckhouse.
+                    Звёздочка в конце заменяет основные русские падежные
+                    окончания. Например, «декхаусом» и «дэкхауса» станут
+                    Deckhouse.
                   </p>
                   <p>
                     Вводите варианты произношения по одному. Термин на латинице

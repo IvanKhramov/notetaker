@@ -237,6 +237,7 @@ struct Mock<'a> {
     initial: ProviderConfig,
     changed: ProviderConfig,
     switched: AtomicBool,
+    live_switched: AtomicBool,
     requests: Mutex<Vec<String>>,
     reply: Box<dyn Fn(usize) -> String + Send + Sync + 'a>,
 }
@@ -250,6 +251,7 @@ impl<'a> Mock<'a> {
                 ..config()
             },
             switched: AtomicBool::new(false),
+            live_switched: AtomicBool::new(false),
             requests: Mutex::default(),
             reply: Box::new(reply),
         }
@@ -264,10 +266,23 @@ impl Provider for Mock<'_> {
             &self.initial
         }
     }
+    fn live_summary_config(
+        &self,
+        _: Mode,
+        _: &notetaker_core::policy::ManagedPolicy,
+    ) -> Result<Option<ProviderConfig>> {
+        Ok(self
+            .live_switched
+            .load(Ordering::SeqCst)
+            .then(|| self.changed.clone()))
+    }
     fn complete(&self, request: &CompletionRequest, _: &mut dyn FnMut(&str)) -> Result<String> {
         let mut requests = self.requests.lock().unwrap();
         requests.push(request.user.clone());
         let result = (self.reply)(requests.len());
+        if result == "switch live config" {
+            self.live_switched.store(true, Ordering::SeqCst);
+        }
         if result == "switch destination" {
             self.switched.store(true, Ordering::SeqCst);
         }
@@ -421,11 +436,13 @@ fn forced_verifier_only_receives_local_evidence_and_can_correct_multiple_facts()
 
 #[test]
 fn no_more_calls_or_writes_after_trash_local_or_destination_change() {
-    for action in ["trash", "local", "destination"] {
+    for action in ["trash", "local", "destination", "replace", "live"] {
         let (root, meeting) = fixture(vec![segment(0, 5, "текст"), segment(1200, 1201, "далее")]);
         let mock = Mock::new(|n| {
             assert_eq!(n, 1);
             match action {
+                "live" => return "switch live config".into(),
+                "replace" => meeting.update_meta(|m| m.id = Uuid::now_v7()).unwrap(),
                 "trash" => fs::rename(meeting.path(), root.path().join("trashed")).unwrap(),
                 "local" => {
                     meeting.update_meta(|m| m.mode = Mode::Local).unwrap();
@@ -452,7 +469,144 @@ fn no_more_calls_or_writes_after_trash_local_or_destination_change() {
         assert!(error.to_string().contains(match action {
             "local" => "Local",
             "trash" => "удалена",
+            "replace" => "заменена",
             _ => "модель",
         }));
     }
+}
+
+#[test]
+fn unsupported_reasons_preserve_timestamps_and_markdown() {
+    for (brief, expected) in [
+        (
+            "Выпуск перенесли, чтобы успеть. [00:10:15]",
+            "Выпуск перенесли. [00:10:15]",
+        ),
+        (
+            "**Выпуск перенесли, чтобы успеть** [00:10:15].",
+            "**Выпуск перенесли** [00:10:15].",
+        ),
+        ("`Выпуск перенесли, чтобы успеть`.", "`Выпуск перенесли`."),
+        (
+            "[Выпуск перенесли, чтобы успеть](https://example.org/a(b)).",
+            "[Выпуск перенесли](https://example.org/a(b)).",
+        ),
+        (
+            "Выпуск перенесли, чтобы успеть [запись](file.mp3).",
+            "Выпуск перенесли [запись](file.mp3).",
+        ),
+        ("Выпуск перенесли, **чтобы успеть**.", "Выпуск перенесли."),
+    ] {
+        assert_eq!(
+            without_invented_reason(brief, "Выпуск перенесли."),
+            expected
+        );
+        assert_eq!(
+            without_invented_reason(brief, "Выпуск перенесли, чтобы успеть."),
+            brief
+        );
+    }
+}
+
+#[test]
+fn preview_is_verified_but_never_published() {
+    let (_root, meeting) = fixture(vec![segment(0, 5, "установили докер")]);
+    meeting.write_enhanced("ручной текст").unwrap();
+    let id = meeting.read_meta().unwrap().id;
+    let mock = Mock::new(|_| "Docker".into());
+    let preview = notetaker_llm::summary_candidate(
+        &meeting,
+        id,
+        "general",
+        &Template::builtin("general").unwrap(),
+        &mock,
+    )
+    .unwrap();
+    assert_eq!(preview, "«докер»");
+    assert_eq!(meeting.read_enhanced().unwrap(), "ручной текст");
+    assert!(meeting.read_meta().unwrap().summary.is_none());
+    assert!(!meeting.path().join("summary-verification.json").exists());
+    assert!(
+        notetaker_llm::summary_candidate(
+            &meeting,
+            Uuid::now_v7(),
+            "general",
+            &Template::builtin("general").unwrap(),
+            &mock
+        )
+        .is_err()
+    );
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn verification_is_bound_to_the_final_markdown_and_rejects_invalid_sidecars() {
+    let (_root, meeting) = fixture(vec![segment(0, 5, "текст")]);
+    let mock = Mock::new(|_| "текст".into());
+    enhance_meeting(
+        &meeting,
+        "general",
+        &Template::builtin("general").unwrap(),
+        &mock,
+        &mut |_| {},
+    )
+    .unwrap();
+    let mut report = read_summary_verification(&meeting).unwrap().unwrap();
+    assert!(report.summary_hash.is_some());
+    meeting.write_enhanced("правка").unwrap();
+    assert!(read_summary_verification(&meeting).unwrap().is_none());
+    report.summary_hash = None;
+    notetaker_llm::write_summary_verification(&meeting, &report).unwrap();
+    assert!(read_summary_verification(&meeting).unwrap().is_none());
+    report.version = 2;
+    notetaker_llm::write_summary_verification(&meeting, &report).unwrap();
+    assert!(read_summary_verification(&meeting).is_err());
+    let path = meeting.path().join("summary-verification.json");
+    fs::File::create(path)
+        .unwrap()
+        .set_len(4 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(read_summary_verification(&meeting).is_err());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn active_policy_switch_aborts_preview_without_publishing() {
+    if let Some(policy) = std::env::var_os("NOTETAKER_TEST_PREVIEW_POLICY") {
+        let (_root, meeting) = fixture(vec![segment(0, 5, "текст")]);
+        meeting.write_enhanced("ручной текст").unwrap();
+        let mock = Mock::new(|n| {
+            assert_eq!(n, 1);
+            fs::write(&policy, "force_local_mode=true").unwrap();
+            "результат".into()
+        });
+        let error = notetaker_llm::summary_candidate(
+            &meeting,
+            meeting.read_meta().unwrap().id,
+            "general",
+            &Template::builtin("general").unwrap(),
+            &mock,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("политикой"));
+        assert_eq!(mock.requests.lock().unwrap().len(), 1);
+        assert_eq!(meeting.read_enhanced().unwrap(), "ручной текст");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("policy.toml");
+    fs::write(&path, "").unwrap();
+    assert!(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "active_policy_switch_aborts_preview_without_publishing"
+            ])
+            .env("NOTETAKER_TEST_PREVIEW_POLICY", &path)
+            .env("NOTETAKER_POLICY_PATH", &path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), "force_local_mode=true");
 }

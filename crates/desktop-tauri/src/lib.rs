@@ -964,21 +964,19 @@ async fn summary_candidate(
         let meta = m.read_meta()?;
         let selected =
             cfg.select_scenario(meta.mode, llm::Scenario::Summary, provider.as_deref())?;
-        let provider = llm::create_provider(selected, meta.mode, Cancellation::default())?;
+        let provider = llm::create_summary_provider(
+            selected,
+            meta.mode,
+            Cancellation::default(),
+            provider.as_deref(),
+        )?;
         let tpl_id = if template == "Обычный" {
             meta.template.as_deref().unwrap_or("general")
         } else {
             template_id(&template)
         };
         let tpl = llm::Template::load(lib.root(), tpl_id)?;
-        llm::enhance(
-            &meta,
-            &m.read_notes()?,
-            &m.read_transcript()?,
-            &tpl,
-            provider.as_ref(),
-            &mut |_| {},
-        )
+        llm::summary_candidate(&m, id, tpl_id, &tpl, provider.as_ref())
     })
     .await
 }
@@ -1022,7 +1020,12 @@ async fn auto_summarize(
             llm::Scenario::Summary,
             provider.as_deref(),
         )?;
-        let llm_provider = llm::create_provider(selected, meta.mode, Cancellation::default())?;
+        let llm_provider = llm::create_summary_provider(
+            selected,
+            meta.mode,
+            Cancellation::default(),
+            provider.as_deref(),
+        )?;
         let outcome =
             llm::enhance_meeting_if_unedited(&m, tpl_id, &tpl, llm_provider.as_ref(), &mut |_| {})?;
         let _ = lib.reindex_incremental();
@@ -1215,6 +1218,7 @@ pub fn run() -> Result<()> {
     let watcher_state = shared.clone();
     tauri::Builder::default()
         .manage(probe::Probe::default())
+        .manage(invariants_ipc::RecordingCache::default())
         .manage(CloudAuthCancel::default())
         .manage(downloads::Download::default())
         .manage(dictation)

@@ -123,6 +123,13 @@ pub(crate) fn finish(
             .ok(),
         tracks: Vec::new(),
     };
+    // Recovery may have audio for only one channel. Keep the other channel's
+    // hypotheses, but never retain obsolete words for a replaced channel.
+    let previous = read_asr_raw(meeting.path())?;
+    let had_raw = previous.is_some();
+    if let Some(previous) = previous {
+        doc.tracks = previous.tracks;
+    }
     let mut ordered: Vec<_> = turns.iter().collect();
     ordered.sort_by_key(|t| t.start_ms);
     let mut updates = HashMap::new();
@@ -186,9 +193,18 @@ pub(crate) fn finish(
             track.base_words.extend(base);
             track.donor_words.extend(donor);
         }
-        doc.tracks.push(track);
+        doc.tracks.retain(|old| old.channel != track.channel);
+        if !track.base_words.is_empty() || !track.donor_words.is_empty() {
+            doc.tracks.push(track);
+        }
     }
-    write_asr_raw(meeting.path(), &doc)?;
+    if doc.tracks.is_empty() {
+        if had_raw {
+            std::fs::remove_file(meeting.path().join(RAW_FILE))?;
+        }
+    } else {
+        write_asr_raw(meeting.path(), &doc)?;
+    }
     if !updates.is_empty() {
         meeting.update_transcript(|transcript| {
             for s in &mut transcript.segments {

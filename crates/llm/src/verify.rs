@@ -1,12 +1,10 @@
 //! Time-local evidence, deterministic summary checks and the verification sidecar.
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
-    io::ErrorKind,
     ops::Range,
 };
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use notetaker_core::{Meeting, Transcript};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
@@ -18,6 +16,7 @@ use crate::{CompletionRequest, Provider, ProviderConfig, enhance::input_tokens};
 pub(crate) const WINDOW_MS: u64 = 20 * 60_000;
 const MINUTE: u64 = 60_000;
 pub const TWIN_SECS: u64 = 90;
+const MAX_REPORT_BYTES: u64 = 4 * 1024 * 1024;
 const REPORT: &str = "summary-verification.json";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -30,6 +29,8 @@ pub struct RespelledTerm {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SummaryVerification {
     pub version: u32,
+    #[serde(default)]
+    pub summary_hash: Option<String>,
     pub verified_at: DateTime<Utc>,
     pub pipeline: String,
     pub destination_fingerprint: String,
@@ -42,16 +43,38 @@ pub struct SummaryVerification {
 }
 
 pub fn read_summary_verification(meeting: &Meeting) -> Result<Option<SummaryVerification>> {
-    match fs::read(meeting.path().join(REPORT)) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
+    let Some(report) = notetaker_core::read_sidecar::<SummaryVerification>(
+        meeting.path(),
+        REPORT,
+        MAX_REPORT_BYTES,
+    )?
+    else {
+        return Ok(None);
+    };
+    ensure!(
+        report.version == 1,
+        "Unsupported summary verification version"
+    );
+    let Some(hash) = &report.summary_hash else {
+        return Ok(None);
+    };
+    Ok((hash == &summary_hash(&meeting.read_enhanced()?)).then_some(report))
+}
+
+fn summary_hash(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 pub fn write_summary_verification(meeting: &Meeting, report: &SummaryVerification) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(meeting.path())?;
     serde_json::to_writer_pretty(&mut tmp, report)?;
+    ensure!(
+        tmp.as_file().metadata()?.len() <= MAX_REPORT_BYTES,
+        "Summary verification report too large"
+    );
     tmp.as_file().sync_all()?;
     tmp.persist(meeting.path().join(REPORT))?;
     Ok(())
@@ -566,6 +589,52 @@ pub fn respell_latin(
     (out, fixes)
 }
 
+// Keep references and enclosing Markdown outside the removed prose. Parser
+// offsets also cover link destinations with balanced parentheses.
+fn reason_range(sentence: &str, marker: usize) -> Range<usize> {
+    let mut start = marker;
+    let mut suffixes: Vec<_> = stamps(sentence).map(|(range, _)| range).collect();
+    for (event, span) in Parser::new(sentence).into_offset_iter() {
+        let text = &sentence[span.clone()];
+        let width = match event {
+            Event::Start(Tag::Strong) => 2,
+            Event::Start(Tag::Emphasis) => 1,
+            Event::Code(_) => text.bytes().take_while(|&b| b == b'`').count(),
+            Event::Start(Tag::Link { .. }) => 1,
+            _ => continue,
+        };
+        if span.start >= marker {
+            if matches!(event, Event::Start(Tag::Link { .. })) || first_stamp(text).is_some() {
+                suffixes.push(span);
+            }
+        } else if span.contains(&marker) {
+            if marker == span.start + width {
+                start = span.start;
+            } else {
+                let close = if matches!(event, Event::Start(Tag::Link { .. })) {
+                    text.find("](").map_or(span.end - 1, |i| span.start + i)
+                } else {
+                    span.end - width
+                };
+                suffixes.push(close..span.end);
+            }
+        }
+    }
+    let mut end = sentence.len();
+    suffixes.sort_by_key(|r| std::cmp::Reverse(r.end));
+    for range in suffixes {
+        if range.start >= marker
+            && range.end <= end
+            && sentence[range.end..end]
+                .trim_matches([' ', '.', '!', '?'])
+                .is_empty()
+        {
+            end = range.start;
+        }
+    }
+    start..sentence[..end].trim_end_matches([' ', '.', '!', '?']).len()
+}
+
 /// Keep a causal clause only when its marker and words occur together in the topic.
 pub fn without_invented_reason(brief_sentence: &str, topic_paragraph: &str) -> String {
     let lower = brief_sentence.to_lowercase();
@@ -577,24 +646,23 @@ pub fn without_invented_reason(brief_sentence: &str, topic_paragraph: &str) -> S
         .collect::<Vec<_>>();
     markers.sort_unstable();
     for (i, at) in markers.iter().copied().enumerate() {
-        let end = markers.get(i + 1).copied().unwrap_or(lower.len());
+        let range = reason_range(&lower, at);
+        let end = markers.get(i + 1).copied().unwrap_or(range.end);
         let clause = lower[at..end].trim_end_matches(|c: char| !c.is_alphanumeric());
         if !topic.match_indices(clause).any(|(i, _)| {
             !topic[..i].ends_with(char::is_alphanumeric)
                 && !topic[i + clause.len()..].starts_with(char::is_alphanumeric)
         }) {
-            let offset = brief_sentence
-                .char_indices()
-                .nth(lower[..at].chars().count())
-                .map_or(brief_sentence.len(), |(i, _)| i);
-            let head = brief_sentence[..offset].trim_end_matches([' ', ',', '—', '-', ':', ';']);
+            let original_offset = |offset: usize| {
+                brief_sentence
+                    .char_indices()
+                    .nth(lower[..offset].chars().count())
+                    .map_or(brief_sentence.len(), |(i, _)| i)
+            };
+            let head = brief_sentence[..original_offset(range.start)]
+                .trim_end_matches([' ', ',', '—', '-', ':', ';']);
             if head.contains(char::is_alphabetic) {
-                let suffix = brief_sentence
-                    .trim_end()
-                    .chars()
-                    .last()
-                    .filter(|c| matches!(c, '.' | '!' | '?'));
-                return format!("{head}{}", suffix.map_or(String::new(), |c| c.to_string()));
+                return format!("{head}{}", &brief_sentence[original_offset(range.end)..]);
             }
         }
     }
@@ -704,6 +772,7 @@ pub(crate) fn verify_summary(
 ) -> Result<(String, SummaryVerification)> {
     let mut report = SummaryVerification {
         version: 1,
+        summary_hash: None,
         verified_at: Utc::now(),
         pipeline: if verifier.is_some() {
             "verified"
@@ -817,5 +886,7 @@ pub(crate) fn verify_summary(
         }
     }
     report.verified_at = Utc::now();
-    Ok((lines.concat(), report))
+    let text = lines.concat();
+    report.summary_hash = Some(summary_hash(&text));
+    Ok((text, report))
 }

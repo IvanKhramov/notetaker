@@ -444,3 +444,41 @@ fn a_different_speaker_inside_donor_cannot_be_silently_removed_to_join_a_span() 
     donor[2].speaker = Some("s2".into());
     assert_eq!(merge_cascade(&base, &donor, &[]).words, base);
 }
+
+#[test]
+fn partial_recovery_without_words_invalidates_only_replaced_tracks() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let meeting = Library::open(root.path())?
+        .create_meeting(notetaker_core::MeetingMeta::new("Test", chrono::Utc::now()))?;
+    let old = Segment {
+        words: timed("старое"),
+        ..Default::default()
+    };
+    Dual.finish_final_pass(
+        &meeting,
+        vec![
+            (Channel::Mic, vec![old.clone()]),
+            (Channel::System, vec![old]),
+        ],
+        &[],
+    )?;
+    let previous = read_asr_raw(meeting.path())?.unwrap();
+    Dual.finish_final_pass(
+        &meeting,
+        vec![(
+            Channel::Mic,
+            vec![Segment {
+                text: "новое".into(),
+                ..Default::default()
+            }],
+        )],
+        &[],
+    )?;
+    assert_eq!(
+        read_asr_raw(meeting.path())?.unwrap().tracks,
+        previous.tracks[1..]
+    );
+    Dual.finish_final_pass(&meeting, vec![(Channel::System, vec![])], &[])?;
+    assert!(read_asr_raw(meeting.path())?.is_none());
+    Ok(())
+}

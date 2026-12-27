@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use notetaker_core::{Library, Meeting, Mode, Vocabulary, app_config::AppSettings};
 use notetaker_llm::{
-    Cancellation, Config, Scenario, Template, create_provider, enhance_meeting_if_unedited,
+    Cancellation, Config, Scenario, Template, create_summary_provider, enhance_meeting_if_unedited,
 };
 use notetaker_pipeline::{
     AsrConfig, ImportOptions, ImportSource, RecordingConfig, StopHandle, import_batch,
@@ -113,7 +113,7 @@ impl Importer {
                 let id = meta.template.as_deref().unwrap_or("general");
                 let template = Template::load(self.options.library.root(), id)?;
                 let config = Config::load()?.select_scenario(mode, Scenario::Summary, None)?;
-                let provider = create_provider(config, mode, self.cancel.clone())?;
+                let provider = create_summary_provider(config, mode, self.cancel.clone(), None)?;
                 enhance_meeting_if_unedited(
                     &meeting,
                     id,

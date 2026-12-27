@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::Parser;
 use notetaker_core::Library;
-use notetaker_llm::{Cancellation, Config, Template, create_provider, enhance_meeting};
+use notetaker_llm::{Cancellation, Config, Template, create_summary_provider, enhance_meeting};
 
 #[derive(Parser)]
 pub struct Args {
@@ -39,7 +39,7 @@ pub fn run(args: Args) -> Result<()> {
     let cancel = Cancellation::default();
     let signal = cancel.clone();
     ctrlc::set_handler(move || signal.cancel()).context("install Ctrl+C handler")?;
-    let provider = create_provider(
+    let provider = create_summary_provider(
         config.select_scenario(
             meta.mode,
             notetaker_llm::Scenario::Summary,
@@ -47,6 +47,7 @@ pub fn run(args: Args) -> Result<()> {
         )?,
         meta.mode,
         cancel,
+        args.provider.as_deref(),
     )?;
     let result = enhance_meeting(
         &meeting,

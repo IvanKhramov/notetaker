@@ -75,7 +75,7 @@ pub use model::{
     Bookmark, CaptureIssue, Channel, MeetingMeta, Mode, SCHEMA_VERSION, Segment, Source, SpeakerId,
     SummaryStamp, TitleSource, Transcript, migrate_transcript,
 };
-pub use storage::{Library, Meeting, Revision, Versioned};
+pub use storage::{Library, Meeting, Revision, Versioned, read_sidecar};
 
 /// Errors from meeting storage, schema validation, or the rebuildable index.
 #[derive(Debug, thiserror::Error)]

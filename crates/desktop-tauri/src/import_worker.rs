@@ -82,7 +82,7 @@ fn finish(
         let result = (|| -> Result<()> {
             let config = policy_config(s)?;
             let selected = config.select_scenario(meta.mode, llm::Scenario::Summary, None)?;
-            let provider = llm::create_provider(selected, meta.mode, cancel.clone())?;
+            let provider = llm::create_summary_provider(selected, meta.mode, cancel.clone(), None)?;
             let id = meta.template.as_deref().unwrap_or("general");
             let template = llm::Template::load(&s.library, id)?;
             llm::enhance_meeting_if_unedited(m, id, &template, provider.as_ref(), &mut |_| {})?;

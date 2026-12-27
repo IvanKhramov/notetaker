@@ -23,13 +23,14 @@ export type SummaryVerification = {
   total_paragraphs: number;
   verified_paragraphs: number;
   flagged_paragraphs: number;
-  ungrounded_tokens: string[];
-  respelled_terms: {
+  summary_hash?: string | null;
+  ungrounded_tokens?: string[];
+  respelled_terms?: {
     original: string;
     replacement: string;
     similarity: number;
   }[];
-  warnings: string[];
+  warnings?: string[];
 };
 
 export type ReplayReport = {
@@ -50,9 +51,9 @@ export const runtimeInvariants = () =>
   command<RuntimeInvariants>("runtime_invariants", {});
 export const summaryVerification = (id: string) =>
   command<SummaryVerification>("summary_verification", { id });
-export const replayMeetingVocabulary = (id: string) =>
+const replayMeetingVocabulary = (id: string) =>
   command<ReplayReport>("replay_meeting_vocabulary", { id });
-export const replayLibraryVocabulary = (folder: string | null = null) =>
+const replayLibraryVocabulary = (folder: string | null = null) =>
   command<ReplayReport>("replay_library_vocabulary", { folder });
 
 // Workspace.replace addresses meetings by ID only. Never copy a transcript
@@ -64,44 +65,60 @@ function uniqueMeetings(meetings: Meeting[]) {
 }
 
 export async function applyVocabulary(
-  { api, library, enqueue, waitForSaves, replace, notify }: Workspace,
+  { api, library, runReplay, replace, notify }: Workspace,
   meeting?: Meeting,
 ) {
-  await waitForSaves();
-  await enqueue(async () => {
-    const report = await (
-      meeting ? replayMeetingVocabulary(meeting.id) : replayLibraryVocabulary()
-    ).catch((error) => {
-      throw new Error("Не удалось применить словарь. " + studioError(error));
-    });
+  async function refresh() {
+    if (meeting) {
+      replace({ ...meeting, ...(await api.getMeeting(meeting.id)) }, meeting);
+      return;
+    }
+    // The library report has counts only. Refresh in one pass, retaining
+    // local state unrelated to transcript text.
+    const updated = uniqueMeetings((await api.load()).meetings);
+    const previous = uniqueMeetings(library.meetings);
+    for (const [id, current] of updated) {
+      const before = previous.get(id);
+      if (!before || !current || (before.stage ?? 4) < 4) continue;
+      const { segments } = current;
+      if (
+        segments.length !== before.segments.length ||
+        segments.some((s, i) => s.text !== before.segments[i]?.text)
+      )
+        replace({ ...before, segments }, before);
+    }
+  }
+
+  await runReplay(async () => {
+    let report: ReplayReport | null;
+    try {
+      report = await (meeting
+        ? replayMeetingVocabulary(meeting.id)
+        : replayLibraryVocabulary());
+    } catch (error) {
+      // The engine may have committed some meetings before a later failure.
+      const failure = "Не удалось применить словарь. " + studioError(error);
+      try {
+        await refresh();
+      } catch (refreshError) {
+        throw new Error(
+          failure + " Не удалось обновить данные. " + String(refreshError),
+        );
+      }
+      throw new Error(failure);
+    }
     if (!report) {
       notify("В деморежиме словарь не меняет сохранённые встречи.");
       return;
     }
-
-    try {
-      if (meeting) {
-        replace({ ...meeting, ...(await api.getMeeting(meeting.id)) }, meeting);
-      } else if (report.meetings_updated) {
-        // The library report has counts only. Refresh in one pass, retaining
-        // in-flight edits and local state unrelated to transcript text.
-        const updated = uniqueMeetings((await api.load()).meetings);
-        const previous = uniqueMeetings(library.meetings);
-        for (const [id, current] of updated) {
-          const before = previous.get(id);
-          if (!before || !current || (before.stage ?? 4) < 4) continue;
-          const { segments } = current;
-          if (
-            segments.length !== before.segments.length ||
-            segments.some((s, i) => s.text !== before.segments[i]?.text)
-          )
-            replace({ ...before, segments }, before);
-        }
+    if (meeting || report.meetings_updated) {
+      try {
+        await refresh();
+      } catch (error) {
+        throw new Error(
+          "Словарь применён, но не удалось обновить данные. " + String(error),
+        );
       }
-    } catch (error) {
-      throw new Error(
-        "Словарь применён, но не удалось обновить данные. " + String(error),
-      );
     }
 
     const scope = meeting

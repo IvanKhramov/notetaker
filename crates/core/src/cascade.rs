@@ -1,10 +1,5 @@
 //! Recording-relative word alignment shared by the final ASR pass and replay.
-use std::{
-    collections::HashMap,
-    fs::{self, File},
-    io::{self, BufReader, Read},
-    path::Path,
-};
+use std::{collections::HashMap, path::Path};
 
 use notetaker_asr_proto::english_signal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -15,20 +10,7 @@ pub const MAX_RAW_BYTES: u64 = 128 * 1024 * 1024;
 /// The pipeline reads the complete document. Replay needs only the timed
 /// hypotheses. Enforce the same file type and size limits for both views.
 pub fn read_raw<T: DeserializeOwned>(meeting_dir: &Path) -> crate::Result<Option<T>> {
-    let path = meeting_dir.join(RAW_FILE);
-    let meta = match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        other => other?,
-    };
-    if !meta.is_file() || meta.len() > MAX_RAW_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid ASR raw file").into());
-    }
-    let mut reader = BufReader::new(File::open(path)?.take(MAX_RAW_BYTES + 1));
-    let doc = serde_json::from_reader(&mut reader)?;
-    if reader.get_ref().limit() == 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "ASR raw file too large").into());
-    }
-    Ok(Some(doc))
+    crate::storage::read_sidecar(meeting_dir, RAW_FILE, MAX_RAW_BYTES)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

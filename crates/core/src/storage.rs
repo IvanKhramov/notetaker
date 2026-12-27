@@ -227,6 +227,49 @@ impl Library {
     }
 }
 
+/// Read only a direct, regular child. Check the open handle as well as the
+/// pathname and cap reads even if a writer grows the file during decoding.
+pub fn read_sidecar<T: serde::de::DeserializeOwned>(
+    dir: &Path,
+    name: &str,
+    limit: u64,
+) -> Result<Option<T>> {
+    use std::io::{self, BufReader, Read};
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid meeting sidecar");
+    if Path::new(name).file_name() != Some(name.as_ref()) || !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(invalid().into());
+    }
+    let path = dir.join(name);
+    let meta = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    if !meta.is_file()
+        || meta.len() > limit
+        || path.canonicalize()?.parent() != Some(&dir.canonicalize()?)
+    {
+        return Err(invalid().into());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(invalid().into());
+    }
+    let mut reader = BufReader::new(file.take(limit.saturating_add(1)));
+    let doc = serde_json::from_reader(&mut reader)?;
+    if reader.get_ref().limit() == 0 {
+        return Err(invalid().into());
+    }
+    Ok(Some(doc))
+}
+
 impl Meeting {
     pub fn path(&self) -> &Path {
         &self.path
@@ -430,10 +473,21 @@ impl Meeting {
         })
     }
     pub fn save_notes(&self, text: &str, expected: Revision) -> Result<Revision> {
-        self.save_checked("notes.md", text.as_bytes(), expected)
+        self.save_checked("notes.md", text.as_bytes(), expected, || Ok(()))
     }
     pub fn save_enhanced(&self, text: &str, expected: Revision) -> Result<Revision> {
-        self.save_checked("enhanced.md", text.as_bytes(), expected)
+        self.save_enhanced_guarded(text, expected, || Ok(()))
+    }
+
+    /// Run a read-only check after staging and waiting for the meeting lock,
+    /// before either the summary or a conflict copy can become visible.
+    pub fn save_enhanced_guarded(
+        &self,
+        text: &str,
+        expected: Revision,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<Revision> {
+        self.save_checked("enhanced.md", text.as_bytes(), expected, check)
     }
     /// Strict replacement: stale undo must not create a conflict copy either.
     pub fn restore_transcript(
@@ -459,13 +513,21 @@ impl Meeting {
             "transcript.json",
             &serde_json::to_vec_pretty(transcript)?,
             expected,
+            || Ok(()),
         )
     }
-    fn save_checked(&self, name: &str, bytes: &[u8], expected: Revision) -> Result<Revision> {
+    fn save_checked(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        expected: Revision,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<Revision> {
         let prepared = PreparedWrite::new(&self.path.join(name), bytes)?;
         let lock = meeting_lock(&self.path);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let _file_guard = crate::storage::lock_meeting_files(&self.path)?;
+        check()?;
         let revision = prepared.checked_persist(&self.path.join(name), bytes, expected)?;
         if matches!(name, "notes.md" | "enhanced.md") {
             self.clean_attachments_after_save();
