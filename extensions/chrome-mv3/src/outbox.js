@@ -11,15 +11,26 @@ export function recording(id, host, tabId, documentId, room, now) {
   return {
     recordingId: id, host, tabId, documentId, room, startedAtMs: now,
     state: 'live', lastSeen: now, lastOnline: now, nextOrder: 1,
-    ackedOrder: 0, sentOrder: 0, bytes: 0, flight: null, source: 'unknown', tabAudio: false,
+    ackedOrder: 0, sentOrder: 0, bytes: 0, lifetimePcmBytes: 0,
+    flight: null, source: 'unknown', tabAudio: false,
   };
 }
 
 export function append(r, all, packet) {
   if (r.state === 'stopped') throw new Error('Запись уже завершена');
   const { pcm, ...meta } = packet;
+  const unscoped = packet.trackId === '' && ['event', 'quality', 'stop'].includes(packet.kind);
+  if (!unscoped && (typeof packet.trackId !== 'string' || !/^[A-Za-z0-9_-]{1,96}$/.test(packet.trackId))) {
+    throw new Error('Некорректный идентификатор дорожки');
+  }
   const order = r.nextOrder;
-  const bytes = jsonSize({ ...meta, order }) + (pcm?.byteLength || 0);
+  const pcmBytes = pcm?.byteLength || 0;
+  const bytes = jsonSize({ ...meta, order }) + pcmBytes;
+  // Older queues have only the stored size. Count it conservatively until the next recording.
+  const lifetimePcmBytes = (r.lifetimePcmBytes ?? r.bytes) + pcmBytes;
+  if (pcmBytes && lifetimePcmBytes > LIMIT.call) {
+    throw new Error('Достигнут лимит аудио на запись (128 МиБ).');
+  }
   const reserve = rec => rec.state === 'stopped' ||
     (rec.recordingId === r.recordingId && packet.kind === 'stop') ? 0 : stopReserve;
   const profile = all.reduce((sum, rec) => sum + rec.bytes + reserve(rec), 0);
@@ -27,6 +38,7 @@ export function append(r, all, packet) {
     throw new Error('В очереди нет места. Проверьте подключение Notetaker.');
   }
   r.bytes += bytes;
+  r.lifetimePcmBytes = lifetimePcmBytes;
   r.nextOrder++;
   if (packet.kind === 'stop') {
     r.state = 'stopped';
@@ -85,9 +97,14 @@ export function accept(r, ack, rows, now) {
   }
   r.ackedOrder = ack.ackedOrder;
   r.bytes -= rows.reduce((total, p) => total + p.bytes, 0);
+  r.lifetimePcmBytes ??= ack.acceptedBytes + r.bytes;
   r.lastOnline = now;
   r.flight = null;
   return true;
+}
+
+export function startPacket(ts) {
+  return { kind: 'event', trackId: '', ts, latestTs: ts, sampleRate: 0, payload: { event: 'start' } };
 }
 
 export function stopPacket(ts) {
@@ -168,10 +185,7 @@ export const outbox = {
         throw new Error('В этой вкладке уже есть запись');
       }
       records.add(r);
-      packets.add(append(r, [...all, r], {
-        kind: 'event', trackId: '', ts: r.startedAtMs, latestTs: r.startedAtMs,
-        sampleRate: 0, payload: { event: 'start' },
-      }));
+      packets.add(append(r, [...all, r], startPacket(r.startedAtMs)));
       records.put(r);
       return r;
     });

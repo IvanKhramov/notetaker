@@ -53,16 +53,27 @@ test('clock jump flushes a partial packet only beyond ±40 ms', () => {
 
 test('soft gate admits threshold, retains just one pre-roll and clears on digital mute', () => {
   const gate = new SoftGate();
-  assert.deepEqual(gate.push(1, 0.001), []);
-  assert.deepEqual(gate.push(2, 0.00315), []);
-  assert.deepEqual(gate.push(3, THRESHOLD), [2, 3]);
-  gate.push(4, 0.001);
-  assert.deepEqual(gate.push(5, 0), []);
-  assert.deepEqual(gate.push(6, 0.01), [6]);
+  const quiet = { pcm: Int16Array.of(0, 32).buffer };
+  const nearby = { pcm: Int16Array.of(103).buffer };
+  const speech = { pcm: Int16Array.of(104).buffer };
+  assert.deepEqual(gate.push(quiet, 0.001), []);
+  assert.deepEqual(gate.push(nearby, 0.00315), []);
+  assert.deepEqual(gate.push(speech, THRESHOLD), [nearby, speech]);
+  gate.push(quiet, 0.001);
+  assert.deepEqual(gate.push({ pcm: new ArrayBuffer(2) }, 0), []);
+  assert.deepEqual(gate.push(speech, 0.01), [speech]);
   const packets = [];
   const pipeline = new AudioPipeline(p => packets.push(p));
   pipeline.push([samples(16000, -0.001)], 16000, 0);
   pipeline.push([samples(16000, 0)], 16000, 1000);
   pipeline.push([samples(16000)], 16000, 2000);
   assert.deepEqual(packets.map(p => p.ts), [2000]);
+});
+
+test('sub-quantization noise cannot become an all-zero pre-roll before speech', () => {
+  const packets = [];
+  const pipeline = new AudioPipeline(p => packets.push(p));
+  pipeline.push([samples(16000, 1e-6)], 16000, 0);
+  pipeline.push([samples(16000)], 16000, 1000);
+  assert.deepEqual(packets.map(p => p.ts), [1000]);
 });

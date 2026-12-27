@@ -1,7 +1,7 @@
 use notetaker_pipeline::browser_ingest::{
-    AttributionSource::*, BrowserInboxSummary, JitterSample, MixTrack, SlotOwner, attribute_word,
-    mix_tracks_windowed, pending_browser_recordings, serve_native_messaging, stream_delay_ms,
-    validate_extension_id,
+    AttributionSource::*, AudioIndex, BrowserInboxSummary, JitterSample, MixTrack, SlotOwner,
+    attribute_word, mix_tracks_windowed, pending_browser_recordings, serve_native_messaging,
+    stream_delay_ms, validate_extension_id,
 };
 use serde_json::{Value, json};
 use std::{
@@ -11,7 +11,7 @@ use std::{
 };
 
 fn packet(order: u64, kind: &str, ts: u64) -> Value {
-    json!({"order":order, "kind":kind, "trackId":"r_1", "ts":ts, "latestTs":ts+3, "sampleRate":16000,
+    json!({"order":order, "kind":kind, "trackId":"r_1", "ts":ts as f64, "latestTs":(ts+3) as f64, "sampleRate":16000,
         "payload":{"source":"browser","value":order}})
 }
 
@@ -69,9 +69,9 @@ fn framed_ping_batch_replay_and_partial_overlap() {
     );
     assert!(!root.join(".notetaker").exists());
     let first = batch(vec![
-        audio(0, 1000),
-        packet(1, "event", 1001),
-        packet(2, "quality", 1002),
+        audio(1, 1000),
+        packet(2, "event", 1001),
+        packet(3, "quality", 1002),
     ]);
     let replies = send(
         root,
@@ -85,29 +85,30 @@ fn framed_ping_batch_replay_and_partial_overlap() {
     );
     assert_eq!(
         replies[1],
-        json!({"v":2,"type":"ack","recordingId":"call-1","ackedOrder":2,"acceptedBytes":96})
+        json!({"v":2,"type":"ack","recordingId":"call-1","ackedOrder":3,"acceptedBytes":96})
     );
     assert_eq!(replies[1], replies[2]);
     let d = dir(root);
     assert_eq!(fs::read(d.join("r_1.pcm")).unwrap(), [1, 0, 2].repeat(32));
-    let next = batch(vec![packet(2, "quality", 1002), audio(3, 1003)]);
+    let next = batch(vec![packet(3, "quality", 1002), audio(4, 1003)]);
     let replies = send(root, &[next, first]).unwrap();
     assert_eq!(replies[0], replies[1]);
     assert_eq!(replies[0]["acceptedBytes"], 192);
-    assert_eq!(replies[0]["ackedOrder"], 3);
+    assert_eq!(replies[0]["ackedOrder"], 4);
     let idx = rows(d.join("r_1.idx.ndjson"));
     assert_eq!(idx.len(), 2);
     assert_eq!(
         idx[1],
-        json!({"order":3,"ts":1003,"latest_ts":1006,"sample_offset":48,"samples":48})
+        json!({"order":4,"ts":1003.0,"latest_ts":1006.0,"sample_offset":48,"samples":48,
+            "payload":{"source":"browser","value":4}})
     );
     assert_eq!(
         rows(d.join("events.ndjson")),
-        vec![packet(1, "event", 1001)]
+        vec![packet(2, "event", 1001)]
     );
     assert_eq!(
         rows(d.join("quality.ndjson")),
-        vec![packet(2, "quality", 1002)]
+        vec![packet(3, "quality", 1002)]
     );
     let total = [
         "r_1.pcm",
@@ -189,12 +190,12 @@ fn late_stop_clips_exactly_and_replays_interrupted_stop_renames() {
     let idx = rows(d.join("r_1.idx.ndjson"));
     assert_eq!(idx.len(), 2);
     assert_eq!(idx[1]["samples"], 32);
-    assert_eq!(idx[1]["latest_ts"], 1005);
-    assert_eq!(rows(d.join("events.ndjson"))[0]["latestTs"], 1005);
+    assert_eq!(idx[1]["latest_ts"], 1005.0);
+    assert_eq!(rows(d.join("events.ndjson"))[0]["latestTs"], 1005.0);
     assert!(rows(d.join("quality.ndjson")).is_empty());
     let checkpoint = d.join(".browser.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&checkpoint).unwrap()).unwrap();
-    assert_eq!(state["stopped_at_ms"], 1005);
+    assert_eq!(state["stopped_at_ms"], 1005.0);
     assert_eq!(state["track_sizes"]["r_1.pcm"], 160);
     state["clips"] = json!(["r_1.pcm", "r2.pcm"]);
     fs::rename(d.join("r_1.pcm"), d.join(".clip-r_1.pcm")).unwrap();
@@ -232,7 +233,8 @@ fn rejects_invalid_ids_before_creating_any_inbox() {
         msg["recordingId"] = json!(id);
         assert!(send(tmp.path(), &[msg]).is_err());
         let mut msg = batch(vec![audio(1, 1000), packet(2, "event", 1000)]);
-        msg["packets"][1]["trackId"] = json!(id);
+        let index = if id.is_empty() { 0 } else { 1 };
+        msg["packets"][index]["trackId"] = json!(id);
         assert!(send(tmp.path(), &[msg]).is_err());
     }
     assert!(!tmp.path().join(".notetaker").exists());
@@ -300,20 +302,22 @@ fn rejects_bad_frames_and_pcm_without_acknowledging_partial_batches() {
     }
     assert!(send(root, &[json!({"v":1,"type":"ping"})]).is_err());
     let mut valid = audio(1, 1000);
+    valid.as_object_mut().unwrap().remove("payload");
     valid["pcmBase64"] = json!("//8=");
     send(root, &[batch(vec![valid])]).unwrap();
     assert_eq!(fs::read(dir(root).join("r_1.pcm")).unwrap(), [255, 255]);
 }
 
 #[test]
-fn recording_cap_includes_index_and_events() {
+fn pcm_budget_allows_controls_and_finalization_at_the_limit() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     send(root, &[batch(vec![audio(1, 1000)])]).unwrap();
     let d = dir(root);
     let path = d.join(".browser.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let size = 128 * 1024 * 1024 - state["track_sizes"]["r_1.idx.ndjson"].as_u64().unwrap();
+    let size = 128 * 1024 * 1024;
+    state["accepted_bytes"] = json!(size);
     OpenOptions::new()
         .write(true)
         .open(d.join("r_1.pcm"))
@@ -322,12 +326,20 @@ fn recording_cap_includes_index_and_events() {
         .unwrap();
     state["track_sizes"]["r_1.pcm"] = json!(size);
     fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
-    assert!(send(root, &[batch(vec![packet(2, "event", 1003)])]).is_err());
-    assert!(!d.join("events.ndjson").exists());
+    assert!(send(root, &[batch(vec![audio(2, 1003)])]).is_err());
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
         state
     );
+    let controls = batch(vec![packet(2, "event", 1001), packet(3, "quality", 1002)]);
+    let stop = batch(vec![packet(4, "stop", 1003)]);
+    let replies = send(root, &[controls, stop.clone(), stop]).unwrap();
+    assert_eq!(replies[0]["ackedOrder"], 3);
+    assert_eq!(replies[1]["ackedOrder"], 4);
+    assert_eq!(replies[1]["acceptedBytes"], size);
+    assert_eq!(replies[1], replies[2]);
+    assert_eq!(rows(d.join("events.ndjson")).len(), 1);
+    assert_eq!(rows(d.join("quality.ndjson")).len(), 1);
 }
 
 #[test]
@@ -464,4 +476,86 @@ fn recover_first_batch_and_sort_before_advancing_ack() {
     assert_eq!(rows(d.join("r_1.idx.ndjson"))[0]["order"], 1);
     assert!(!d.join(".clip-r_1.pcm").exists());
     assert!(!d.join(".browser-partial-torn").exists());
+}
+
+#[test]
+fn only_acknowledges_a_contiguous_prefix_including_after_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let third = batch(vec![audio(3, 1006)]);
+    assert_eq!(
+        send(root, std::slice::from_ref(&third)).unwrap()[0]["ackedOrder"],
+        0
+    );
+    assert!(!dir(root).join(".browser.json").exists());
+    let gap = batch(vec![audio(3, 1006), audio(1, 1000), audio(1, 1000)]);
+    let replies = send(root, &[gap, third]).unwrap();
+    assert_eq!(replies[0]["ackedOrder"], 1);
+    assert_eq!(replies[0]["acceptedBytes"], 96);
+    assert_eq!(replies[1], replies[0]);
+    let fill = batch(vec![audio(3, 1006), audio(2, 1003)]);
+    let reply = send(root, &[fill]).unwrap();
+    assert_eq!(reply[0]["ackedOrder"], 3);
+    assert_eq!(reply[0]["acceptedBytes"], 288);
+    assert_eq!(rows(dir(root).join("r_1.idx.ndjson")).len(), 3);
+}
+
+#[test]
+fn rejects_invalid_clocks_orders_and_attribution_before_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for field in ["ts", "latestTs", "startedAtMs"] {
+        for value in [json!(-0.125), json!(null), json!("NaN"), json!("Infinity")] {
+            let mut msg = batch(vec![audio(1, 1000)]);
+            if field == "startedAtMs" {
+                msg[field] = value;
+            } else {
+                msg["packets"][0][field] = value;
+            }
+            assert!(send(root, &[msg]).is_err());
+        }
+    }
+    assert!(send(root, &[batch(vec![audio(0, 1000)])]).is_err());
+    for payload in [
+        json!({"streamDelayMs":-0.5}),
+        json!({"spans":[{"offsetSamples":1,"source":"dom"}]}),
+        json!({"spans":[{"offsetSamples":0,"source":"bad"}]}),
+        json!({"spans":[{"offsetSamples":0,"source":"unknown"},{"offsetSamples":48,"source":"mic"}]}),
+        json!({"spans":[{"offsetSamples":0,"source":"unknown"},{"offsetSamples":0,"source":"mic"}]}),
+    ] {
+        let mut p = audio(1, 1000);
+        p["payload"] = payload;
+        assert!(send(root, &[batch(vec![p])]).is_err());
+    }
+    assert!(!dir(root).join(".browser.json").exists());
+}
+
+#[test]
+fn stop_retains_only_complete_samples_and_their_speaker_spans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut p = audio(1, 1000);
+    p["ts"] = json!(1000.125);
+    p["latestTs"] = json!(1003.125);
+    p["payload"] = json!({"streamDelayMs": 5.75, "spans":[
+        {"offsetSamples":0, "source":"unknown", "speaker":null},
+        {"offsetSamples":1, "source":"single-remote", "speaker":"Ann"},
+        {"offsetSamples":2, "source":"bridge", "speaker":"Bob"}
+    ]});
+    let mut stop = packet(2, "stop", 1000);
+    stop["ts"] = json!(1000.28125);
+    stop["latestTs"] = stop["ts"].clone();
+    send(root, &[batch(vec![p]), batch(vec![stop])]).unwrap();
+    let d = dir(root);
+    assert_eq!(fs::read(d.join("r_1.pcm")).unwrap(), [1, 0, 2, 1]);
+    let index: AudioIndex =
+        serde_json::from_slice(&fs::read(d.join("r_1.idx.ndjson")).unwrap()).unwrap();
+    assert_eq!(index.samples, 2);
+    assert_eq!(index.latest_ts, 1000.25);
+    let payload = index.payload.unwrap();
+    assert_eq!(payload.stream_delay_ms, Some(5.75));
+    assert_eq!(payload.spans.len(), 2);
+    assert_eq!(payload.spans[0].speaker, None);
+    assert_eq!(payload.spans[1].source, SingleRemote);
+    assert_eq!(payload.spans[1].speaker.as_deref(), Some("Ann"));
 }

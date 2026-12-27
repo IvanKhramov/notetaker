@@ -12,7 +12,7 @@ use tempfile::NamedTempFile;
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const CHECKPOINT: &str = ".browser.json";
-const SAMPLES_PER_MS: u64 = 16;
+const SAMPLES_PER_MS: f64 = 16.0;
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -27,7 +27,7 @@ struct Batch {
     v: u8,
     recording_id: String,
     host: String,
-    started_at_ms: u64,
+    started_at_ms: f64,
     packets: Vec<Packet>,
 }
 
@@ -37,8 +37,8 @@ struct Packet {
     order: u64,
     kind: Kind,
     track_id: String,
-    ts: u64,
-    latest_ts: u64,
+    ts: f64,
+    latest_ts: f64,
     sample_rate: u32,
     #[serde(skip_serializing)]
     pcm_base64: Option<String>,
@@ -56,20 +56,68 @@ enum Kind {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Index {
-    order: u64,
-    ts: u64,
-    latest_ts: u64,
-    sample_offset: u64,
-    samples: u64,
+pub struct AudioIndex {
+    pub order: u64,
+    pub ts: f64,
+    pub latest_ts: f64,
+    pub sample_offset: u64,
+    pub samples: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<AudioPayload>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioPayload {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spans: Vec<AttributionSpan>,
+    /// Median jitter delay already applied by the browser when resolving speakers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_delay_ms: Option<f64>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttributionSpan {
+    /// Packet-relative start. Ends at the next span or the retained sample count.
+    pub offset_samples: u64,
+    pub source: AttributionSource,
+    pub speaker: Option<String>,
+}
+
+impl AudioPayload {
+    fn validate(&self, samples: u64) -> Result<()> {
+        ensure!(
+            self.stream_delay_ms.is_none_or(valid_ms),
+            "invalid stream delay"
+        );
+        if let Some(first) = self.spans.first() {
+            ensure!(
+                first.offset_samples == 0
+                    && self
+                        .spans
+                        .windows(2)
+                        .all(|pair| pair[0].offset_samples < pair[1].offset_samples
+                            && pair[1].offset_samples < samples),
+                "invalid attribution span offset"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn valid_ms(ms: f64) -> bool {
+    ms.is_finite() && ms >= 0.0
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct Checkpoint {
     recording_id: String,
     host: String,
-    started_at_ms: u64,
-    stopped_at_ms: Option<u64>,
+    started_at_ms: f64,
+    stopped_at_ms: Option<f64>,
     acked_order: u64,
     accepted_bytes: u64,
     packet_count: u64,
@@ -418,10 +466,27 @@ fn load(dir: &Path, id: &str) -> Result<Option<Checkpoint>> {
     );
     let state: Checkpoint = serde_json::from_reader(File::open(path)?)?;
     ensure!(state.recording_id == id, "recording ID mismatch");
-    let mut remaining = MAX_BYTES;
+    ensure!(
+        valid_ms(state.started_at_ms)
+            && state
+                .stopped_at_ms
+                .is_none_or(|stop| valid_ms(stop) && stop >= state.started_at_ms),
+        "invalid recording timestamps"
+    );
+    ensure!(
+        state.accepted_bytes <= MAX_BYTES,
+        "invalid accepted byte count"
+    );
+    let mut remaining_pcm = state.accepted_bytes;
+    let mut remaining_metadata = MAX_BYTES;
     for (name, size) in &state.track_sizes {
         evidence_name(name)?;
-        remaining = remaining
+        let remaining = if name.ends_with(".pcm") {
+            &mut remaining_pcm
+        } else {
+            &mut remaining_metadata
+        };
+        *remaining = remaining
             .checked_sub(*size)
             .context("invalid evidence size")?;
     }
@@ -514,6 +579,7 @@ fn line(value: &impl Serialize) -> Result<Vec<u8>> {
 
 fn ingest(library: &Path, mut batch: Batch) -> Result<Checkpoint> {
     validate_id(&batch.recording_id)?;
+    ensure!(valid_ms(batch.started_at_ms), "invalid recording start");
     ensure!(
         (1..=253).contains(&batch.host.len()),
         "invalid browser host"
@@ -523,14 +589,20 @@ fn ingest(library: &Path, mut batch: Batch) -> Result<Checkpoint> {
         "invalid packet count"
     );
     for packet in &batch.packets {
-        validate_id(&packet.track_id)?;
-        ensure!(packet.latest_ts >= packet.ts, "invalid packet timestamps");
+        if packet.kind == Kind::Audio || !packet.track_id.is_empty() {
+            validate_id(&packet.track_id)?;
+        }
+        ensure!(packet.order > 0, "invalid packet order");
+        ensure!(
+            valid_ms(packet.ts) && valid_ms(packet.latest_ts) && packet.latest_ts >= packet.ts,
+            "invalid packet timestamps"
+        );
         if packet.kind == Kind::Audio {
             ensure!(packet.sample_rate == 16_000, "expected 16 kHz audio");
         }
     }
-    // Process the whole batch in order before advancing its cumulative ACK.
     batch.packets.sort_by_key(|packet| packet.order);
+    batch.packets.dedup_by_key(|packet| packet.order);
     let dir = inbox(library, true)?
         .context("missing browser inbox")?
         .join(&batch.recording_id);
@@ -558,18 +630,32 @@ fn ingest(library: &Path, mut batch: Batch) -> Result<Checkpoint> {
     );
     recover(&dir, &mut state)?;
     let mut writes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut bytes: u64 = state.track_sizes.values().sum();
+    // Bound indexes and controls separately so a full PCM budget can still be finalized.
+    let mut metadata_bytes: u64 = state
+        .track_sizes
+        .iter()
+        .filter(|(name, _)| !name.ends_with(".pcm"))
+        .map(|(_, size)| size)
+        .sum();
     let previous = state.packet_count;
     for packet in batch.packets {
-        if state.packet_count > 0 && packet.order <= state.acked_order {
+        if packet.order <= state.acked_order {
             continue;
+        }
+        if packet.order != state.acked_order + 1 {
+            break;
         }
         ensure!(state.stopped_at_ms.is_none(), "recording already stopped");
         let pcm_name = format!("{}.pcm", packet.track_id);
         let sample_offset = state.track_sizes.get(&pcm_name).copied().unwrap_or(0) / 2;
         let mut append = |name: String, data: &[u8]| -> Result<()> {
-            bytes += data.len() as u64;
-            ensure!(bytes <= MAX_BYTES, "browser recording exceeds 128 MiB");
+            if !name.ends_with(".pcm") {
+                metadata_bytes += data.len() as u64;
+                ensure!(
+                    metadata_bytes <= MAX_BYTES,
+                    "browser metadata exceeds 128 MiB"
+                );
+            }
             *state.track_sizes.entry(name.clone()).or_default() += data.len() as u64;
             writes.entry(name).or_default().extend_from_slice(data);
             Ok(())
@@ -577,16 +663,29 @@ fn ingest(library: &Path, mut batch: Batch) -> Result<Checkpoint> {
         match packet.kind {
             Kind::Audio => {
                 let pcm = decode_pcm(packet.pcm_base64.as_deref().context("missing PCM")?)?;
-                let index = Index {
+                state.accepted_bytes += pcm.len() as u64;
+                ensure!(
+                    state.accepted_bytes <= MAX_BYTES,
+                    "browser PCM exceeds 128 MiB"
+                );
+                let samples = pcm.len() as u64 / 2;
+                let payload = packet
+                    .payload
+                    .map(serde_json::from_value::<AudioPayload>)
+                    .transpose()?;
+                if let Some(payload) = &payload {
+                    payload.validate(samples)?;
+                }
+                let index = AudioIndex {
                     order: packet.order,
                     ts: packet.ts,
                     latest_ts: packet.latest_ts,
                     sample_offset,
-                    samples: pcm.len() as u64 / 2,
+                    samples,
+                    payload,
                 };
                 append(pcm_name, &pcm)?;
                 append(format!("{}.idx.ndjson", packet.track_id), &line(&index)?)?;
-                state.accepted_bytes += pcm.len() as u64;
             }
             Kind::Event => append("events.ndjson".into(), &line(&packet)?)?,
             Kind::Quality => append("quality.ndjson".into(), &line(&packet)?)?,
@@ -638,8 +737,10 @@ fn stage(dir: &Path, state: &mut Checkpoint, name: &str, file: NamedTempFile) ->
     Ok(())
 }
 
-fn stage_stop(dir: &Path, state: &mut Checkpoint, stop: u64) -> Result<()> {
-    let max_samples = (stop - state.started_at_ms).saturating_mul(SAMPLES_PER_MS);
+fn stage_stop(dir: &Path, state: &mut Checkpoint, stop: f64) -> Result<()> {
+    // Match the extension's Math.floor((cutoff - ts) * 16) for complete samples.
+    let until_stop = |ts: f64| ((stop - ts).max(0.0) * SAMPLES_PER_MS).floor() as u64;
+    let max_samples = until_stop(state.started_at_ms);
     for name in state.track_sizes.keys().cloned().collect::<Vec<_>>() {
         if name.ends_with(".pcm") {
             continue;
@@ -652,8 +753,8 @@ fn stage_stop(dir: &Path, state: &mut Checkpoint, stop: u64) -> Result<()> {
             let mut pcm = temporary(dir)?;
             let mut offset = 0;
             for row in input.lines() {
-                let mut index: Index = serde_json::from_str(&row?)?;
-                let available = stop.saturating_sub(index.ts).saturating_mul(SAMPLES_PER_MS);
+                let mut index: AudioIndex = serde_json::from_str(&row?)?;
+                let available = until_stop(index.ts);
                 index.samples = index.samples.min(available).min(max_samples - offset);
                 if index.samples == 0 {
                     continue;
@@ -673,7 +774,15 @@ fn stage_stop(dir: &Path, state: &mut Checkpoint, stop: u64) -> Result<()> {
                     "short track"
                 );
                 index.sample_offset = offset;
-                index.latest_ts = index.latest_ts.min(stop);
+                index.latest_ts = index
+                    .latest_ts
+                    .min(stop)
+                    .min(index.ts + index.samples as f64 / SAMPLES_PER_MS);
+                if let Some(payload) = &mut index.payload {
+                    payload
+                        .spans
+                        .retain(|span| span.offset_samples < index.samples);
+                }
                 offset += index.samples;
                 clipped.write_all(&line(&index)?)?;
             }
@@ -726,6 +835,7 @@ pub fn pending_browser_recordings(library: &Path) -> Result<BrowserInboxSummary>
 
 /// Declaration order is the priority used to break overlapping claims.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum AttributionSource {
     Unknown,
     Dom,

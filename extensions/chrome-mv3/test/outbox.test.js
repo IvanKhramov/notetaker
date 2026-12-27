@@ -9,6 +9,29 @@ const audio = length => ({
 });
 const ack = (id, n) => ({ v: 2, type: 'ack', recordingId: id, ackedOrder: n, acceptedBytes: 0 });
 
+test('ACK frees queue storage but never replenishes the lifetime PCM budget', () => {
+  const r = fresh('a');
+  r.lifetimePcmBytes = LIMIT.call - 8;
+  const rows = [append(r, [r], audio(8))];
+  reserve(r, rows, 2000);
+  assert.ok(accept(r, { ...ack('a', 1), acceptedBytes: LIMIT.call }, rows, 2001));
+  assert.equal(r.bytes, 0);
+  assert.equal(r.lifetimePcmBytes, LIMIT.call);
+  assert.throws(() => append(r, [r], audio(2)), /128 МиБ/);
+  assert.equal(append(r, [r], { ...stopPacket(2002), kind: 'quality' }).order, 2);
+  assert.equal(append(r, [r], stopPacket(2003)).order, 3);
+  assert.equal(r.lifetimePcmBytes, LIMIT.call);
+});
+
+test('only controls may omit the track name', () => {
+  const r = fresh('a');
+  for (const trackId of ['', 'a.b', 'x'.repeat(97), null]) {
+    assert.throws(() => append(r, [r], { ...audio(2), trackId }), /дорожки/);
+  }
+  assert.throws(() => append(r, [r], { ...stopPacket(2000), trackId: '../' }), /дорожки/);
+  assert.equal(append(r, [r], { ...stopPacket(2000), trackId: 'a_B-1' }).order, 1);
+});
+
 test('call and profile caps leave room for Stop without advancing rejected cursor', () => {
   const a = fresh('a'), b = fresh('b'), c = fresh('c');
   a.bytes = LIMIT.call - 512;

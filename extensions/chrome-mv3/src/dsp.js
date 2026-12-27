@@ -24,7 +24,7 @@ export class SoftGate {
     const previous = this.previous;
     this.reset();
     if (level >= THRESHOLD) return previous ? [previous, packet] : [packet];
-    if (level > 0) this.previous = packet;
+    if (level > 0 && new Int16Array(packet.pcm).some(sample => sample !== 0)) this.previous = packet;
     return [];
   }
 }
