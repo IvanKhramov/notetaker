@@ -3,7 +3,9 @@ use std::{path::PathBuf, time::Duration};
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 use notetaker_core::{Library, Mode, Vocabulary};
-use notetaker_llm::{Cancellation, Config, Template, create_provider, enhance_meeting_if_unedited};
+use notetaker_llm::{
+    Cancellation, Config, Template, create_summary_provider, enhance_meeting_if_unedited,
+};
 use notetaker_pipeline::{
     AsrConfig, ImportOptions, ImportProgress, ImportSource, PipelineEvent, RecordingConfig,
     StopHandle, import_batch,
@@ -125,10 +127,11 @@ pub fn run(args: Args) -> Result<()> {
                 let template_id = meta.template.as_deref().unwrap_or("general");
                 let template = Template::load(library.root(), template_id)?;
                 let config = Config::load()?;
-                let provider = create_provider(
+                let provider = create_summary_provider(
                     config.select_scenario(mode, notetaker_llm::Scenario::Summary, None)?,
                     mode,
                     cancel.clone(),
+                    None,
                 )?;
                 let result = enhance_meeting_if_unedited(
                     &meeting,

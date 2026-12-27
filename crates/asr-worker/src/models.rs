@@ -224,9 +224,9 @@ pub const LOCAL_LLM: ModelManifest = ModelManifest {
 pub fn check(id: &str) -> Result<()> {
     let root = models_dir()?;
     if id == "auto" {
-        check(GIGAAM.id)?;
-        check(PARAKEET.id)?;
-        installed(&root, &WHISPER_TINY)?;
+        for model in downloads(id)? {
+            installed(&root, model)?;
+        }
     } else if id == "diarization" {
         installed(&root, &PYANNOTE)?;
         installed(&root, &ERES2NET)?;
@@ -407,7 +407,7 @@ fn download_one(root: &Path, model: &ModelManifest) -> Result<()> {
 
 fn downloads(id: &str) -> Result<Vec<&'static ModelManifest>> {
     Ok(match id {
-        "auto" => vec![&GIGAAM, &PARAKEET, &SILERO, &WHISPER_TINY],
+        "auto" => vec![&GIGAAM, &PARAKEET, &SILERO],
         "diarization" => vec![&PYANNOTE, &ERES2NET],
         "local-llm" => vec![llama_server()?, &LOCAL_LLM],
         _ => {
@@ -711,6 +711,13 @@ mod installation_tests {
         fs::write(path.join("encoder.onnx"), b"a").unwrap();
         assert!(installed(root.path(), &manifest).is_err());
     }
+    #[test]
+    fn auto_download_does_not_require_language_identification() {
+        let ids: Vec<_> = downloads("auto").unwrap().iter().map(|m| m.id).collect();
+        assert_eq!(ids, [GIGAAM.id, PARAKEET.id, SILERO.id]);
+        assert_eq!(manifest("whisper-tiny").unwrap().id, WHISPER_TINY.id);
+    }
+
     #[test]
     fn every_released_model_is_ready_without_markers_or_a_download() {
         for model in [

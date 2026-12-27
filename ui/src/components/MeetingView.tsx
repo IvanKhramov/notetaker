@@ -21,6 +21,13 @@ import {
 } from "lucide-react";
 import { useWorkspace } from "../context";
 import {
+  applyVocabulary,
+  summaryVerification,
+  type SummaryVerification,
+} from "../api/meetlog";
+import { StatusPill } from "./Dock";
+import "../styles/meetlog-ux.css";
+import {
   relatedMeetings,
   scheduleRelationRead,
   type RelatedMeeting,
@@ -104,6 +111,58 @@ const modes = [
   "Править конспект",
 ];
 
+function Verification({ m }: { m: Meeting }) {
+  const { waitForSaves } = useWorkspace();
+  const saved = useEffectEvent(waitForSaves);
+  const [report, setReport] = useState<SummaryVerification | null>(null);
+  useEffect(() => {
+    setReport(null);
+    // Never display a previous verdict while the document is being saved.
+    return scheduleRelationRead(
+      saved,
+      () => summaryVerification(m.id),
+      setReport,
+      () => setReport(null),
+    );
+  }, [m.id, m.summary, m.segments]);
+  if (!report) return null;
+  const flagged = report.flagged_paragraphs;
+  const tokens = report.ungrounded_tokens ?? [];
+  const terms = report.respelled_terms ?? [];
+  const warnings = report.warnings ?? [];
+  return (
+    <StatusPill
+      tone={flagged ? "warning" : "verified"}
+      label={flagged ? `Уточнить (${flagged})` : "Проверено"}
+      title="Проверка конспекта"
+    >
+      <p>
+        Подтверждено абзацев: {report.verified_paragraphs} из{" "}
+        {report.total_paragraphs} · Уточнить: {flagged}
+      </p>
+      {tokens.length > 0 && (
+        <div className="meetlog-issue">
+          <strong>Не найдены в источниках</strong>
+          <p>{tokens.join(", ")}</p>
+        </div>
+      )}
+      {terms.length > 0 && (
+        <div className="meetlog-issue">
+          <strong>Исправлено написание</strong>
+          {terms.map(({ original, replacement }, index) => (
+            <p key={index}>
+              {original} → {replacement}
+            </p>
+          ))}
+        </div>
+      )}
+      {warnings.map((warning, index) => (
+        <p key={index}>{warning}</p>
+      ))}
+    </StatusPill>
+  );
+}
+
 function RelatedMeetings({ m }: { m: Meeting }) {
   const { library, open, waitForSaves, error } = useWorkspace();
   const [rows, setRows] = useState<RelatedMeeting[]>([]);
@@ -179,6 +238,7 @@ export function MeetingView({
   focusMode: boolean;
   enterFocus: () => void;
 }) {
+  const workspace = useWorkspace();
   const {
     api,
     library,
@@ -201,11 +261,22 @@ export function MeetingView({
     go,
     notify,
     error,
-  } = useWorkspace();
+  } = workspace;
   const [quick, view] = useState<QuickKind>();
   const [cache, setCache] = useState<Partial<Record<QuickKind, string>>>({});
   const [pending, setPending] = useState(false);
   const [recovering, recover] = useState(false);
+  const { replaying } = workspace;
+  async function replay() {
+    setMenu("");
+    try {
+      await applyVocabulary(workspace, m);
+      view(undefined);
+      setCache({});
+    } catch {
+      // The workspace reports failed saves and replay errors.
+    }
+  }
   async function selectQuick(kind?: QuickKind) {
     view(kind);
     if (!kind || cache[kind] !== undefined) return;
@@ -331,7 +402,7 @@ export function MeetingView({
   const stage = m.stage;
   const recovery = (
     <button
-      disabled={!!recording || recovering}
+      disabled={!!recording || recovering || replaying}
       onClick={() => {
         setMenu("");
         recover(true);
@@ -522,6 +593,19 @@ export function MeetingView({
                     Переименовать
                   </button>
                   {recovery}
+                  <button
+                    disabled={
+                      replaying ||
+                      recovering ||
+                      pending ||
+                      recording?.id === m.id ||
+                      (stage !== undefined && stage < 4)
+                    }
+                    onClick={replay}
+                    title="Обновить транскрипт без повторного распознавания аудио"
+                  >
+                    {replaying ? "Применяю словарь…" : "Пересобрать по словарю"}
+                  </button>
                   <hr />
                   {hasAudio && api.deleteAudio && (
                     <button
@@ -581,6 +665,8 @@ export function MeetingView({
                 {p}
               </button>
             ))}
+            {replaying && <small role="status">Применяю словарь…</small>}
+            {!quick && m.summary.trim() && <Verification m={m} />}
           </div>
           {m.conflict !== undefined && (
             <button className="danger" onClick={() => merge(m)}>

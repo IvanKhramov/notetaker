@@ -16,6 +16,74 @@ pub enum Kind {
     Background,
 }
 
+/// Call once per failed start, then reset after the worker recovers.
+#[derive(Debug, Default)]
+pub struct RestartBackoff {
+    exponent: u8,
+}
+
+impl RestartBackoff {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn next_delay(&mut self) -> Duration {
+        let delay = Duration::from_secs(1 << self.exponent);
+        self.exponent = (self.exponent + 1).min(5);
+        delay
+    }
+
+    pub fn reset(&mut self) {
+        self.exponent = 0;
+    }
+}
+
+/// Resident bytes, or None if the process exited or RSS is unavailable.
+#[cfg(target_os = "linux")]
+pub fn process_rss_bytes(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let rss = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+    rss.trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn process_rss_bytes(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Largest current resident set among live workers of this kind.
+pub fn max_worker_rss_bytes(kind: Kind) -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let workers: Vec<_> = registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .children
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|worker| worker.kind == kind)
+        .collect();
+    workers
+        .iter()
+        .filter_map(|worker| {
+            // Never block a status poll on shutdown. Keep the PID owned until sampled.
+            let mut state = worker.state.try_lock().ok()?;
+            if state.child.try_wait().ok()?.is_some() {
+                return None;
+            }
+            process_rss_bytes(state.child.id())
+        })
+        .max()
+}
+
 /// Prevents Windows from opening a console/terminal window for a background child.
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -312,6 +380,36 @@ impl Job {
             Ok(job)
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn restart_delays_saturate_and_reset() {
+    let mut backoff = RestartBackoff::new();
+    for seconds in [1, 2, 4, 8, 16, 32, 32, 32] {
+        assert_eq!(backoff.next_delay(), Duration::from_secs(seconds));
+    }
+    backoff.reset();
+    assert_eq!(backoff.next_delay(), Duration::from_secs(1));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn rss_is_measured_in_bytes_for_a_live_process() {
+    let rss = process_rss_bytes(std::process::id()).unwrap();
+    assert!(rss > 0 && rss.is_multiple_of(1024));
+    assert_eq!(process_rss_bytes(u32::MAX), None);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn sampling_a_worker_leaves_its_owner_in_control() {
+    let mut command = Command::new("/bin/cat");
+    command.stdin(std::process::Stdio::piped());
+    let mut child = spawn(&mut command, Kind::Asr).unwrap();
+    assert!(max_worker_rss_bytes(Kind::Asr).is_some());
+    assert!(child.try_wait().unwrap().is_none());
+    assert!(child.wait().unwrap().success());
 }
 
 #[cfg(all(test, windows))]

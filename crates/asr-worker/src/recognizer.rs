@@ -1,10 +1,9 @@
 use crate::models::{self, ModelManifest};
 use anyhow::{Context, Result, ensure};
-use notetaker_asr_proto::{AudioInput, Provider, Segment};
+use notetaker_asr_proto::{AudioInput, DonorStatus, Provider, Segment, Word, english_signal};
 use sherpa_onnx::{
-    LinearResampler, OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerModelConfig,
-    SileroVadModelConfig, SpokenLanguageIdentification, SpokenLanguageIdentificationConfig,
-    SpokenLanguageIdentificationWhisperConfig, VadModelConfig, VoiceActivityDetector,
+    LinearResampler, OfflineRecognizer, OfflineRecognizerConfig, OfflineRecognizerResult,
+    OfflineTransducerModelConfig, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector,
 };
 use std::{io::Write, path::Path};
 
@@ -13,7 +12,7 @@ pub(crate) const SAMPLE_RATE: u64 = 16_000;
 pub struct Recognizer {
     asr: OfflineRecognizer,
     english: Option<OfflineRecognizer>,
-    language_id: Option<SpokenLanguageIdentification>,
+    cascade: bool,
     language: Option<&'static str>,
     vad: VoiceActivityDetector,
 }
@@ -60,7 +59,6 @@ fn native_path(path: &Path) -> Result<String> {
 impl Recognizer {
     pub fn load(id: &str, provider: Provider, hotwords: &[String], threads: i32) -> Result<Self> {
         let provider = check_provider(provider)?;
-        models::check(id)?;
         let root = models::models_dir()?
             .canonicalize()
             .context("model directory missing; run notetaker-asr download <model_id>")?;
@@ -70,24 +68,12 @@ impl Recognizer {
         let auto = model == AsrModel::Auto;
         let primary = if auto { models::GIGAAM.id } else { id };
         let asr = load_asr(&root, primary, provider, hotwords, threads)?;
-        let (english, language_id) = if auto {
-            let english = load_asr(&root, models::PARAKEET.id, provider, hotwords, threads)?;
-            let directory = models::installed(&root, &models::WHISPER_TINY)?;
-            let config = SpokenLanguageIdentificationConfig {
-                whisper: SpokenLanguageIdentificationWhisperConfig {
-                    encoder: Some(native_path(&directory.join("tiny-encoder.int8.onnx"))?),
-                    decoder: Some(native_path(&directory.join("tiny-decoder.int8.onnx"))?),
-                    ..Default::default()
-                },
-                num_threads: threads,
-                provider: Some("cpu".into()),
-                ..Default::default()
-            };
-            let language_id = SpokenLanguageIdentification::create(&config)
-                .context("cannot create Whisper tiny language identifier")?;
-            (Some(english), Some(language_id))
+        let english = if auto {
+            // The primary and VAD are mandatory. A missing or unloadable donor
+            // must not prevent recovery of a recording.
+            load_asr(&root, models::PARAKEET.id, provider, hotwords, threads).ok()
         } else {
-            (None, None)
+            None
         };
         let vad_config = VadModelConfig {
             silero_vad: SileroVadModelConfig {
@@ -108,20 +94,21 @@ impl Recognizer {
         Ok(Self {
             asr,
             english,
-            language_id,
+            cascade: auto,
             vad,
-            language: matches!(model, AsrModel::GigaAm | AsrModel::GigaAmV4).then_some("ru"),
+            language: matches!(
+                model,
+                AsrModel::GigaAm | AsrModel::GigaAmV4 | AsrModel::Auto
+            )
+            .then_some("ru"),
         })
     }
 
     pub(crate) fn decode_calibration(&self, samples: &[f32]) -> Result<()> {
         for recognizer in std::iter::once(&self.asr).chain(self.english.as_ref()) {
-            let stream = recognizer.create_stream();
-            stream.accept_waveform(SAMPLE_RATE as i32, samples);
-            recognizer.decode(&stream);
-            stream
-                .get_result()
-                .context("recognizer returned no result")?;
+            for chunk in samples.chunks(MAX_SPEECH) {
+                decode(recognizer, chunk)?;
+            }
         }
         Ok(())
     }
@@ -133,9 +120,10 @@ impl Recognizer {
         mut progress: impl FnMut(f32) -> Result<()>,
     ) -> Result<Vec<Segment>> {
         self.vad.reset();
-        let mut segments = Vec::new();
+        let mut output = Output::default();
         let mut pending = Vec::new();
         let mut processed = 0usize;
+        let mut window_start = 0usize;
         progress(0.0)?;
         let mut feed = |samples: &[f32], total: usize| -> Result<()> {
             ensure!(
@@ -147,7 +135,15 @@ impl Recognizer {
             for chunk in pending[..count].as_chunks::<512>().0 {
                 self.vad.accept_waveform(chunk);
                 processed += chunk.len();
-                self.drain(&mut segments, offset_ms, processed)?;
+                let window_end = processed - window_start == MAX_WINDOW;
+                if window_end {
+                    self.vad.flush();
+                }
+                self.drain(&mut output, offset_ms, window_start, processed)?;
+                if window_end {
+                    self.vad.reset();
+                    window_start = processed;
+                }
                 if processed.is_multiple_of(16384) {
                     progress((processed as f32 / total.max(1) as f32).min(1.0))?;
                 }
@@ -158,11 +154,9 @@ impl Recognizer {
         match input {
             AudioInput::WavPath(path) => stream_wav(&path, &mut feed)?,
             AudioInput::Pcm {
-                samples_f32_16k_mono,
+                samples_f32_16k_mono: encoded,
             } => {
-                let samples =
-                    AudioInput::decode_pcm(&samples_f32_16k_mono).map_err(anyhow::Error::msg)?;
-                feed(&samples, samples.len())?;
+                stream_pcm(&encoded, &mut feed)?;
             }
         }
         if !pending.is_empty() {
@@ -170,56 +164,187 @@ impl Recognizer {
             processed += pending.len();
         }
         self.vad.flush();
-        self.drain(&mut segments, offset_ms, processed)?;
+        self.drain(&mut output, offset_ms, window_start, processed)?;
         progress(1.0)?;
-        Ok(segments)
+        Ok(output.segments)
     }
 
-    fn drain(&self, segments: &mut Vec<Segment>, offset_ms: u64, input_len: usize) -> Result<()> {
+    fn drain(
+        &self,
+        output: &mut Output,
+        offset_ms: u64,
+        window_start: usize,
+        processed: usize,
+    ) -> Result<()> {
         while let Some(speech) = self.vad.front() {
-            let start = usize::try_from(speech.start()).context("negative VAD start")?;
-            let end = (start + speech.samples().len()).min(input_len);
-            if start < end {
-                let samples = &speech.samples()[..end - start];
-                let lang = if let Some(identifier) = &self.language_id {
-                    let stream = identifier.create_stream();
-                    stream.accept_waveform(SAMPLE_RATE as i32, samples);
-                    let result = identifier
-                        .compute(&stream)
-                        .context("language identifier returned no result")?;
-                    // A noisy short turn may yield no language. Route it to the
-                    // primary recognizer without inventing a language tag.
-                    (!result.lang.trim().is_empty()).then_some(result.lang)
-                } else {
-                    self.language.map(str::to_owned)
-                };
-                // All non-Russian languages go to multilingual Parakeet. Keep
-                // the actual detected language rather than labelling them English.
-                let asr = if lang.as_deref().is_some_and(|lang| lang != "ru") {
-                    self.english.as_ref().unwrap_or(&self.asr)
-                } else {
-                    &self.asr
-                };
-                let stream = asr.create_stream();
-                stream.accept_waveform(SAMPLE_RATE as i32, samples);
-                asr.decode(&stream);
-                let result = stream
-                    .get_result()
-                    .context("recognizer returned no result")?;
-                let text = result.text.trim();
-                if !text.is_empty() {
-                    segments.push(Segment {
-                        start_ms: offset_ms + start as u64 * 1000 / SAMPLE_RATE,
-                        end_ms: offset_ms + end as u64 * 1000 / SAMPLE_RATE,
-                        text: text.into(),
-                        lang,
-                    });
+            let start = usize::try_from(speech.start()).context("invalid VAD start")?;
+            let length = speech
+                .samples()
+                .len()
+                .min((processed - window_start).saturating_sub(start));
+            for (i, samples) in speech.samples()[..length].chunks(MAX_SPEECH).enumerate() {
+                let first = window_start + start + i * MAX_SPEECH;
+                let start_ms = offset_ms
+                    .checked_add(first as u64 / 16)
+                    .context("timestamp overflow")?;
+                let end_ms = offset_ms
+                    .checked_add((first + samples.len()) as u64 / 16)
+                    .context("timestamp overflow")?;
+                if end_ms == start_ms {
+                    continue;
+                }
+                let base = decode(&self.asr, samples)?;
+                let donor = self
+                    .english
+                    .as_ref()
+                    .and_then(|asr| decode(asr, samples).ok());
+                let segment =
+                    hypothesis(base, donor, self.cascade, self.language, start_ms, end_ms);
+                if !segment.text.is_empty() {
+                    output.push(segment)?;
                 }
             }
             self.vad.pop();
         }
         Ok(())
     }
+}
+
+const MAX_SPEECH: usize = 29 * SAMPLE_RATE as usize;
+const MAX_WINDOW: usize = 600 * SAMPLE_RATE as usize;
+const _: () = assert!(MAX_WINDOW.is_multiple_of(512));
+
+#[derive(Default)]
+struct Output {
+    segments: Vec<Segment>,
+    bytes: usize,
+}
+
+impl Output {
+    fn push(&mut self, segment: Segment) -> Result<()> {
+        // Bound the whole response as well as the native input. Include JSON
+        // string escaping, numeric fields and per-object overhead.
+        self.bytes += 192 + 6 * segment.text.len();
+        for word in segment.words.iter().chain(&segment.donor_words) {
+            self.bytes += 100 + 6 * word.w.len();
+        }
+        ensure!(
+            self.bytes < notetaker_asr_proto::MAX_MESSAGE_BYTES - 1024,
+            "ASR result exceeds protocol limit"
+        );
+        self.segments.push(segment);
+        Ok(())
+    }
+}
+
+fn decode(asr: &OfflineRecognizer, samples: &[f32]) -> Result<OfflineRecognizerResult> {
+    ensure!(samples.len() <= MAX_SPEECH, "speech chunk too long");
+    let stream = asr.create_stream();
+    stream.accept_waveform(SAMPLE_RATE as i32, samples);
+    asr.decode(&stream);
+    stream.get_result().context("recognizer returned no result")
+}
+
+fn hypothesis(
+    base: OfflineRecognizerResult,
+    donor: Option<OfflineRecognizerResult>,
+    cascade: bool,
+    language: Option<&str>,
+    start_ms: u64,
+    end_ms: u64,
+) -> Segment {
+    let words = timed_words(&base, start_ms, end_ms);
+    let donor_words = donor
+        .as_ref()
+        .map(|r| timed_words(r, start_ms, end_ms))
+        .unwrap_or_default();
+    // A complete English utterance is useful immediately to live and v1
+    // clients. The final pass revisits both raw hypotheses after diarization.
+    let english = donor
+        .as_ref()
+        .filter(|r| english_signal(r.text.split_whitespace()).is_some());
+    Segment {
+        start_ms,
+        end_ms,
+        text: english.unwrap_or(&base).text.trim().into(),
+        lang: if english.is_some() {
+            Some("en".into())
+        } else {
+            language.map(str::to_owned)
+        },
+        words,
+        donor_words,
+        cascade: cascade.then_some(if donor.is_some() {
+            DonorStatus::Ok
+        } else {
+            DonorStatus::Failed
+        }),
+    }
+}
+
+/// Align the display text with token pieces. Sherpa may expose SentencePiece
+/// boundaries as either spaces or ▁. Never invent a uniform word grid.
+fn timed_words(result: &OfflineRecognizerResult, start: u64, end: u64) -> Vec<Word> {
+    let Some(times) = result.timestamps.as_deref() else {
+        return vec![];
+    };
+    if times.len() != result.tokens.len()
+        || times.iter().any(|t| !t.is_finite() || *t < 0.)
+        || times.windows(2).any(|t| t[1] < t[0])
+    {
+        return vec![];
+    }
+    let mut pieces = result.tokens.iter().enumerate().flat_map(|(i, token)| {
+        token
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '▁')
+            .map(move |c| (i, c))
+    });
+    let mut words = Vec::<Word>::new();
+    let timestamp = |seconds: f32| {
+        start
+            .saturating_add((seconds * 1000.).round() as u64)
+            .min(end)
+    };
+    for text in result.text.split_whitespace() {
+        let mut first = None;
+        let mut last = 0;
+        for c in text.chars() {
+            let Some((index, piece)) = pieces.next() else {
+                return vec![];
+            };
+            if !piece.eq_ignore_ascii_case(&c) && piece.to_lowercase().ne(c.to_lowercase()) {
+                return vec![];
+            }
+            first.get_or_insert(index);
+            last = index;
+        }
+        let t0_ms = timestamp(times[first.unwrap()]);
+        let duration = result
+            .durations
+            .as_ref()
+            .and_then(|d| d.get(last))
+            .copied()
+            .filter(|d| d.is_finite() && *d > 0.)
+            .unwrap_or(0.12);
+        let t1_ms = timestamp(times[last] + duration);
+        if t0_ms >= end {
+            return vec![];
+        }
+        if let Some(prev) = words.last_mut() {
+            prev.t1_ms = prev.t1_ms.min(t0_ms.max(prev.t0_ms + 1));
+        }
+        words.push(Word {
+            w: text.into(),
+            t0_ms,
+            t1_ms: t1_ms.max(t0_ms + 1),
+            conf: None,
+        });
+    }
+    if pieces.next().is_some() {
+        return vec![];
+    }
+    words
 }
 
 fn load_asr(
@@ -256,6 +381,23 @@ fn transducer_config(
         decoder: Some(native_path(&directory.join(model.files[1].0))?),
         joiner: Some(native_path(&directory.join(model.files[2].0))?),
     })
+}
+
+fn stream_pcm(encoded: &str, mut emit: impl FnMut(&[f32], usize) -> Result<()>) -> Result<()> {
+    // Sixteen base64 bytes encode three f32 samples. Decode aligned blocks
+    // without a second full PCM copy, preserving padding checks across blocks.
+    let data = encoded.trim_end_matches('=');
+    ensure!(
+        !data.contains('=') && encoded.len() - data.len() <= 2,
+        "invalid PCM padding"
+    );
+    let total = data.len() * 3 / 16;
+    for block in encoded.as_bytes().chunks(65536) {
+        let samples =
+            AudioInput::decode_pcm(std::str::from_utf8(block)?).map_err(anyhow::Error::msg)?;
+        emit(&samples, total)?;
+    }
+    Ok(())
 }
 
 /// Bounded WAV decoding; VAD owns at most one speech chunk, never a full track.
@@ -364,6 +506,82 @@ fn configure_hotwords(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture() -> OfflineRecognizerResult {
+        OfflineRecognizerResult {
+            text: "Привет мир!".into(),
+            tokens: ["▁При", "вет", " мир", "!"].map(str::to_string).into(),
+            timestamps: Some(vec![0., 0.16, 1.8, 2.0]),
+            durations: Some(vec![0.16, 0.08, 0.2, 0.16]),
+        }
+    }
+
+    #[test]
+    fn words_use_real_pieces_offsets_and_durations_or_are_omitted() {
+        let mut result = fixture();
+        let words = timed_words(&result, 1200, 3300);
+        assert_eq!(words.len(), 2);
+        assert_eq!(
+            (&*words[0].w, words[0].t0_ms, words[0].t1_ms),
+            ("Привет", 1200, 1440)
+        );
+        assert_eq!(
+            (&*words[1].w, words[1].t0_ms, words[1].t1_ms),
+            ("мир!", 3000, 3300)
+        );
+        result.durations = None;
+        assert!(timed_words(&result, 0, 3000)[0].t1_ms < 500);
+        for times in [
+            None,
+            Some(vec![0.]),
+            Some(vec![0., 1., 0., 2.]),
+            Some(vec![0., f32::NAN, 1., 2.]),
+        ] {
+            result.timestamps = times;
+            assert!(timed_words(&result, 0, 3000).is_empty());
+        }
+    }
+
+    #[test]
+    fn donor_failure_keeps_the_primary_hypothesis() {
+        let base = fixture();
+        let segment = hypothesis(base.clone(), None, true, Some("ru"), 0, 3000);
+        assert_eq!(segment.cascade, Some(DonorStatus::Failed));
+        assert_eq!(segment.text, base.text);
+        assert_eq!(segment.words.len(), 2);
+        assert!(segment.donor_words.is_empty());
+        assert_eq!(
+            hypothesis(base, None, false, Some("ru"), 0, 3000).cascade,
+            None
+        );
+    }
+
+    #[test]
+    fn pcm_and_response_allocations_are_bounded() {
+        let count = 160_017;
+        let AudioInput::Pcm {
+            samples_f32_16k_mono: data,
+        } = AudioInput::pcm(&vec![0.25; count])
+        else {
+            unreachable!()
+        };
+        let mut seen = 0;
+        stream_pcm(&data, |samples, total| {
+            assert_eq!(total, count);
+            assert!(samples.len() <= 12288);
+            assert!(samples.iter().all(|s| *s == 0.25));
+            seen += samples.len();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, count);
+        let mut output = Output {
+            bytes: notetaker_asr_proto::MAX_MESSAGE_BYTES - 1100,
+            ..Default::default()
+        };
+        assert!(output.push(Segment::default()).is_err());
+        assert!(output.segments.is_empty());
+    }
+
     #[test]
     fn hotwords_use_beam_search_and_temporary_bpe_files() {
         let directory = tempfile::tempdir().unwrap();
@@ -444,6 +662,28 @@ mod tests {
         mixed.extend(&en);
         mixed.extend(vec![0.0; 16000]);
         let recognizer = Recognizer::load("auto", Provider::Cpu, &[], 2).unwrap();
+        use sherpa_onnx::{
+            SpokenLanguageIdentification, SpokenLanguageIdentificationConfig,
+            SpokenLanguageIdentificationWhisperConfig,
+        };
+        let identifier = (|| -> Result<SpokenLanguageIdentification> {
+            let threads = 2;
+            let directory = models::installed(&root, &models::WHISPER_TINY)?;
+            let config = SpokenLanguageIdentificationConfig {
+                whisper: SpokenLanguageIdentificationWhisperConfig {
+                    encoder: Some(native_path(&directory.join("tiny-encoder.int8.onnx"))?),
+                    decoder: Some(native_path(&directory.join("tiny-decoder.int8.onnx"))?),
+                    ..Default::default()
+                },
+                num_threads: threads,
+                provider: Some("cpu".into()),
+                ..Default::default()
+            };
+            let language_id = SpokenLanguageIdentification::create(&config)
+                .context("cannot create Whisper tiny language identifier")?;
+            Ok(language_id)
+        })()
+        .unwrap();
         let decode = |asr: &OfflineRecognizer, samples: &[f32]| {
             let start = Instant::now();
             let stream = asr.create_stream();
@@ -480,7 +720,6 @@ mod tests {
                 for chunk in &chunks {
                     let (ru, g) = decode(&recognizer.asr, chunk);
                     let (multi, p) = decode(recognizer.english.as_ref().unwrap(), chunk);
-                    let identifier = recognizer.language_id.as_ref().unwrap();
                     let start = Instant::now();
                     let stream = identifier.create_stream();
                     stream.accept_waveform(16000, chunk);

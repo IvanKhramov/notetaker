@@ -155,7 +155,7 @@ fn nemo_models_accept_hotwords_and_preserve_offsets() {
 }
 
 #[test]
-#[ignore = "requires GigaAM, Parakeet, Whisper tiny and Silero VAD"]
+#[ignore = "requires GigaAM, Parakeet and Silero VAD"]
 fn auto_routes_russian_and_english_chunks_with_hotwords_and_offsets() {
     let _guard = MODEL_TEST.lock().unwrap();
     let root =

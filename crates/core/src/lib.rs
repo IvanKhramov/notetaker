@@ -1,5 +1,6 @@
 //! Meeting files are the source of truth; the SQLite search index is disposable.
 pub mod analytics;
+pub mod cascade;
 pub mod chapters;
 pub use analytics::{MeetingAnalytics, SpeakerAnalytics, analyze_meeting};
 pub use chapters::{Chapter, derive_chapters};
@@ -13,7 +14,9 @@ mod people;
 pub mod sharing;
 pub use people::{PeopleEdits, Person, person_from_name, resolve_people};
 pub mod relations;
+pub mod replay;
 pub use relations::{RelatedMeeting, TopicMention, build_topic_timeline, find_related_meetings};
+pub use replay::{ReplayStats, replay_library, replay_meeting};
 mod relationships;
 pub use relationships::{CarryOver, MeetingSummary, PersonPage, Series, decisions};
 mod digest;
@@ -56,7 +59,10 @@ pub use export_bundle::{
 };
 pub use model::{SpeakerIdentity, SpeakerNameSource, VoiceRecognition};
 pub use speakers::{MergeUndo, SpeakerStats, SpeakerTimeline, TimelineSegment};
-pub use vocabulary::{Vocabulary, VocabularyPreset, builtin_presets, normalize_russian_itn};
+pub use vocabulary::{
+    GlossaryDoc, Vocabulary, VocabularyPreset, builtin_presets, normalize_russian_itn,
+    parse_glossary_doc, serialize_glossary_doc,
+};
 pub use voices::{
     AUTOMATIC_MARGIN, AUTOMATIC_THRESHOLD, SpeakerEdit, SpeakerEditResult, SpeakerUndo,
 };
@@ -69,7 +75,7 @@ pub use model::{
     Bookmark, CaptureIssue, Channel, MeetingMeta, Mode, SCHEMA_VERSION, Segment, Source, SpeakerId,
     SummaryStamp, TitleSource, Transcript, migrate_transcript,
 };
-pub use storage::{Library, Meeting, Revision, Versioned};
+pub use storage::{Library, Meeting, Revision, Versioned, read_sidecar};
 
 /// Errors from meeting storage, schema validation, or the rebuildable index.
 #[derive(Debug, thiserror::Error)]

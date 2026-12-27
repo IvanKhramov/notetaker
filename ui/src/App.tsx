@@ -188,6 +188,8 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
   }, [page, focusMode]);
   const queue = useRef(Promise.resolve());
   const pendingSaves = useRef(new Set<Promise<void>>());
+  const replayLock = useRef(false);
+  const [replaying, setReplaying] = useState(false);
   const folderMoveSeqRef = useRef(new Map<string, number>());
   const confirmedFolderRef = useRef(new Map<string, string>());
   const folderBatch = useRef<
@@ -380,6 +382,20 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     });
     queue.current = queued;
     return next;
+  }
+  // Both entry points share a lock, including while navigating between them.
+  // Acquire it synchronously so no transcript edit can join the queue behind replay.
+  async function runReplay(work: () => Promise<void>) {
+    if (replayLock.current) return;
+    replayLock.current = true;
+    setReplaying(true);
+    try {
+      await waitForSaves();
+      await enqueue(work);
+    } finally {
+      replayLock.current = false;
+      setReplaying(false);
+    }
   }
   async function waitForSaves() {
     // The queue recovers after each error, so its tail alone can hide a failed edit.
@@ -600,6 +616,7 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
     }));
   }
   function save(m: Meeting, changes: Partial<Meeting>) {
+    if (changes.segments && replayLock.current) return;
     const next = { ...m, ...changes };
     replace(next);
     if (changes.folder !== undefined && Object.keys(changes).length === 1) {
@@ -1109,6 +1126,8 @@ function Shell({ initial, api }: { initial: Library; api: Bridge }) {
         saveCalls,
         enqueue,
         waitForSaves,
+        replaying,
+        runReplay,
         replace,
         refreshDiagnostics: () => recheck((n) => n + 1),
         importRecording: () => importPaths([]),

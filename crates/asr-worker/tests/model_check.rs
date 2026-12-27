@@ -53,6 +53,45 @@ fn model_check_requires_complete_asr_and_vad_installation() {
 }
 
 #[test]
+fn auto_readiness_matches_the_desktop_download_plan_without_whisper() {
+    let root = tempfile::tempdir().unwrap();
+    let plan = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_notetaker-asr"))
+            .args(["download-plan", "auto"])
+            .env("NOTETAKER_MODELS_DIR", root.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(!check(root.path(), "auto"));
+    let mut models = std::collections::BTreeSet::new();
+    let missing = plan();
+    for line in missing.lines() {
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        let ["NOTETAKER_DOWNLOAD_PLAN", name, size, "0"] = fields.as_slice() else {
+            panic!("unexpected plan entry: {line}");
+        };
+        let (model, _) = name.split_once('/').unwrap();
+        models.insert(model);
+        let path = root.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::File::create(path)
+            .unwrap()
+            .set_len(size.parse().unwrap())
+            .unwrap();
+    }
+    assert_eq!(
+        models.into_iter().collect::<Vec<_>>(),
+        ["gigaam-v3", "parakeet-v3", "silero-vad"]
+    );
+    assert!(check(root.path(), "auto"));
+    assert!(plan().lines().all(|line| line.ends_with(" 1")));
+    fs::write(root.path().join("silero-vad/silero_vad.onnx"), []).unwrap();
+    assert!(!check(root.path(), "auto"));
+}
+
+#[test]
 fn diarization_check_needs_both_models_and_no_asr_or_vad() {
     let root = tempfile::tempdir().unwrap();
     assert!(!check(root.path(), "diarization"));

@@ -19,6 +19,8 @@ export interface Workspace {
   importRecording: () => void;
   enqueue: (work: () => Promise<void>) => Promise<void>;
   waitForSaves: () => Promise<void>;
+  replaying: boolean;
+  runReplay: (work: () => Promise<void>) => Promise<void>;
   replace: (m: Meeting, before?: Meeting) => void;
   undo: (text: string, action: () => void) => void;
   discard: () => void;

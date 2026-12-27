@@ -43,6 +43,15 @@ pub trait Provider: Send + Sync {
     fn is_cancelled(&self) -> bool {
         false
     }
+    /// Providers selected from live settings re-resolve the summary scenario.
+    /// Injected providers need no on-disk configuration.
+    fn live_summary_config(
+        &self,
+        _mode: Mode,
+        _policy: &notetaker_core::policy::ManagedPolicy,
+    ) -> Result<Option<ProviderConfig>> {
+        Ok(None)
+    }
     /// Called before every outbound attempt, including HTTP retries.
     fn complete_checked(
         &self,

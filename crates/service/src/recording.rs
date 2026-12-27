@@ -491,6 +491,7 @@ mod tests {
                 end_ms: 100,
                 text: "restored".into(),
                 lang: None,
+                ..Default::default()
             }])
         }
     }

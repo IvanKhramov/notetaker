@@ -85,7 +85,7 @@ fn record_from_files_with_real_models() {
 }
 
 #[test]
-#[ignore = "requires both ASR models, Whisper tiny, Silero VAD and built worker"]
+#[ignore = "requires both ASR models, Silero VAD and built worker"]
 fn auto_import_persists_languages_and_vocabulary_corrections() {
     use notetaker_pipeline::{DiarizationConfig, RecordingConfig, RecordingSession};
     let root =

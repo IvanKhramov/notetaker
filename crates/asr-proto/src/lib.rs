@@ -139,13 +139,36 @@ impl Request {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Word {
+    pub w: String,
+    pub t0_ms: u64,
+    pub t1_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conf: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DonorStatus {
+    Ok,
+    Failed,
+    Skipped,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Segment {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<Word>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub donor_words: Vec<Word>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cascade: Option<DonorStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,6 +301,45 @@ pub fn clean_ranges(turns: &[SpeakerTurn], id: &str) -> Vec<TimeRange> {
     ranges
 }
 
+/// Shared by the worker's provisional whole-utterance choice and the final
+/// diarized span merger. Returns the Latin word count only for accepted speech.
+pub fn english_signal<'a>(words: impl IntoIterator<Item = &'a str>) -> Option<usize> {
+    let mut first = None;
+    let mut distinct = false;
+    let (mut count, mut latin, mut cyrillic) = (0, 0, 0);
+    for word in words {
+        let word = word
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase();
+        let letters = word.chars().filter(char::is_ascii_alphabetic).count();
+        count += usize::from(letters > 0);
+        latin += letters;
+        cyrillic += word
+            .chars()
+            .filter(|c| ('\u{0400}'..='\u{04ff}').contains(c))
+            .count();
+        match word.as_str() {
+            "privet" | "spasibo" | "horosho" | "khorosho" | "zavtra" | "proverit" | "proverim"
+            | "pozhaluysta" | "segodnya" | "davai" | "davay" | "davaite" | "davayte" | "nuzhno"
+            | "sdelat" | "pochemu" | "seychas" | "potomu" | "budet" | "vstrecha" | "vopros"
+            | "ponyatno" | "rabotaet" => return None,
+            "the" | "is" | "are" | "we" | "for" | "with" | "that" | "this" | "to" | "of" | "in"
+            | "and" | "not" | "have" | "from" | "on" | "it" | "be" | "can" | "will" | "would"
+            | "could" | "should" | "has" | "was" | "were" | "a" | "an" | "do" | "does" | "i"
+            | "you" | "they" | "he" | "she" | "your" | "our" | "my" | "at" | "by" | "if"
+            | "but" | "as" | "or" | "what" | "how" | "there" | "so" | "it's" | "let's" => {
+                if let Some(previous) = &first {
+                    distinct |= previous != &word;
+                } else {
+                    first = Some(word);
+                }
+            }
+            _ => {}
+        }
+    }
+    (count >= 4 && distinct && latin >= 5 * cyrillic).then_some(count)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -361,6 +423,7 @@ mod tests {
                     end_ms: 456,
                     text: "Привет!".into(),
                     lang: None,
+                    ..Default::default()
                 }],
             },
             Response::Diarized {
@@ -420,7 +483,10 @@ mod tests {
         let segment: Segment =
             serde_json::from_str(r#"{"start_ms":1,"end_ms":2,"text":"hi"}"#).unwrap();
         assert_eq!(segment.lang, None);
-        assert!(!serde_json::to_string(&segment).unwrap().contains("lang"));
+        assert_eq!(
+            serde_json::to_string(&segment).unwrap(),
+            r#"{"start_ms":1,"end_ms":2,"text":"hi"}"#
+        );
         let mut localized = segment;
         localized.lang = Some("en".into());
         assert_eq!(

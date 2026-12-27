@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use directories::ProjectDirs;
-use notetaker_core::Mode;
+use notetaker_core::{Mode, policy::ManagedPolicy};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize)]
@@ -108,6 +108,15 @@ impl Config {
         let dirs = ProjectDirs::from("", "", "notetaker")
             .context("cannot locate the notetaker configuration directory")?;
         Ok(dirs.config_dir().join("config.toml"))
+    }
+
+    /// Resolve both initial and mid-request choices against the same restrictions.
+    pub fn apply_policy(&mut self, policy: &ManagedPolicy) {
+        self.providers
+            .retain(|provider| provider.allowed_by(policy));
+        if policy.force_local_mode == Some(true) {
+            self.defaults.hybrid = self.defaults.local.clone();
+        }
     }
 
     pub fn load() -> Result<Self> {
@@ -215,6 +224,20 @@ impl Config {
 }
 
 impl ProviderConfig {
+    pub(crate) fn allowed_by(&self, policy: &ManagedPolicy) -> bool {
+        let local = self.validate(Mode::Local).is_ok();
+        (policy.force_local_mode != Some(true) || local)
+            && policy
+                .allowed_llm_providers
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&self.id))
+            && (local
+                || policy
+                    .org_llm_url
+                    .as_ref()
+                    .is_none_or(|url| url == &self.base_url))
+    }
+
     /// Validate privacy before reading a key, constructing a client, or doing I/O.
     pub fn validate(&self, mode: Mode) -> Result<reqwest::Url> {
         ensure!(

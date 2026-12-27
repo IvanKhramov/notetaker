@@ -4,9 +4,9 @@ use anyhow::{Context, Result, ensure};
 use chrono::{TimeDelta, Utc};
 use notetaker_asr_proto::AudioInput;
 use notetaker_capture::{Channel, TrackWriter};
-use notetaker_core::{Meeting, Source};
+use notetaker_core::Meeting;
 
-use crate::{Asr, PipelineEvent, RecordingConfig, StopHandle, decode, session::convert};
+use crate::{Asr, PipelineEvent, RecordingConfig, StopHandle, asr::convert_final, decode};
 
 pub(crate) fn run(
     meeting: &Meeting,
@@ -93,11 +93,12 @@ pub(crate) fn run(
         },
     );
     ensure!(!stop.is_stopped(), "Импорт отменён");
-    let segments = segments?;
+    let mut raw = Vec::new();
+    let segments = convert_final(&mut raw, segments?, Channel::System);
     meeting.update_transcript(|transcript| {
         transcript.segments = crate::session::replace_final(
             std::mem::take(&mut transcript.segments),
-            convert(segments.clone(), Channel::System, Source::Final),
+            segments.clone(),
         );
     })?;
     let diarization = crate::diarization::final_pass(
@@ -109,6 +110,11 @@ pub(crate) fn run(
         events,
         None,
     );
+    asr.finish_final_pass(
+        meeting,
+        raw,
+        diarization.as_ref().map_or(&[], |d| d.turns.as_slice()),
+    )?;
     crate::prosody::final_pass(
         meeting,
         Some(&wav),

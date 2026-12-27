@@ -15,21 +15,7 @@ impl Backend {
 }
 pub fn policy_config(s: &AppSettings) -> Result<Config> {
     let mut cfg = Config::load()?;
-    let p = &s.managed_policy;
-    cfg.providers.retain(|provider| {
-        let local = provider.validate(Mode::Local).is_ok();
-        (p.force_local_mode != Some(true) || local)
-            && p.allowed_llm_providers
-                .as_ref()
-                .is_none_or(|ids| ids.contains(&provider.id))
-            && (local
-                || p.org_llm_url
-                    .as_ref()
-                    .is_none_or(|url| url == &provider.base_url))
-    });
-    if p.force_local_mode == Some(true) {
-        cfg.defaults.hybrid = cfg.defaults.local.clone();
-    }
+    cfg.apply_policy(&s.managed_policy);
     Ok(cfg)
 }
 pub fn effective_config(state: &Shared) -> Reply<Config> {

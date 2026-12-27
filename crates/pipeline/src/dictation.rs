@@ -165,6 +165,7 @@ mod tests {
                     end_ms: 100,
                     text: "5 процентов.".into(),
                     lang: None,
+                    ..Default::default()
                 }])
             }
         }
