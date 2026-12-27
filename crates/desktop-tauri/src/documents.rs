@@ -8,7 +8,7 @@ use std::io::Write;
 command!(pub(crate)
     add_vocabulary_term(term: String, alias: Option<String>) -> (),
     |b| {
-        Vocabulary::add_term_to_library(b.library.root(), &term, alias.as_deref())?;
+        Vocabulary::add_term_preserving_file(b.library.root(), &term, alias.as_deref())?;
         Ok(())
     }
 );

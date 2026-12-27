@@ -10,11 +10,12 @@ previous model to keep memory use bounded. A worker/client pair handles one
 request at a time.
 
 CPU is the portable default. `num_threads: 0` (also the default when absent)
-selects min(physical cores, 8); 1-8 overrides ASR, Language ID, VAD and diarization.
-`model_id: "auto"` requires GigaAM, Parakeet, Whisper tiny and Silero VAD;
-`download auto` installs them with pinned checksums. Auto routes each VAD chunk
-by Whisper language ID, returns optional `lang`, and biases both ASR models with
-hotwords. The protocol version remains 1; older segments omit `lang`.
+selects min(physical cores, 8); 1-8 overrides ASR, VAD and diarization.
+`download auto` installs GigaAM, Parakeet and Silero VAD with pinned checksums.
+`check-model auto` checks the same files. GigaAM produces the primary transcript.
+Parakeet supplies English phrases and candidates for vocabulary corrections.
+If the donor fails, the worker keeps the GigaAM transcript. Protocol v1 clients
+can omit the optional language and timed hypothesis fields.
 `provider: "auto"` in this CPU worker resolves to CPU. Frontends can select a
 separate optional GPU worker. DirectML requests fail explicitly in this build.
 See [ASR details and the Windows CUDA benchmark](../../docs/asr.md).

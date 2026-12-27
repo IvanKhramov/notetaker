@@ -1,6 +1,6 @@
 //! Recording diagnostics and local, revision-checked vocabulary replay.
 use super::*;
-use notetaker_core::folders::matches_folder;
+use notetaker_core::replay::{replay_library, replay_meeting};
 use notetaker_runtime::{
     invariants::{InvariantSnapshot, evaluate_invariants},
     process::{Kind, max_worker_rss_bytes},
@@ -101,12 +101,7 @@ fn read_verification(meeting: &Meeting) -> Result<Value> {
 #[tauri::command]
 pub(crate) async fn replay_meeting_vocabulary(state: State<'_, Shared>, id: Uuid) -> Reply<Value> {
     let (library, settings) = snapshot(&state)?;
-    blocking(move || {
-        let meeting = lookup(&library, id)?;
-        let meta = meeting.read_meta()?;
-        replay(&library, &settings, [(meeting, meta)])
-    })
-    .await
+    blocking(move || replay_one(&library, &settings, id)).await
 }
 
 #[tauri::command]
@@ -115,88 +110,33 @@ pub(crate) async fn replay_library_vocabulary(
     folder: Option<String>,
 ) -> Reply<Value> {
     let (library, settings) = snapshot(&state)?;
-    blocking(move || replay_library(&library, &settings, folder.as_deref())).await
+    blocking(move || replay_scope(&library, &settings, folder.as_deref())).await
 }
 
-fn replay_library(
-    library: &Library,
-    settings: &AppSettings,
-    folder: Option<&str>,
-) -> Result<Value> {
-    let meetings = library
-        .list_meetings_with_meta()?
-        .into_iter()
-        .filter(|(_, meta)| matches_folder(meta, folder));
-    replay(library, settings, meetings)
-}
-
-#[derive(Default, serde::Serialize)]
-struct ReplayReport {
-    meetings_scanned: usize,
-    meetings_updated: usize,
-    segments_updated: usize,
-    edited_segments_preserved: usize,
-    reindexed: bool,
-}
-
-fn replay(
-    library: &Library,
-    settings: &AppSettings,
-    meetings: impl IntoIterator<Item = (Meeting, MeetingMeta)>,
-) -> Result<Value> {
-    let mut report = ReplayReport::default();
-    let mut vocabularies = HashMap::new();
-    let result = meetings
-        .into_iter()
-        .try_for_each(|(meeting, meta)| -> Result<()> {
-            meeting.validate_source_paths()?;
-            let vocabulary = match vocabularies.entry(meta.folder) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let vocabulary = Vocabulary::load_for_folder(
-                        &settings.vocabulary,
-                        library.root(),
-                        entry.key().as_deref(),
-                        &settings.vocabulary_presets,
-                    )?;
-                    entry.insert(vocabulary)
-                }
-            };
-            let (updated, preserved) = replay_meeting(&meeting, vocabulary)?;
-            report.meetings_scanned += 1;
-            report.meetings_updated += usize::from(updated > 0);
-            report.segments_updated += updated;
-            report.edited_segments_preserved += preserved;
-            Ok(())
-        });
-    // A later failure must not leave earlier successful writes out of search.
+fn replay_one(library: &Library, settings: &AppSettings, id: Uuid) -> Result<Value> {
+    let meeting = lookup(library, id)?;
+    let vocabulary = Vocabulary::load_for_folder(
+        &settings.vocabulary,
+        library.root(),
+        meeting.read_meta()?.folder.as_deref(),
+        &settings.vocabulary_presets,
+    )?;
+    let mut report = replay_meeting(&meeting, &vocabulary, settings.enable_itn)?;
     if report.meetings_updated > 0 {
         library.reindex_incremental()?;
         report.reindexed = true;
     }
-    result?;
     Ok(serde_json::to_value(report)?)
 }
 
-fn replay_meeting(meeting: &Meeting, vocabulary: &Vocabulary) -> Result<(usize, usize)> {
-    let mut counts = (0, 0);
-    // Storage skips unchanged writes and retries revision conflicts. Count only
-    // the final attempt, including any manual edits made during the retry.
-    meeting.update_transcript(|transcript| {
-        counts = (0, 0);
-        for segment in &mut transcript.segments {
-            if segment.edited {
-                counts.1 += 1;
-                continue;
-            }
-            let corrected = vocabulary.correct(&segment.text);
-            if corrected != segment.text {
-                segment.text = corrected;
-                counts.0 += 1;
-            }
-        }
-    })?;
-    Ok(counts)
+fn replay_scope(library: &Library, settings: &AppSettings, folder: Option<&str>) -> Result<Value> {
+    Ok(serde_json::to_value(replay_library(
+        library,
+        folder,
+        &settings.vocabulary,
+        &settings.vocabulary_presets,
+        settings.enable_itn,
+    )?)?)
 }
 
 #[cfg(test)]
@@ -317,7 +257,7 @@ mod tests {
         };
         lib.reindex_incremental()?;
         assert!(lib.search("Kubernetes", 10)?.is_empty());
-        let run = || replay(&lib, &settings, [(meeting.clone(), meta.clone())]);
+        let run = || replay_one(&lib, &settings, meta.id);
         assert_eq!(
             run()?,
             json!({
@@ -336,6 +276,51 @@ mod tests {
                 "meetings_scanned":1, "meetings_updated":0, "segments_updated":0,
                 "edited_segments_preserved":1, "reindexed":false
             })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn both_replay_commands_resolve_folder_presets_and_itn_from_raw() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let lib = Library::open(root.path())?;
+        let meeting = create_meeting(&lib, "Team")?;
+        let id = meeting.read_meta()?.id;
+        let mut folders = lib.load_folders()?;
+        folders.value.insert(
+            "Team".into(),
+            FolderSettings {
+                vocabulary: "Deckhouse".into(),
+                ..Default::default()
+            },
+        );
+        lib.save_folders(&folders.value, folders.revision)?;
+        let raw = json!({"version":1, "tracks":[{
+            "channel":"mic",
+            "base_words":[
+                {"w":"декхаус","t0_ms":0,"t1_ms":20},
+                {"w":"докер","t0_ms":20,"t1_ms":40},
+                {"w":"5","t0_ms":40,"t1_ms":60},
+                {"w":"процентов","t0_ms":60,"t1_ms":80}
+            ],
+            "donor_words":[{"w":"deckhouse","t0_ms":0,"t1_ms":20}]
+        }]});
+        fs::write(meeting.path().join("asr-raw.json"), raw.to_string())?;
+        let mut settings = AppSettings {
+            vocabulary_presets: vec!["it-devops".into()],
+            enable_itn: true,
+            ..Default::default()
+        };
+        replay_one(&lib, &settings, id)?;
+        assert_eq!(
+            meeting.read_transcript()?.segments[0].text,
+            "Deckhouse Docker 5%"
+        );
+        settings.enable_itn = false;
+        replay_scope(&lib, &settings, Some("Team"))?;
+        assert_eq!(
+            meeting.read_transcript()?.segments[0].text,
+            "Deckhouse Docker 5 процентов"
         );
         Ok(())
     }
@@ -360,14 +345,14 @@ mod tests {
             vocabulary: "K8s = кубер".into(),
             ..Default::default()
         };
-        let report = replay_library(&lib, &settings, Some("Team"))?;
+        let report = replay_scope(&lib, &settings, Some("Team"))?;
         assert_eq!(report["meetings_scanned"], 2);
         assert_eq!(report["meetings_updated"], 2);
         assert_eq!(report["edited_segments_preserved"], 2);
         assert_eq!(team.read_transcript()?.segments[0].text, "K8s");
         assert_eq!(child.read_transcript()?.segments[0].text, "Kubernetes");
         assert_eq!(other.read_transcript()?.segments[0].text, "кубер");
-        let all = replay_library(&lib, &settings, None)?;
+        let all = replay_scope(&lib, &settings, None)?;
         assert_eq!(all["meetings_scanned"], 3);
         assert_eq!(all["meetings_updated"], 1);
         assert_eq!(other.read_transcript()?.segments[0].text, "K8s");

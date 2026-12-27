@@ -226,7 +226,7 @@ fn enhance_meeting_with_policy(
         }
     }
     let mut template = template.clone();
-    template.instruction.push_str(&vocabulary.prompt_context());
+    template.instruction.push_str(&vocabulary.prompt_glossary());
     let mut named = transcript.clone();
     named.default_self_name(&notetaker_core::configured_user_name()?);
     let verified = matches!(policy, Policy::Verified)

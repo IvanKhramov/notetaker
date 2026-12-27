@@ -224,8 +224,9 @@ pub const LOCAL_LLM: ModelManifest = ModelManifest {
 pub fn check(id: &str) -> Result<()> {
     let root = models_dir()?;
     if id == "auto" {
-        check(GIGAAM.id)?;
-        check(PARAKEET.id)?;
+        for model in downloads(id)? {
+            installed(&root, model)?;
+        }
     } else if id == "diarization" {
         installed(&root, &PYANNOTE)?;
         installed(&root, &ERES2NET)?;

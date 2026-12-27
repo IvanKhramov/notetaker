@@ -254,7 +254,7 @@ impl Asr for Dual {
     }
     fn live_embedding_config(&self) -> Option<AsrConfig> {
         let mut config = AsrConfig::new("auto").unwrap();
-        config.vocabulary = Vocabulary::parse("Deckhouse");
+        config.vocabulary = Vocabulary::parse("Deckhouse\nKubernetes = кубер\nDeck House");
         Some(config)
     }
     fn transcribe(&mut self, _: AudioInput, _: Channel, _: u64) -> Result<Vec<Segment>> {
@@ -285,6 +285,31 @@ impl Asr for Dual {
             ..Default::default()
         })
     }
+}
+
+#[test]
+fn final_pass_uses_asr_whitelist_instead_of_all_glossary_entries() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let meeting = Library::open(root.path())?
+        .create_meeting(notetaker_core::MeetingMeta::new("Test", chrono::Utc::now()))?;
+    let segment = Segment {
+        start_ms: 0,
+        end_ms: 1200,
+        text: "декхаус кубернетес дек хаус".into(),
+        words: timed("декхаус кубернетес дек хаус"),
+        donor_words: timed("deckhouse kubernetes Deck House"),
+        cascade: Some(DonorStatus::Ok),
+        ..Default::default()
+    };
+    Dual.finish_final_pass(&meeting, vec![(Channel::Mic, vec![segment])], &[])?;
+    let doc = read_asr_raw(meeting.path())?.unwrap();
+    let terms: Vec<_> = doc.tracks[0]
+        .replacements
+        .iter()
+        .map(|r| r.to.as_str())
+        .collect();
+    assert_eq!(terms, ["Deckhouse", "Kubernetes"]);
+    Ok(())
 }
 
 #[test]
@@ -332,6 +357,20 @@ fn final_import_saves_original_words_and_only_renders_corrections_in_transcript_
     let json = std::fs::read_to_string(meeting.path().join("transcript.json"))?;
     assert!(!json.contains("donor_words"));
     assert!(!json.contains("cascade"));
+
+    // The same speaker boundaries and English spans must survive a vocabulary
+    // change, even when the original term is removed and later reintroduced.
+    let raw_path = meeting.path().join("asr-raw.json");
+    let before = std::fs::read(&raw_path)?;
+    notetaker_core::replay_meeting(&meeting, &Vocabulary::default(), false)?;
+    assert_eq!(
+        meeting.read_transcript()?.segments[0].text,
+        "декхаус we can start now"
+    );
+    let vocab = Vocabulary::parse("Deckhouse = альтернативное имя");
+    notetaker_core::replay_meeting(&meeting, &vocab, false)?;
+    assert_eq!(meeting.read_transcript()?, transcript);
+    assert_eq!(std::fs::read(raw_path)?, before);
     Ok(())
 }
 

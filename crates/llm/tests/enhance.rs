@@ -435,7 +435,7 @@ fn builtins_share_action_format_and_transcript_language() {
 }
 
 #[test]
-fn library_vocabulary_reaches_summary_prompts() {
+fn summary_prompts_include_alias_rules_but_exclude_asr_only_terms() {
     let dir = tempfile::tempdir().unwrap();
     let library = Library::open(dir.path()).unwrap();
     fs::create_dir(dir.path().join(".notetaker")).unwrap();
@@ -458,9 +458,10 @@ fn library_vocabulary_reaches_summary_prompts() {
     )
     .unwrap();
     let calls = provider.calls.lock().unwrap();
+    assert!(!calls.is_empty());
     assert!(calls.iter().all(
         |(system, _, _)| system.contains("Правильное написание терминов:")
-            && system.contains("Deckhouse")
+            && !system.contains("Deckhouse")
             && system.contains("werf (верф, вёрф)")
     ));
 }

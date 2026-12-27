@@ -1,8 +1,9 @@
 //! Rebuild the text projection without opening audio or invoking an ASR engine.
-use std::{collections::HashMap, fs, io};
+use std::{borrow::Cow, collections::HashMap, io};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cascade::{RawWord, merge_cascade, read_raw};
 use crate::{
     Channel, Library, Meeting, Result, Segment, Vocabulary, folders, normalize_russian_itn,
 };
@@ -16,8 +17,8 @@ pub struct ReplayStats {
     pub reindexed: bool,
 }
 
-// Read only the v1 base hypotheses. Times are recording-relative, just like
-// Segment times. wav_start_ms is wall-clock metadata, never a segment offset.
+// Ignore previous replacements. Word and segment times are recording-relative,
+// so wav_start_ms (wall-clock metadata) is never a segment offset.
 #[derive(Deserialize)]
 struct RawDocument {
     version: u32,
@@ -28,29 +29,15 @@ struct RawDocument {
 struct RawTrack {
     channel: Channel,
     base_words: Vec<RawWord>,
-}
-
-#[derive(Deserialize)]
-struct RawWord {
-    w: String,
-    t0_ms: u64,
-    t1_ms: u64,
-}
-
-impl RawWord {
-    fn midpoint(&self) -> u64 {
-        self.t0_ms.midpoint(self.t1_ms)
-    }
+    #[serde(default)]
+    donor_words: Vec<RawWord>,
 }
 
 impl RawDocument {
     fn load(meeting: &Meeting) -> Result<Option<Self>> {
-        let bytes = match fs::read(meeting.source_path("asr-raw.json")?) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let Some(mut doc) = read_raw::<Self>(meeting.path())? else {
+            return Ok(None);
         };
-        let mut doc: Self = serde_json::from_slice(&bytes)?;
         if doc.version != 1 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -59,31 +46,42 @@ impl RawDocument {
             .into());
         }
         for track in &mut doc.tracks {
-            track.base_words.sort_by_key(RawWord::midpoint);
+            for words in [&mut track.base_words, &mut track.donor_words] {
+                if !words.iter().all(RawWord::is_valid) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid raw word timeline",
+                    )
+                    .into());
+                }
+                words.sort_by_key(RawWord::midpoint);
+            }
         }
         Ok(Some(doc))
     }
 
-    fn base_text(&self, segment: &Segment) -> Option<String> {
-        // Half-open intervals assign a word crossing a shared boundary once.
+    fn segment_text(&self, segment: &Segment, terms: &[String]) -> Option<String> {
+        // Keep both hypotheses inside the same half-open interval. A donor
+        // from an adjacent (possibly edited) segment must never be reused.
+        fn window<'a>(words: &'a [RawWord], segment: &Segment) -> Cow<'a, [RawWord]> {
+            let start = words.partition_point(|w| w.midpoint() < segment.start_ms);
+            let end = words.partition_point(|w| w.midpoint() < segment.end_ms);
+            let mut slice = Cow::Borrowed(&words[start..end.max(start)]);
+            if !slice.is_sorted_by_key(|w| w.t0_ms) {
+                slice.to_mut().sort_by_key(|w| w.t0_ms);
+            }
+            slice
+        }
+
         let mut text = String::new();
         for track in self.tracks.iter().filter(|t| t.channel == segment.channel) {
-            let start = track
-                .base_words
-                .partition_point(|w| w.midpoint() < segment.start_ms);
-            for word in track.base_words[start..]
-                .iter()
-                .take_while(|w| w.midpoint() < segment.end_ms)
-            {
-                let token = word.w.trim();
-                if token.is_empty() {
-                    continue;
-                }
-                if !text.is_empty() && !token.starts_with(['.', ',', '!', '?', ':', ';', ')', '»'])
-                {
-                    text.push(' ');
-                }
-                text.push_str(token);
+            let mut words = window(&track.base_words, segment);
+            let donor = window(&track.donor_words, segment);
+            if !donor.is_empty() {
+                words = Cow::Owned(merge_cascade(&words, &donor, terms).words);
+            }
+            for word in words.iter() {
+                word.append_to(&mut text);
             }
         }
         (!text.is_empty()).then_some(text)
@@ -114,8 +112,9 @@ pub fn replay_meeting(
     vocab: &Vocabulary,
     apply_itn: bool,
 ) -> Result<ReplayStats> {
-    let mut transcript = meeting.load_transcript()?;
+    meeting.validate_source_paths()?;
     let raw = RawDocument::load(meeting)?;
+    let terms: Vec<_> = vocab.bare_latin_whitelist().into_iter().collect();
     let mut stats = ReplayStats {
         meetings_scanned: 1,
         ..Default::default()
@@ -128,27 +127,32 @@ pub fn replay_meeting(
             corrected
         }
     };
-    for segment in &mut transcript.value.segments {
-        if segment.edited {
-            stats.edited_segments_preserved += 1;
-            continue;
+    // Storage may retry after a revision conflict. Only report the final attempt.
+    meeting.update_transcript(|transcript| {
+        stats.edited_segments_preserved = 0;
+        stats.segments_updated = 0;
+        for segment in &mut transcript.segments {
+            if segment.edited {
+                stats.edited_segments_preserved += 1;
+                continue;
+            }
+            let text = if let Some(base) = raw
+                .as_ref()
+                .and_then(|doc| doc.segment_text(segment, &terms))
+            {
+                project(&base)
+            } else if let Some(text) = project_legacy(&segment.text, project) {
+                text
+            } else {
+                continue;
+            };
+            if text != segment.text {
+                segment.text = text;
+                stats.segments_updated += 1;
+            }
         }
-        let text = if let Some(base) = raw.as_ref().and_then(|doc| doc.base_text(segment)) {
-            project(&base)
-        } else if let Some(text) = project_legacy(&segment.text, project) {
-            text
-        } else {
-            continue;
-        };
-        if text != segment.text {
-            segment.text = text;
-            stats.segments_updated += 1;
-        }
-    }
-    if stats.segments_updated != 0 {
-        meeting.save_transcript(&transcript.value, transcript.revision)?;
-        stats.meetings_updated = 1;
-    }
+    })?;
+    stats.meetings_updated = usize::from(stats.segments_updated != 0);
     Ok(stats)
 }
 

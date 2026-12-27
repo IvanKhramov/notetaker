@@ -1,5 +1,6 @@
 //! Meeting files are the source of truth; the SQLite search index is disposable.
 pub mod analytics;
+pub mod cascade;
 pub mod chapters;
 pub use analytics::{MeetingAnalytics, SpeakerAnalytics, analyze_meeting};
 pub use chapters::{Chapter, derive_chapters};

@@ -152,6 +152,50 @@ fn raw_base_words_use_channel_and_relative_time_and_can_revert_a_projection() {
 }
 
 #[test]
+fn donor_replay_uses_current_terms_and_aliases_without_crossing_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path()).unwrap();
+    let edited = segment("ручная правка", 1000, true);
+    let meeting = create(&lib, None, vec![segment("old", 0, false), edited.clone()]);
+    let raw = json!({
+        "version": 1,
+        "tracks": [{
+            "channel": "system",
+            "base_words": [
+                {"w":"декхаус","t0_ms":0,"t1_ms":200},
+                {"w":"кубернетес","t0_ms":250,"t1_ms":450},
+                {"w":"верф","t0_ms":500,"t1_ms":700},
+                {"w":"декхаус","t0_ms":800,"t1_ms":990},
+                {"w":"декхаус","t0_ms":1000,"t1_ms":1200}
+            ],
+            "donor_words": [
+                {"w":"DECKHOUSE","t0_ms":0,"t1_ms":200},
+                {"w":"kubernetes","t0_ms":250,"t1_ms":450},
+                {"w":"Deckhouse","t0_ms":1000,"t1_ms":1200}
+            ]
+        }]
+    })
+    .to_string();
+    let path = meeting.path().join("asr-raw.json");
+    fs::write(&path, &raw).unwrap();
+    let vocab = Vocabulary::parse("Deckhouse\nKubernetes = кубер\nwerf = верф");
+    let run = |vocab| {
+        let stats = replay_meeting(&meeting, vocab, false).unwrap();
+        assert_eq!(stats.edited_segments_preserved, 1);
+        let transcript = meeting.read_transcript().unwrap();
+        assert_eq!(transcript.segments[1], edited);
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        (stats.segments_updated, transcript.segments[0].text.clone())
+    };
+    assert_eq!(run(&vocab), (1, "Deckhouse Kubernetes werf декхаус".into()));
+    assert_eq!(run(&vocab).0, 0);
+    assert_eq!(
+        run(&Vocabulary::default()),
+        (1, "декхаус кубернетес верф декхаус".into())
+    );
+}
+
+#[test]
 fn scoped_replay_resolves_each_folder_and_refreshes_fts_only_on_change() {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path()).unwrap();
@@ -228,7 +272,11 @@ fn unsupported_or_invalid_raw_never_overwrites_the_transcript() {
     let lib = Library::open(dir.path()).unwrap();
     let meeting = create(&lib, None, vec![segment("докер", 0, false)]);
     let revision = meeting.load_transcript().unwrap().revision;
-    for data in ["{", r#"{"version":2,"tracks":[]}"#] {
+    for data in [
+        "{",
+        r#"{"version":2,"tracks":[]}"#,
+        r#"{"version":1,"tracks":[{"channel":"system","base_words":[],"donor_words":[{"w":"bad","t0_ms":9,"t1_ms":1}]}]}"#,
+    ] {
         fs::write(meeting.path().join("asr-raw.json"), data).unwrap();
         assert!(replay_meeting(&meeting, &Vocabulary::parse("Docker = докер"), false).is_err());
         assert_eq!(meeting.load_transcript().unwrap().revision, revision);
