@@ -18,7 +18,14 @@ pub mod live;
 mod people;
 pub mod search;
 pub mod trackers;
+pub mod verify;
 pub use people::{PeopleBrief, person_brief, person_brief_in_folder, summarize_digest};
+pub use verify::{
+    RespelledTerm, SummaryVerification, TranscriptWindow, accepts_verification,
+    contains_meta_commentary, deduplicate_twins, destination_fingerprint, local_window_text,
+    read_summary_verification, respell_latin, transcript_windows, ungrounded_tokens,
+    without_invented_reason, write_summary_verification,
+};
 mod enhance;
 pub use drafts::{Brief, FollowupKind, brief, followup, render_followup, strip_internal};
 mod local;
@@ -35,7 +42,7 @@ pub use config::{
 };
 pub use enhance::{
     EnhanceResult, TitleChange, clean_transcript_for_sharing, enhance, enhance_meeting,
-    enhance_meeting_if_unedited, estimate_tokens,
+    enhance_meeting_if_unedited, enhance_meeting_verified, estimate_tokens,
 };
 pub use provider::{CompletionRequest, HttpProvider, OutputLimit, Provider};
 pub use template::{
