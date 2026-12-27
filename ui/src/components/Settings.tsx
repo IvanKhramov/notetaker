@@ -19,12 +19,14 @@ import {
   X,
 } from "lucide-react";
 import type { AppInfo } from "../api/bridge";
+import { applyVocabulary } from "../api/meetlog";
 import { useWorkspace } from "../context";
 import { providers, type LlmScenarios } from "../model";
 import { Choices, Modal, SettingsCard } from "./Common";
 import { CloudSyncSettings } from "./CloudSyncSettings";
 import { TemplateStudio } from "./TemplateStudio";
 import "../styles/studio-settings.css";
+import "../styles/meetlog-ux.css";
 
 const categories = [
   {
@@ -59,7 +61,7 @@ const categories = [
   {
     name: "Словарь",
     icon: BookOpen,
-    terms: "термины произношение числа даты itn",
+    terms: "термины произношение числа даты itn замены транскрипт",
   },
   {
     name: "Хранилище и приватность",
@@ -83,8 +85,20 @@ export function Settings({
   onCheckUpdates?: () => void;
   onToggleAutostart?: (enabled: boolean) => void;
 }) {
+  const workspace = useWorkspace();
   const { api, library, settings, policy, setRetentionDays, notify, error } =
-    useWorkspace();
+    workspace;
+  const [replaying, setReplaying] = useState(false);
+  async function replay() {
+    setReplaying(true);
+    try {
+      await applyVocabulary(workspace);
+    } catch {
+      // The workspace reports failed saves and replay errors.
+    } finally {
+      setReplaying(false);
+    }
+  }
   const p = library.preferences;
   const [group, set] = useState("Основные");
   const [query, search] = useState("");
@@ -192,7 +206,43 @@ export function Settings({
           ) : group === "Диктовка и импорт" ? (
             <CaptureSettings />
           ) : group === "Словарь" ? (
-            <Vocabulary />
+            <>
+              <Vocabulary />
+              <SettingsCard title="Замены в транскрипте">
+                <div className="vocabulary-guide">
+                  <code>{"Deckhouse <= [декхаус*, дэкхаус*]"}</code>
+                  <p>
+                    Звёздочка в конце заменяет любое окончание. Например,
+                    «декхаусом» и «дэкхауса» станут Deckhouse.
+                  </p>
+                  <p>
+                    Вводите варианты произношения по одному. Термин на латинице
+                    без вариантов служит только подсказкой при распознавании
+                    речи.
+                  </p>
+                </div>
+                <div className="vocabulary-replay">
+                  <small>
+                    Сохранённые правила обновят транскрипты без повторного
+                    распознавания аудио. Ручные правки сохранятся.
+                  </small>
+                  <button
+                    className="outline"
+                    disabled={replaying || !!workspace.recording}
+                    aria-busy={replaying}
+                    onClick={replay}
+                  >
+                    <BookOpen />
+                    {replaying
+                      ? "Применяю словарь…"
+                      : "Применить ко всем встречам"}
+                  </button>
+                  {workspace.recording && (
+                    <small>Дождитесь окончания записи.</small>
+                  )}
+                </div>
+              </SettingsCard>
+            </>
           ) : group === "Запись и MCP" ? (
             <>
               <AudioCheckCard settings />

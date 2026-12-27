@@ -1,5 +1,12 @@
 import { TemplateSelect, useMode, ModeInfo } from "./Preflight";
-import { useState, type RefObject } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import {
   AudioLines,
   ChevronDown,
@@ -14,10 +21,122 @@ import {
   Repeat2,
   Sparkles,
   Trash2,
+  TriangleAlert,
+  CircleCheck,
 } from "lucide-react";
 import { clock, type ChatMessage, type Preflight } from "../model";
 import { Choices, Meter, Prose, Modal } from "./Common";
 import { useWorkspace } from "../context";
+import { runtimeInvariants, type RuntimeInvariants } from "../api/meetlog";
+import "../styles/meetlog-ux.css";
+
+export function StatusPill({
+  tone,
+  label,
+  title,
+  children,
+}: {
+  tone: "warning" | "error" | "verified";
+  label: string;
+  title: string;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  const root = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    function outside(e: Event) {
+      if (!root.current?.contains(e.target as Node)) setOpen(false);
+    }
+    function escape(e: KeyboardEvent) {
+      if (e.key !== "Escape" || e.isComposing) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+      trigger.current?.focus();
+    }
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("focusin", outside);
+    document.addEventListener("keydown", escape, true);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("focusin", outside);
+      document.removeEventListener("keydown", escape, true);
+    };
+  }, [open]);
+  return (
+    <div className="meetlog-status" ref={root}>
+      <button
+        className="meetlog-pill"
+        data-tone={tone}
+        ref={trigger}
+        aria-expanded={open}
+        aria-controls={open ? id : undefined}
+        onClick={() => setOpen(!open)}
+      >
+        {tone === "verified" ? <CircleCheck /> : <TriangleAlert />}
+        {label}
+      </button>
+      {open && (
+        <div
+          className="meetlog-details"
+          id={id}
+          role="region"
+          aria-label={title}
+          tabIndex={0}
+        >
+          <strong>{title}</strong>
+          {children}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function useRuntimeStatus(recordingId?: string, paused?: boolean) {
+  const [report, setReport] = useState<RuntimeInvariants | null>(null);
+  useEffect(() => {
+    let active = true;
+    let timer: number;
+    async function check() {
+      try {
+        const next = await runtimeInvariants();
+        if (!active || !next) return;
+        setReport(next);
+      } catch {
+        // Keep the last known warning until a successful check clears it.
+      }
+      if (active) timer = window.setTimeout(check, recordingId ? 5000 : 30000);
+    }
+    void check();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [recordingId, paused]);
+  if (!report || report.healthy) return null;
+  const issues = report.issues.filter((issue) => issue.severity !== "info");
+  if (!issues.length) return null;
+  const urgent = issues.some((issue) => issue.severity === "error");
+  return (
+    <StatusPill
+      tone={urgent ? "error" : "warning"}
+      label={urgent ? "Ошибка" : "Предупреждение"}
+      title="Состояние приложения"
+    >
+      {report.summary && <p>{report.summary}</p>}
+      {issues.map((issue) => (
+        <div className="meetlog-issue" key={issue.code}>
+          <strong data-tone={issue.severity}>{issue.title}</strong>
+          <p>{issue.detail}</p>
+          {issue.action_hint && <p>{issue.action_hint}</p>}
+        </div>
+      ))}
+    </StatusPill>
+  );
+}
 
 export function Recorder({
   options,
@@ -47,6 +166,7 @@ export function Recorder({
   const [pill, show] = useState(false);
   const [confirmId, confirm] = useState<string>();
   const mode = useMode(options.folder, options.app, options.template);
+  const runtime = useRuntimeStatus(r?.id, r?.paused);
   if (r) {
     const inputs = (
       <div className="line dock-group">
@@ -127,6 +247,7 @@ export function Recorder({
             </small>
           )}
         <div className="line wrap active">
+          {runtime}
           {inputs}
           <div className="line dock-group">
             {controls}
@@ -213,11 +334,14 @@ export function Recorder({
         >
           <Mic />
           {options.app} · {options.folder || "Без папки"} ·{" "}
-          <ModeInfo {...mode} /> ·{" "}
-          {options.mic === "Без сигнала" ? "Нет сигнала" : "Готово"}
+          <ModeInfo {...mode} />
+          {options.mic === "Без сигнала"
+            ? " · Нет сигнала"
+            : !runtime && " · Готово"}
           <ChevronDown />
         </button>
         <span className="grow" />
+        {runtime}
         <button
           className="primary"
           disabled={busy}

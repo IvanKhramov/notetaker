@@ -1,0 +1,314 @@
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { App } from "./App";
+import { preview } from "./api/preview";
+import type {
+  ReplayReport,
+  RuntimeInvariants,
+  SummaryVerification,
+} from "./api/meetlog";
+
+const healthy = { healthy: true, summary: "Всё в порядке", issues: [] };
+const warning: RuntimeInvariants = {
+  healthy: false,
+  summary: "Проверьте настройки записи",
+  issues: [
+    {
+      code: "mic",
+      severity: "warning",
+      title: "Микрофон недоступен",
+      detail: "Гарнитура отключена",
+      action_hint: "Выберите встроенный микрофон",
+    },
+    { code: "models", severity: "info", title: "Модели загружены", detail: "" },
+  ],
+};
+const verification: SummaryVerification = {
+  version: 1,
+  verified_at: "2026-12-01",
+  pipeline: "test",
+  destination_fingerprint: "summary",
+  total_paragraphs: 7,
+  verified_paragraphs: 5,
+  flagged_paragraphs: 2,
+  ungrounded_tokens: ["Grafana", "Loki"],
+  respelled_terms: [
+    { original: "Deckhouze", replacement: "Deckhouse", similarity: 0.88 },
+  ],
+  warnings: ["Сверьте название проекта"],
+};
+const report: ReplayReport = {
+  meetings_scanned: 6,
+  meetings_updated: 1,
+  segments_updated: 3,
+  edited_segments_preserved: 2,
+  reindexed: true,
+};
+
+async function launch(responses?: Record<string, unknown>) {
+  const api = preview();
+  const library = await api.load();
+  library.preferences.onboarded = true;
+  const invoke = vi.fn(async (name: string) => {
+    if (responses?.[name] instanceof Error) throw responses[name];
+    if (responses && name in responses) return responses[name];
+    if (name === "runtime_invariants") return healthy;
+    if (name === "summary_verification") return null;
+    return [];
+  });
+  if (responses) vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+  await act(async () => {
+    render(<App backend={api} />);
+  });
+  return { api, library, invoke };
+}
+
+const button = (name: string | RegExp) => screen.getByRole("button", { name });
+const click = (name: string | RegExp) => fireEvent.click(button(name));
+const openMeeting = () => click(/^Планирование спринта/);
+function vocabulary() {
+  click("Настройки");
+  click("Словарь");
+}
+const allMeetings = "Применить ко всем встречам";
+const singleMeeting = "Пересобрать по словарю";
+afterEach(() => vi.unstubAllGlobals());
+
+describe("Состояние приложения", () => {
+  it("скрывает штатное состояние, показывает причину и подсказку, снимает предупреждение после проверки", async () => {
+    vi.useFakeTimers();
+    const responses: Record<string, unknown> = { runtime_invariants: healthy };
+    const { invoke } = await launch(responses);
+    expect(invoke).toHaveBeenCalledWith("runtime_invariants", {}, undefined);
+    expect(screen.queryByText("Всё в порядке")).toBeNull();
+    expect(screen.queryByText("Предупреждение")).toBeNull();
+    responses.runtime_invariants = warning;
+    await act(async () => vi.advanceTimersByTimeAsync(30000));
+    expect(screen.queryByRole("button", { name: /Готово/ })).toBeNull();
+    const trigger = button("Предупреждение");
+    fireEvent.click(trigger);
+    const panel = screen.getByRole("region", { name: "Состояние приложения" });
+    expect(trigger).toHaveAttribute("aria-controls", panel.id);
+    expect(panel).toHaveTextContent("Гарнитура отключена");
+    expect(panel).toHaveTextContent("Выберите встроенный микрофон");
+    expect(panel).not.toHaveTextContent("Модели загружены");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    responses.runtime_invariants = healthy;
+    await act(async () => vi.advanceTimersByTimeAsync(30000));
+    expect(screen.queryByText("Предупреждение")).toBeNull();
+    expect(button(/Готово/)).toBeVisible();
+  });
+  it("заново проверяет при старте записи и выделяет ошибку среди предупреждений", async () => {
+    const responses: Record<string, unknown> = {};
+    await launch(responses);
+    responses.runtime_invariants = {
+      ...warning,
+      issues: [
+        ...warning.issues,
+        {
+          code: "disk",
+          severity: "error",
+          title: "Нет места на диске",
+          detail: "Освободите место",
+        },
+      ],
+    };
+    click("Записать");
+    const trigger = await screen.findByRole("button", { name: "Ошибка" });
+    expect(trigger).toHaveAttribute("data-tone", "error");
+    fireEvent.click(trigger);
+    expect(screen.getByText("Нет места на диске")).toBeVisible();
+    expect(screen.getByText("Микрофон недоступен")).toBeVisible();
+    fireEvent.pointerDown(button("Пауза"));
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(button("Стоп")).toBeEnabled();
+  });
+});
+
+describe("Словарь", () => {
+  it("объясняет синтаксис, блокирует повторное применение и обновляет реплики без распознавания", async () => {
+    let finish!: (result: ReplayReport) => void;
+    const pending = new Promise<ReplayReport>((resolve) => {
+      finish = resolve;
+    });
+    const { api, library, invoke } = await launch({
+      replay_library_vocabulary: pending,
+    });
+    const recover = vi.spyOn(api, "recover");
+    const [meeting] = library.meetings;
+    const updated = {
+      ...meeting,
+      segments: meeting.segments.map((s) => ({
+        ...s,
+        text: "Термин Deckhouse " + s.id,
+      })),
+    };
+    vi.spyOn(api, "load").mockResolvedValue({
+      ...library,
+      meetings: [updated],
+    });
+    vocabulary();
+    expect(screen.getByText("Deckhouse <= [декхаус*, дэкхаус*]")).toBeVisible();
+    expect(screen.getByText(/Термин на латинице без вариантов/)).toBeVisible();
+    click(allMeetings);
+    const busy = button("Применяю словарь…");
+    expect(busy).toBeDisabled();
+    expect(busy).toHaveAttribute("aria-busy", "true");
+    fireEvent.click(busy);
+    await act(async () => finish(report));
+    expect(invoke).toHaveBeenCalledWith(
+      "replay_library_vocabulary",
+      { folder: null },
+      undefined,
+    );
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "replay_library_vocabulary"),
+    ).toHaveLength(1);
+    expect(button(allMeetings)).toBeEnabled();
+    expect(screen.getByText(/Обновлено встреч: 1 из 6/)).toHaveTextContent(
+      "Изменено реплик: 3 · Сохранено ручных правок: 2",
+    );
+    click("Встречи");
+    openMeeting();
+    click("Транскрипт");
+    expect(screen.getByText("Термин Deckhouse s1")).toBeVisible();
+    expect(recover).not.toHaveBeenCalled();
+  });
+  it("разрешает повторить после ошибки и не сообщает об успехе", async () => {
+    await launch({ replay_library_vocabulary: new Error("Диск недоступен") });
+    vocabulary();
+    click(allMeetings);
+    expect(
+      await screen.findByText(/Не удалось применить словарь.*Диск недоступен/),
+    ).toBeVisible();
+    expect(button(allMeetings)).toBeEnabled();
+    expect(screen.queryByText(/Обновлено встреч/)).toBeNull();
+  });
+  it("ждёт сохранения и не затирает правки, сделанные во время пересборки", async () => {
+    let save!: () => void;
+    let finish!: (result: ReplayReport) => void;
+    const { api, invoke } = await launch({
+      replay_meeting_vocabulary: new Promise<ReplayReport>((resolve) => {
+        finish = resolve;
+      }),
+    });
+    vi.spyOn(api, "save").mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        save = resolve;
+      }),
+    );
+    openMeeting();
+    const title = screen.getByLabelText("Название встречи");
+    fireEvent.change(title, { target: { value: "Первое название" } });
+    click("Ещё");
+    click(singleMeeting);
+    await screen.findByText("Применяю словарь…");
+    expect(
+      invoke.mock.calls.some(([cmd]) => cmd === "replay_meeting_vocabulary"),
+    ).toBe(false);
+    await act(async () => save());
+    expect(invoke).toHaveBeenCalledWith(
+      "replay_meeting_vocabulary",
+      { id: "demo" },
+      undefined,
+    );
+    fireEvent.change(title, { target: { value: "Новое название" } });
+    await act(async () => finish(report));
+    expect(title).toHaveValue("Новое название");
+  });
+  it("не имитирует изменения и проверку в деморежиме", async () => {
+    const { api } = await launch();
+    const get = vi.spyOn(api, "getMeeting");
+    openMeeting();
+    click("Ещё");
+    click(singleMeeting);
+    expect(
+      await screen.findByText(/В деморежиме словарь не меняет/),
+    ).toBeVisible();
+    expect(get).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("button", { name: /Уточнить|Проверено/ }),
+    ).toBeNull();
+  });
+});
+
+describe("Проверка конспекта", () => {
+  it("раскрывает абзацы, неподтверждённые термины и исправления, закрывается по Escape", async () => {
+    const { invoke } = await launch({ summary_verification: verification });
+    openMeeting();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Уточнить (2)" }),
+    );
+    expect(invoke).toHaveBeenCalledWith(
+      "summary_verification",
+      { id: "demo" },
+      undefined,
+    );
+    const details = screen.getByRole("region", { name: "Проверка конспекта" });
+    expect(details).toHaveTextContent(
+      "Подтверждено абзацев: 5 из 7 · Уточнить: 2",
+    );
+    expect(details).toHaveTextContent("Grafana, Loki");
+    expect(details).toHaveTextContent("Deckhouze → Deckhouse");
+    expect(details).toHaveTextContent("Сверьте название проекта");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(details).not.toBeInTheDocument();
+  });
+  it("открывает обновлённый транскрипт и заново запрашивает проверку после применения к встрече", async () => {
+    const responses: Record<string, unknown> = {
+      summary_verification: {
+        ...verification,
+        flagged_paragraphs: 0,
+        verified_paragraphs: 7,
+        ungrounded_tokens: [],
+        warnings: [],
+      },
+      replay_meeting_vocabulary: report,
+    };
+    const { api, library, invoke } = await launch(responses);
+    const [meeting] = library.meetings;
+    const get = vi.spyOn(api, "getMeeting").mockResolvedValue({
+      ...meeting,
+      segments: [{ ...meeting.segments[0], text: "Обсудили Deckhouse" }],
+    });
+    const recover = vi.spyOn(api, "recover");
+    openMeeting();
+    expect(
+      await screen.findByRole("button", { name: "Проверено" }),
+    ).toBeVisible();
+    responses.summary_verification = null;
+    click("Транскрипт");
+    click("Ещё");
+    click(singleMeeting);
+    expect(
+      await screen.findByText(/Словарь применён · Изменено реплик: 3/),
+    ).toBeVisible();
+    expect(invoke).toHaveBeenCalledWith(
+      "replay_meeting_vocabulary",
+      { id: "demo" },
+      undefined,
+    );
+    expect(get).toHaveBeenCalledWith("demo");
+    expect(recover).not.toHaveBeenCalled();
+    expect(
+      within(screen.getByLabelText("Транскрипт")).getByText(
+        "Обсудили Deckhouse",
+      ),
+    ).toBeVisible();
+    await waitFor(() =>
+      expect(
+        invoke.mock.calls.filter(([cmd]) => cmd === "summary_verification"),
+      ).toHaveLength(2),
+    );
+    expect(screen.queryByText("Проверено")).toBeNull();
+  });
+});
