@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Notetaker Companion",
+  "version": "0.48.0",
+  "minimum_chrome_version": "116",
+  "description": "Запись звонков в Контур.Толке, Google Meet и Яндекс Телемосте для локального Notetaker.",
+  "permissions": ["storage", "offscreen", "tabCapture", "nativeMessaging", "alarms"],
+  "host_permissions": ["https://*.ktalk.ru/*", "https://meet.google.com/*", "https://telemost.yandex.ru/*"],
+  "action": { "default_popup": "src/popup.html", "default_title": "Notetaker" },
+  "background": { "service_worker": "src/background.js", "type": "module" },
+  "content_scripts": [
+    {
+      "matches": ["https://*.ktalk.ru/*", "https://meet.google.com/*", "https://telemost.yandex.ru/*"],
+      "world": "MAIN",
+      "run_at": "document_start",
+      "js": ["src/privacy-gate.js", "src/page-hook.js"]
+    },
+    {
+      "matches": ["https://*.ktalk.ru/*", "https://meet.google.com/*", "https://telemost.yandex.ru/*"],
+      "run_at": "document_start",
+      "js": ["src/content.js"]
+    }
+  ],
+  "web_accessible_resources": [{
+    "resources": ["src/dsp.js", "src/attribution.js"],
+    "matches": ["https://*.ktalk.ru/*", "https://meet.google.com/*", "https://telemost.yandex.ru/*"]
+  }]
+}

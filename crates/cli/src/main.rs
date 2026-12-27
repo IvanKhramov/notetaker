@@ -2,6 +2,7 @@
 
 mod cmd_analytics;
 mod cmd_analyze;
+mod cmd_browser_host;
 mod cmd_chat;
 mod cmd_dictate;
 mod cmd_enhance;
@@ -38,6 +39,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Receive recordings from a Chrome, Chromium or Edge extension.
+    BrowserHost(cmd_browser_host::Args),
     /// Dictate privately or edit a selection by voice.
     Dictate(cmd_dictate::Args),
     /// Import completed recordings from a directory.
@@ -101,6 +104,13 @@ enum Command {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Native Messaging manifests cannot supply CLI subcommands.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg.as_encoded_bytes().starts_with(b"chrome-extension://"))
+    {
+        return cmd_browser_host::serve(None);
+    }
     let command = Args::parse().command;
     // Search and reindex resolve embedding models in-process: use the app's folder.
     if let Ok(settings) = notetaker_core::app_config::AppSettings::load()
@@ -109,6 +119,7 @@ fn main() -> anyhow::Result<()> {
         notetaker_core::embedding::set_models_dir(folder);
     }
     let result = match command {
+        Command::BrowserHost(args) => cmd_browser_host::run(args),
         Command::List(args) => cmd_list::run(args),
         Command::Show(args) => cmd_show::run(args),
         Command::Chat(args) => cmd_chat::run(args),

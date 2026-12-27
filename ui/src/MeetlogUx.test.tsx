@@ -9,6 +9,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { preview } from "./api/preview";
+import { browserBridgeStatus, installBrowserBridge } from "./api/meetlog";
 import type {
   ReplayReport,
   RuntimeInvariants,
@@ -391,5 +392,97 @@ describe("Проверка конспекта", () => {
       ).toHaveLength(2),
     );
     expect(screen.queryByText("Проверено")).toBeNull();
+  });
+});
+
+describe("Расширение браузера", () => {
+  const bridge = {
+    installed: false,
+    manifests: [],
+    active_recordings: 0,
+    pending_packets: 0,
+    total_bytes: 0,
+    host_name: "com.notetaker.browser_bridge",
+  };
+  const connected = {
+    ...bridge,
+    installed: true,
+    manifests: ["chrome.json", "edge.json"],
+    active_recordings: 1,
+    pending_packets: 17,
+    total_bytes: 24576,
+  };
+  const extensionId = "abcdefghijklmnopabcdefghijklmnop";
+  const connect = "Подключить расширение";
+  function openBridge() {
+    click("Настройки");
+    click("Диктовка и импорт");
+    return screen.getByLabelText("ID расширения");
+  }
+
+  it("показывает регистрацию, записи и пакеты из нативной очереди", async () => {
+    const { invoke } = await launch({ browser_bridge_status: connected });
+    openBridge();
+    expect(await screen.findByText("Подключено")).toBeVisible();
+    expect(invoke).toHaveBeenCalledWith("browser_bridge_status", {}, undefined);
+    expect(screen.getByText("Манифестов · 2")).toBeVisible();
+    expect(screen.getByText("Активных записей · 1")).toBeVisible();
+    expect(screen.getByText("Пакетов в очереди · 17")).toBeVisible();
+  });
+
+  it("отклоняет короткий ID, заглавные буквы и символы вне диапазона a–p", async () => {
+    const { invoke } = await launch({ browser_bridge_status: bridge });
+    const input = openBridge();
+    await screen.findByText("Не настроено");
+    expect(screen.queryByText(/Пакетов в очереди/)).toBeNull();
+    for (const value of ["abc", "A".repeat(32), "q".repeat(32)]) {
+      fireEvent.change(input, { target: { value } });
+      expect(input).toBeInvalid();
+      expect(input).toHaveAccessibleDescription(
+        /32 строчные латинские буквы от a до p/,
+      );
+      expect(button(connect)).toBeDisabled();
+    }
+    expect(
+      invoke.mock.calls.some(([name]) => name === "install_browser_bridge"),
+    ).toBe(false);
+  });
+
+  it("передаёт ID и выбранный браузер, затем запрашивает актуальные манифесты", async () => {
+    const responses = {
+      browser_bridge_status: { ...bridge, manifests: [] as string[] },
+      install_browser_bridge: {
+        installed: true,
+        manifests: ["edge.json"],
+        registry_updated: false,
+      },
+    };
+    const { invoke } = await launch(responses);
+    const input = openBridge();
+    await screen.findByText("Не настроено");
+    fireEvent.change(input, { target: { value: extensionId } });
+    const browser = screen.getByLabelText("Браузер");
+    expect(browser).toHaveValue("all");
+    fireEvent.change(browser, { target: { value: "edge" } });
+    responses.browser_bridge_status = connected;
+    click(connect);
+    expect(await screen.findByText("Подключено")).toBeVisible();
+    expect(invoke).toHaveBeenCalledWith(
+      "install_browser_bridge",
+      { extensionId, browser: "edge" },
+      undefined,
+    );
+    expect(screen.getByText("Манифестов · 2")).toBeVisible();
+  });
+
+  it("не имитирует регистрацию в деморежиме", async () => {
+    await launch();
+    const input = openBridge();
+    await screen.findByText("Подключение доступно в настольном приложении.");
+    fireEvent.change(input, { target: { value: extensionId } });
+    expect(button(connect)).toBeDisabled();
+    expect(screen.queryByText("Подключено")).toBeNull();
+    expect(await browserBridgeStatus()).toBeNull();
+    expect(await installBrowserBridge(extensionId, "all")).toBeNull();
   });
 });

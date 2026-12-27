@@ -1,6 +1,10 @@
 //! Recording diagnostics and local, revision-checked vocabulary replay.
 use super::*;
 use notetaker_core::replay::{replay_library, replay_meeting};
+use notetaker_pipeline::browser_ingest::{
+    NATIVE_HOST_NAME, install_native_host_manifests, installed_manifest_paths,
+    pending_browser_recordings,
+};
 use notetaker_runtime::{
     invariants::{InvariantSnapshot, evaluate_invariants},
     process::{Kind, max_worker_rss_bytes},
@@ -74,7 +78,10 @@ fn runtime_report(
         system_level: status.system_level,
         free_disk_mb: available_space(library.root()).ok().map(|v| v / MIB),
         asr_rss_mb: max_worker_rss_bytes(Kind::Asr).map(|v| v / MIB),
-        // The browser queue is owned by the extension, outside this process.
+        // An unreadable inbox must not suppress recording health checks.
+        // The settings command below reports the underlying error.
+        browser_pending_packets: pending_browser_recordings(library.root())
+            .map_or(0, |queue| queue.pending_packets),
         ..Default::default()
     };
     let mut active = cache
@@ -126,6 +133,40 @@ fn runtime_report(
         *active = None;
     }
     Ok(serde_json::to_value(evaluate_invariants(&snapshot))?)
+}
+
+#[tauri::command]
+pub(crate) async fn browser_bridge_status(state: State<'_, Shared>) -> Reply<Value> {
+    let lib = library(&state)?;
+    blocking(move || bridge_status(&lib, installed_manifest_paths()?)).await
+}
+
+fn bridge_status(lib: &Library, manifests: Vec<PathBuf>) -> Result<Value> {
+    let queue = pending_browser_recordings(lib.root())?;
+    Ok(json!({
+        "installed": !manifests.is_empty(),
+        "manifests": manifests,
+        "active_recordings": queue.active_recordings,
+        "pending_packets": queue.pending_packets,
+        "total_bytes": queue.total_bytes,
+        "host_name": NATIVE_HOST_NAME,
+    }))
+}
+
+#[tauri::command]
+pub(crate) async fn install_browser_bridge(extension_id: String, browser: String) -> Reply<Value> {
+    blocking(move || {
+        // Only the CLI dispatches chrome-extension:// launches to the stdio host.
+        let exe = notetaker_runtime::paths::current_sibling(&format!(
+            "notetaker{}",
+            std::env::consts::EXE_SUFFIX
+        ))?;
+        let manifests = install_native_host_manifests(&extension_id, &browser, &exe)?;
+        Ok(json!({
+            "installed": true, "manifests": manifests, "registry_updated": cfg!(windows)
+        }))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -182,6 +223,64 @@ fn replay_scope(library: &Library, settings: &AppSettings, folder: Option<&str>)
 mod tests {
     use super::*;
     use notetaker_core::{Channel, Segment, Source, SpeakerId, folders::FolderSettings};
+
+    #[test]
+    fn browser_bridge_status_and_invariants_include_stopped_recordings() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let lib = Library::open(root.path())?;
+        assert_eq!(
+            bridge_status(&lib, vec![])?,
+            json!({
+                "installed": false, "manifests": [], "active_recordings": 0,
+                "pending_packets": 0, "total_bytes": 0, "host_name": "com.notetaker.browser_bridge"
+            })
+        );
+        let batch = serde_json::to_vec(&json!({
+            "v": 2, "type": "batch", "recordingId": "call-1", "host": "meet.example.org",
+            "startedAtMs": 1000, "packets": [
+                {"order": 1, "kind": "audio", "trackId": "r_1", "ts": 1000,
+                 "latestTs": 1003, "sampleRate": 16000, "pcmBase64": "AQAC".repeat(32)},
+                {"order": 2, "kind": "stop", "trackId": "", "ts": 1003,
+                 "latestTs": 1003, "sampleRate": 16000}
+            ]
+        }))?;
+        let mut frame = (batch.len() as u32).to_le_bytes().to_vec();
+        frame.extend(batch);
+        notetaker_pipeline::browser_ingest::serve_native_messaging(
+            lib.root(),
+            frame.as_slice(),
+            std::io::sink(),
+        )?;
+        let status = bridge_status(&lib, vec!["host.json".into()])?;
+        assert_eq!(status["installed"], true);
+        assert_eq!(status["manifests"], json!(["host.json"]));
+        assert_eq!(status["active_recordings"], 0);
+        assert_eq!(status["pending_packets"], 2);
+        assert!(status["total_bytes"].as_u64().unwrap() >= 96);
+        let report = runtime_report(&lib, &Default::default(), &Default::default())?;
+        assert!(
+            report["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|issue| issue["code"] == "browser_queue_pending"
+                    && issue["detail"].as_str().unwrap().contains('2'))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn install_browser_bridge_rejects_invalid_extension_id_and_browser() {
+        for (id, browser, reason) in [
+            ("abcdefghijklmnopabcdefghijklmnox", "chrome", "extension ID"),
+            ("abcdefghijklmnopabcdefghijklmnop", "firefox", "browser"),
+        ] {
+            let error =
+                tauri::async_runtime::block_on(install_browser_bridge(id.into(), browser.into()))
+                    .unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
 
     #[test]
     fn verification_is_optional_and_rejects_untyped_json() -> Result<()> {

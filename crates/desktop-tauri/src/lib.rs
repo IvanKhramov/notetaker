@@ -1276,6 +1276,8 @@ pub fn run() -> Result<()> {
             set_mic_muted,
             discard_recording,
             invariants_ipc::runtime_invariants,
+            invariants_ipc::browser_bridge_status,
+            invariants_ipc::install_browser_bridge,
             invariants_ipc::summary_verification,
             invariants_ipc::replay_meeting_vocabulary,
             invariants_ipc::replay_library_vocabulary,

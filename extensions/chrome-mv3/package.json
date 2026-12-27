@@ -1,0 +1,7 @@
+{
+  "name": "notetaker-chrome-mv3",
+  "version": "0.48.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test" }
+}

@@ -134,12 +134,12 @@ pub fn evaluate_invariants(snapshot: &InvariantSnapshot) -> InvariantReport {
         issue(
             BrowserQueuePending,
             Warning,
-            "Очередь Chrome не доставлена",
+            "Записи из браузера ожидают импорта",
             format!(
-                "Пакетов в очереди расширения: {}.",
+                "В локальной очереди браузера пакетов: {}.",
                 snapshot.browser_pending_packets
             ),
-            "Проверьте подключение расширения Chrome к приложению.",
+            "Откройте «Настройки → Диктовка и импорт» или проверьте состояние расширения.",
         );
     }
     InvariantReport {
@@ -251,7 +251,7 @@ mod tests {
             (StaleStatusHeartbeat, "Статус воркера устарел"),
             (LowDiskSpace, "Мало места на диске"),
             (HighAsrMemory, "Высокое потребление памяти ASR"),
-            (BrowserQueuePending, "Очередь Chrome не доставлена"),
+            (BrowserQueuePending, "Записи из браузера ожидают импорта"),
         ] {
             let issue = report.issues.iter().find(|i| i.code == code).unwrap();
             assert_eq!(issue.title, title);

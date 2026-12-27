@@ -155,3 +155,59 @@
     scale: none;
   }
 }
+
+.tag.bridge-pending {
+  background: var(--amber-bg);
+  color: var(--amber-ink);
+}
+
+.bridge-steps {
+  margin: 0;
+  padding-left: 1.5em;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.bridge-steps li::marker {
+  color: var(--muted);
+}
+
+.bridge-steps code {
+  font-size: 0.95em;
+  background: var(--tint);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.bridge-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.bridge-fields label {
+  display: grid;
+  gap: 5px;
+  font-size: 14px;
+  font-weight: 550;
+  min-width: 0;
+  flex: 1 1 185px;
+}
+
+.bridge-fields label:first-child {
+  flex: 3 1 300px;
+}
+
+.bridge-fields :is(input, select) {
+  width: 100%;
+  min-width: 0;
+  font-weight: 400;
+}
+
+.bridge-fields input[aria-invalid="true"] {
+  border-color: var(--red);
+}
+
+.bridge-fields ~ [role="alert"] {
+  color: var(--red);
+}
