@@ -7,9 +7,9 @@ use anyhow::{Context, Result, ensure};
 use chrono::{TimeDelta, Utc};
 use notetaker_asr_proto::AudioInput;
 use notetaker_capture::Channel;
-use notetaker_core::{Meeting, Source};
+use notetaker_core::Meeting;
 
-use crate::{Asr, PipelineEvent, RecordingConfig, StopHandle, decode, session::convert};
+use crate::{Asr, PipelineEvent, RecordingConfig, StopHandle, asr::convert_final, decode};
 
 pub(crate) fn run(
     meeting: &Meeting,
@@ -55,12 +55,13 @@ pub(crate) fn run(
         let _ = events.send(PipelineEvent::Warning(notice));
     }
     let mut segments = Vec::new();
+    let mut raw = Vec::new();
     for (wav, channel) in &wavs {
         ensure!(!stop.is_stopped(), "Распознавание отменено");
-        segments.extend(convert(
+        segments.extend(convert_final(
+            &mut raw,
             asr.transcribe(AudioInput::WavPath(wav.clone()), *channel, 0)?,
             *channel,
-            Source::Final,
         ));
         completed += 1;
         progress(completed);
@@ -99,6 +100,11 @@ pub(crate) fn run(
             None,
         )
     });
+    asr.finish_final_pass(
+        meeting,
+        raw,
+        diarization.as_ref().map_or(&[], |d| d.turns.as_slice()),
+    )?;
     crate::prosody::final_pass(
         meeting,
         wav_of(Channel::System),

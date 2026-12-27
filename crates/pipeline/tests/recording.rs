@@ -82,12 +82,14 @@ impl Asr for Fake {
                 end_ms: offset + duration,
                 text: format!("{channel:?} second"),
                 lang: Some("en".into()),
+                ..Default::default()
             },
             AsrSegment {
                 start_ms: offset,
                 end_ms: offset + duration / 2,
                 text: format!("{channel:?} first"),
                 lang: Some("en".into()),
+                ..Default::default()
             },
         ])
     }

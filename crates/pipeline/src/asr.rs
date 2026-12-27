@@ -19,6 +19,19 @@ pub trait Asr: Send + 'static {
     fn live_embedding_config(&self) -> Option<AsrConfig> {
         None
     }
+    /// Run once after the transcript and any speaker turns are available.
+    /// Legacy and remote recognizers without timed words have nothing to save.
+    fn finish_final_pass(
+        &self,
+        meeting: &notetaker_core::Meeting,
+        tracks: Vec<(Channel, Vec<Segment>)>,
+        turns: &[notetaker_asr_proto::SpeakerTurn],
+    ) -> Result<()> {
+        if tracks.is_empty() {
+            return Ok(());
+        }
+        crate::cascade::finish(meeting, self.live_embedding_config(), tracks, turns)
+    }
     fn start(&mut self) -> Result<()>;
     fn set_timeout(&mut self, _timeout: Duration) {}
     fn take_notice(&mut self) -> Option<String> {
@@ -61,6 +74,33 @@ pub trait Asr: Send + 'static {
         progress(1.0);
         Ok(result)
     }
+}
+
+/// Keep the worker hypotheses for the pass without cloning token arrays into
+/// the transcript, which retains its v1 segment shape.
+pub(crate) fn convert_final(
+    tracks: &mut Vec<(Channel, Vec<Segment>)>,
+    mut segments: Vec<Segment>,
+    channel: Channel,
+) -> Vec<notetaker_core::Segment> {
+    let mut raw = Vec::new();
+    for s in &mut segments {
+        if !s.words.is_empty() || !s.donor_words.is_empty() {
+            raw.push(Segment {
+                start_ms: s.start_ms,
+                end_ms: s.end_ms,
+                text: s.text.clone(),
+                lang: s.lang.clone(),
+                words: std::mem::take(&mut s.words),
+                donor_words: std::mem::take(&mut s.donor_words),
+                cascade: s.cascade,
+            });
+        }
+    }
+    if !raw.is_empty() {
+        tracks.push((channel, raw));
+    }
+    crate::session::convert(segments, channel, notetaker_core::Source::Final)
 }
 
 #[derive(Clone, Debug)]

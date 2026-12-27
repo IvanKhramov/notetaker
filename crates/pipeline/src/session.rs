@@ -1044,6 +1044,7 @@ fn run_asr(
                 let mut live_names = meeting.read_transcript()?;
                 crate::live_speakers::apply_pending(&mut live_names, &live_edits);
                 let mut final_segments = Vec::new();
+                let mut raw = Vec::new();
                 let _ = queue.events.send(PipelineEvent::FinalPassProgress {
                     completed: 0,
                     total: 2,
@@ -1051,10 +1052,10 @@ fn run_asr(
                 for (i, (wav, channel)) in
                     wavs.iter().zip([Channel::Mic, Channel::System]).enumerate()
                 {
-                    final_segments.extend(convert(
+                    final_segments.extend(crate::asr::convert_final(
+                        &mut raw,
                         asr.transcribe(AudioInput::WavPath(wav.clone()), channel, 0, queue)?,
                         channel,
-                        Source::Final,
                     ));
                     let _ = queue.events.send(PipelineEvent::FinalPassProgress {
                         completed: i + 1,
@@ -1079,6 +1080,11 @@ fn run_asr(
                     &queue.events,
                     Some((&live_clusters, &live_names)),
                 );
+                asr.asr.finish_final_pass(
+                    meeting,
+                    raw,
+                    diarization.as_ref().map_or(&[], |d| d.turns.as_slice()),
+                )?;
                 crate::prosody::final_pass(
                     meeting,
                     Some(&wavs[1]),
@@ -1262,6 +1268,7 @@ mod tests {
                     end_ms: end,
                     text: "text".into(),
                     lang: None,
+                    ..Default::default()
                 }],
                 Channel::Mic,
                 source,
@@ -1306,6 +1313,7 @@ mod tests {
                 end_ms: 100,
                 text: "final".into(),
                 lang: None,
+                ..Default::default()
             }],
             Channel::Mic,
             Source::Final,

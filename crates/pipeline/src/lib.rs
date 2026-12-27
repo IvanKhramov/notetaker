@@ -1,6 +1,7 @@
 //! Recording continues independently of the single, sequential ASR worker.
 mod asr;
 mod asr_calibration;
+pub mod cascade;
 mod diarization;
 pub mod dictation;
 mod voices;

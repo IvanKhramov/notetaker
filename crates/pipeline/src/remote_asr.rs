@@ -267,6 +267,7 @@ impl RemoteAsr {
                 end_ms: offset.checked_add(duration).context("timestamp overflow")?,
                 text,
                 lang: Some(self.language.clone()),
+                ..Default::default()
             }])
         };
         match self.backend {
@@ -312,6 +313,7 @@ impl RemoteAsr {
                             end_ms: time(s.end)?,
                             text: s.text,
                             lang: Some(self.language.clone()),
+                            ..Default::default()
                         })
                     })
                     .collect()
@@ -637,7 +639,8 @@ mod tests {
                 start_ms: 1125,
                 end_ms: 1500,
                 text: "да".into(),
-                lang: Some("ru".into())
+                lang: Some("ru".into()),
+                ..Default::default()
             }]
         );
         let request = handle.join().unwrap();
