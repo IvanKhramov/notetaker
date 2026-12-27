@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>Notetaker</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="popup.js"></script>
+</head>
+<body>
+  <header><strong>Notetaker</strong><span id="connection">Проверка связи</span></header>
+  <main aria-live="polite">
+    <h1 id="status">Проверяю вкладку…</h1>
+    <div id="call"></div>
+    <dl>
+      <dt>Спикеры</dt><dd id="source">Нет данных</dd>
+      <dt>В очереди</dt><dd id="queue">0</dd>
+    </dl>
+    <p id="notice" role="status" hidden></p>
+  </main>
+  <footer>
+    <div class="controls">
+      <button id="start" hidden>Начать запись</button>
+      <button id="resume" hidden>Продолжить</button>
+      <button id="pause" hidden>Пауза</button>
+      <button id="stop" hidden>Стоп</button>
+    </div>
+    <button id="tab" hidden>Захват вкладки</button>
+    <small id="hint" hidden>Весь звук вкладки попадёт в одну дорожку. Микрофон останется отдельно.</small>
+    <button id="retry" hidden>Повторить отправку</button>
+  </footer>
+</body>
+</html>

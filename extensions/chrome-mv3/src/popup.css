@@ -1,0 +1,17 @@
+:root { font: 14px/1.45 system-ui, sans-serif; color: #23362e; background: #faf9f5; }
+body { width: 312px; margin: 0; padding: 20px; }
+header, .controls { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+header strong { letter-spacing: -0.4px; font-size: 16px; }
+#connection { font-size: 12px; background: #edeae2; border-radius: 16px; padding: 4px 10px; }
+#connection.online { background: #dfecde; }
+h1 { font: 26px/1.2 Georgia, serif; margin: 22px 0 4px; }
+#call, dt, small { color: #606b62; overflow-wrap: anywhere; }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 8px; border-top: 1px solid #dfdfd5; margin: 18px 0; padding-top: 14px; }
+dd { text-align: right; margin: 0; font-weight: 500; }
+p { color: #834626; background: #f6ebdd; padding: 10px; border-radius: 10px; }
+button { width: 100%; border: 0; border-radius: 10px; padding: 11px; background: #315d49; color: white; font: 600 14px system-ui; cursor: pointer; }
+button:hover { filter: brightness(0.94); }
+button:disabled { opacity: 0.55; }
+#stop { background: #f4e2dc; color: #873321; }
+#tab, #retry { margin-top: 8px; background: #eaece4; color: inherit; }
+small:not([hidden]) { display: block; margin-top: 8px; }
