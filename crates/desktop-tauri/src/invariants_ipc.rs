@@ -249,7 +249,10 @@ mod tests {
         let saved = fs::read(&transcript)?;
         let modified = fs::metadata(&transcript)?.modified()?;
         fs::write(&transcript, b"{")?;
-        fs::File::open(&transcript)?.set_modified(modified)?;
+        fs::File::options()
+            .write(true)
+            .open(&transcript)?
+            .set_modified(modified)?;
         let meta = meeting.path().join("meta.yaml");
         let hidden = meeting.path().join("hidden.yaml");
         fs::rename(&meta, &hidden)?;
@@ -260,7 +263,10 @@ mod tests {
         meeting.update_transcript(|transcript| {
             transcript.rename_speaker("S1", "Анна");
         })?;
-        fs::File::open(&transcript)?.set_modified(modified + Duration::from_secs(2))?;
+        fs::File::options()
+            .write(true)
+            .open(&transcript)?
+            .set_modified(modified + Duration::from_secs(2))?;
         let report = runtime_report(&lib, &status, &cache)?;
         assert!(
             report["issues"]
