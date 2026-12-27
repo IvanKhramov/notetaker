@@ -4,6 +4,7 @@ pub mod bundle;
 pub mod diagnostics;
 pub mod file_lock;
 pub mod gpu_addon;
+pub mod invariants;
 pub mod local_llm;
 pub mod paths;
 pub mod process;

@@ -102,6 +102,7 @@ mod documents;
 mod downloads;
 mod import_worker;
 mod inbox_worker;
+mod invariants_ipc;
 mod settings;
 mod tray;
 use settings::{effective_config, policy_config};
@@ -1270,6 +1271,10 @@ pub fn run() -> Result<()> {
             add_bookmark,
             set_mic_muted,
             discard_recording,
+            invariants_ipc::runtime_invariants,
+            invariants_ipc::summary_verification,
+            invariants_ipc::replay_meeting_vocabulary,
+            invariants_ipc::replay_library_vocabulary,
             calendar::test_calendar_feed,
             calendar::list_calendar_feeds,
             calendar::add_calendar_feed,
