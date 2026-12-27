@@ -1,5 +1,5 @@
 //! Shared vocabulary for ASR correction and summary prompts.
-use std::{fs, io, path::Path};
+use std::{collections::HashSet, fs, io, path::Path};
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct VocabularyPreset {
@@ -135,6 +135,112 @@ fn normalize_number(text: &str, number: &str) -> Option<(String, usize)> {
     ))
 }
 
+/// Lossless syntax tree. Unknown lines are opaque, so editing a rule never
+/// rewrites comments, future syntax or the line endings of its neighbours.
+#[derive(Clone, Debug, Default)]
+pub struct GlossaryDoc {
+    lines: Vec<GlossaryLine>,
+}
+
+#[derive(Clone, Debug)]
+enum GlossaryLine {
+    Literal(String),
+    Rule {
+        leading: String,
+        canonical: String,
+        separator: String,
+        aliases: String,
+        trailing: String,
+    },
+}
+
+fn russian(c: char) -> bool {
+    matches!(c, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё')
+}
+
+fn valid_term(term: &str) -> bool {
+    let term = term
+        .strip_suffix('*')
+        .filter(|s| s.ends_with(russian))
+        .unwrap_or(term);
+    term.chars().any(char::is_alphanumeric)
+        && term.chars().all(|c| {
+            c.is_alphanumeric()
+                || c.is_whitespace()
+                || matches!(c, '-' | '.' | '+' | '#' | '/' | '_')
+        })
+}
+
+fn parse_line(raw: &str) -> GlossaryLine {
+    // '#' in C# or an alias is part of the word.
+    let comment = raw
+        .match_indices('#')
+        .find(|(i, _)| *i == 0 || raw[..*i].ends_with(char::is_whitespace))
+        .map_or(raw.len(), |(i, _)| i);
+    let body = raw[..comment].trim();
+    let leading = raw.len() - raw.trim_start().len();
+    let (canonical, rhs) = match body.split_once('=') {
+        Some((left, right)) => (left.trim_end(), Some(right)),
+        None => (body, None),
+    };
+    let mut end = leading + body.len();
+    let (canonical, aliases) = match (canonical.strip_suffix('<'), rhs) {
+        (Some(term), Some(rhs)) => {
+            let Some(inner) = rhs
+                .trim()
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+            else {
+                return GlossaryLine::Literal(raw.into());
+            };
+            end -= 1 + inner.len() - inner.trim_end().len();
+            (term.trim_end(), inner.trim())
+        }
+        _ => (canonical, rhs.unwrap_or_default().trim()),
+    };
+    if !valid_term(canonical) {
+        return GlossaryLine::Literal(raw.into());
+    }
+    GlossaryLine::Rule {
+        leading: raw[..leading].into(),
+        canonical: canonical.into(),
+        separator: raw[leading + canonical.len()..end - aliases.len()].into(),
+        aliases: aliases.into(),
+        trailing: raw[end..].into(),
+    }
+}
+
+pub fn parse_glossary_doc(text: &str) -> GlossaryDoc {
+    GlossaryDoc {
+        lines: text.split_inclusive('\n').map(parse_line).collect(),
+    }
+}
+
+pub fn serialize_glossary_doc(doc: &GlossaryDoc) -> String {
+    let mut text = String::new();
+    for line in &doc.lines {
+        match line {
+            GlossaryLine::Literal(raw) => text.push_str(raw),
+            GlossaryLine::Rule {
+                leading,
+                canonical,
+                separator,
+                aliases,
+                trailing,
+            } => {
+                for part in [leading, canonical, separator, aliases, trailing] {
+                    text.push_str(part);
+                }
+            }
+        }
+    }
+    text
+}
+
+fn alias_list(value: &str) -> impl Iterator<Item = &str> {
+    value.split(',').map(str::trim).filter(|s| !s.is_empty())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Vocabulary {
     entries: Vec<Entry>,
@@ -145,6 +251,17 @@ struct Entry {
     term: String,
     lower: String,
     aliases: Vec<String>,
+    inflect: bool,
+}
+
+impl Entry {
+    fn latin(&self) -> bool {
+        self.term.is_ascii() && self.term.chars().any(|c| c.is_ascii_alphabetic())
+    }
+
+    fn asr_only(&self) -> bool {
+        self.aliases.is_empty() && self.latin() && !self.term.contains(char::is_whitespace)
+    }
 }
 
 impl Vocabulary {
@@ -187,52 +304,109 @@ impl Vocabulary {
         Ok(vocabulary)
     }
 
-    /// Preserve comments and existing aliases. Revision checking prevents lost edits.
+    /// Legacy callers expect a new overriding line and an unchanged file prefix.
     pub fn add_term_to_library(
         library: &Path,
         term: &str,
         alias: Option<&str>,
     ) -> crate::Result<()> {
+        Self::save_term(library, term, alias, true)
+    }
+
+    /// Extend the last effective rule in place, preserving user formatting.
+    pub fn add_term_preserving_file(
+        library_root: &Path,
+        canonical: &str,
+        alias: Option<&str>,
+    ) -> crate::Result<()> {
+        Self::save_term(library_root, canonical, alias, false)
+    }
+
+    fn save_term(
+        library: &Path,
+        term: &str,
+        alias: Option<&str>,
+        append: bool,
+    ) -> crate::Result<()> {
         let term = term.trim();
         let alias = alias.map(str::trim).filter(|s| !s.is_empty());
-        if term.contains(['\r', '\n', '='])
-            || Self::parse(term).terms() != [term]
-            || alias.is_some_and(|s| s.contains(['\r', '\n', ',', '=']))
+        if term.contains(['\r', '\n'])
+            || !valid_term(term)
+            || term.split_whitespace().any(|word| word.starts_with('#'))
+            || alias.is_some_and(|s| {
+                s.contains(['\r', '\n', ',', '=', '[', ']'])
+                    || s.split_whitespace().any(|word| word.starts_with('#'))
+            })
         {
             return Err(
                 io::Error::new(io::ErrorKind::InvalidInput, "Некорректная запись словаря").into(),
             );
         }
         let lib = crate::Library::open(library)?;
-        let mut file = lib.load_shared_text("vocabulary.txt")?;
-        let parsed = Self::parse(&file.value);
-        let mut aliases = Vec::new();
-        if let Some(entry) = parsed
-            .entries
-            .iter()
-            .find(|e| e.lower == term.to_lowercase())
+        let file = lib.load_shared_text("vocabulary.txt")?;
+        let mut doc = parse_glossary_doc(&file.value);
+        let key = term.trim_end_matches('*').to_lowercase();
+        let newline = if file.value.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let existing = doc.lines.iter_mut().rev().find(|line| {
+            matches!(line, GlossaryLine::Rule { canonical, .. }
+                if canonical.trim_end_matches('*').to_lowercase() == key)
+        });
+        let mut spelling = term.to_owned();
+        let mut updated = String::new();
+        let mut insert = true;
+        if let Some(GlossaryLine::Rule {
+            canonical,
+            separator,
+            aliases,
+            ..
+        }) = existing
         {
-            if alias.is_none_or(|s| entry.aliases.contains(&s.to_lowercase())) && entry.term == term
+            if canonical.ends_with('*') && !term.ends_with('*') {
+                spelling.push('*');
+            }
+            updated.clone_from(aliases);
+            if let Some(alias) = alias
+                && !alias_list(aliases).any(|a| a.to_lowercase() == alias.to_lowercase())
             {
+                if !updated.is_empty() {
+                    updated.push_str(", ");
+                }
+                updated.push_str(alias);
+            }
+            if spelling == *canonical && updated == *aliases {
                 return Ok(());
             }
-            aliases.clone_from(&entry.aliases);
+            if !append {
+                canonical.clone_from(&spelling);
+                if separator.is_empty() && !updated.is_empty() {
+                    separator.push_str(" = ");
+                }
+                aliases.clone_from(&updated);
+                insert = false;
+            }
+        } else if let Some(alias) = alias {
+            updated.push_str(alias);
         }
-        if let Some(alias) = alias
-            && !aliases.contains(&alias.to_lowercase())
-        {
-            aliases.push(alias.into());
+        if insert {
+            if !file.value.is_empty() && !file.value.ends_with('\n') {
+                doc.lines.push(GlossaryLine::Literal(newline.into()));
+            }
+            if !updated.is_empty() {
+                spelling.push_str(" = ");
+                spelling.push_str(&updated);
+            }
+            spelling.push_str(newline);
+            doc.lines.push(parse_line(&spelling));
         }
-        if !file.value.is_empty() && !file.value.ends_with('\n') {
-            file.value.push('\n');
-        }
-        file.value.push_str(term);
-        if !aliases.is_empty() {
-            file.value.push_str(" = ");
-            file.value.push_str(&aliases.join(", "));
-        }
-        file.value.push('\n');
-        lib.save_shared_text("vocabulary.txt", &file.value, file.revision)?;
+        lib.save_shared_text(
+            "vocabulary.txt",
+            &serialize_glossary_doc(&doc),
+            file.revision,
+        )?;
         Ok(())
     }
 
@@ -248,33 +422,21 @@ impl Vocabulary {
     }
 
     pub fn merge(&mut self, text: &str) {
-        for line in text
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.starts_with('#'))
-        {
-            let (term, aliases) = line.split_once('=').unwrap_or((line, ""));
-            let term = term.trim();
-            if !term.chars().any(char::is_alphanumeric)
-                || !term.chars().all(|c| {
-                    c.is_alphanumeric()
-                        || c.is_whitespace()
-                        || matches!(c, '-' | '.' | '+' | '#' | '/' | '_')
-                })
-            {
+        for line in parse_glossary_doc(text).lines {
+            let GlossaryLine::Rule {
+                canonical, aliases, ..
+            } = line
+            else {
                 continue;
-            }
+            };
+            let term = canonical.trim_end_matches('*');
             let lower = term.to_lowercase();
             self.entries.retain(|entry| entry.lower != lower);
             self.entries.push(Entry {
                 term: term.into(),
                 lower,
-                aliases: aliases
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_lowercase)
-                    .collect(),
+                aliases: alias_list(&aliases).map(str::to_lowercase).collect(),
+                inflect: canonical.ends_with('*'),
             });
         }
     }
@@ -299,24 +461,47 @@ impl Vocabulary {
             .collect()
     }
 
+    /// Canonical spellings for ASR donor allowlisting, including standalone words.
+    pub fn bare_latin_whitelist(&self) -> HashSet<String> {
+        self.entries
+            .iter()
+            .filter(|e| e.asr_only() || (e.latin() && !e.aliases.is_empty()))
+            .map(|e| e.term.clone())
+            .collect()
+    }
+
+    pub fn llm_prompt_terms(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|e| !e.asr_only())
+            .map(|e| e.term.clone())
+            .collect()
+    }
+
+    /// ASR prompts retain standalone Latin hotwords.
     pub fn prompt_context(&self) -> String {
-        if self.entries.is_empty() {
+        Self::format_prompt(self.entries.iter())
+    }
+
+    /// LLM prompts must not include standalone Latin ASR hints.
+    pub fn prompt_glossary(&self) -> String {
+        Self::format_prompt(self.entries.iter().filter(|e| !e.asr_only()))
+    }
+
+    fn format_prompt<'a>(entries: impl Iterator<Item = &'a Entry>) -> String {
+        let terms = entries
+            .map(|Entry { term, aliases, .. }| {
+                if aliases.is_empty() {
+                    term.clone()
+                } else {
+                    format!("{term} ({})", aliases.join(", "))
+                }
+            })
+            .collect::<Vec<_>>();
+        if terms.is_empty() {
             return String::new();
         }
-        format!(
-            "\n\nПравильное написание терминов: {}",
-            self.entries
-                .iter()
-                .map(|Entry { term, aliases, .. }| {
-                    if aliases.is_empty() {
-                        term.clone()
-                    } else {
-                        format!("{term} ({})", aliases.join(", "))
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("; ")
-        )
+        format!("\n\nПравильное написание терминов: {}", terms.join("; "))
     }
 
     pub fn correct(&self, text: &str) -> String {
@@ -331,16 +516,32 @@ impl Vocabulary {
                 // Longest explicit phrase wins. Later library entries win ties.
                 let mut best = None;
                 for entry in &self.entries {
-                    for spelling in std::iter::once(&entry.lower).chain(&entry.aliases) {
-                        if let Some(len) = match_phrase(rest, spelling)
-                            && best.is_none_or(|(n, _)| len >= n)
+                    let canonical = (&*entry.lower, entry.inflect);
+                    let aliases = entry.aliases.iter().map(|alias| {
+                        match alias
+                            .strip_suffix('*')
+                            .filter(|stem| stem.ends_with(russian))
                         {
-                            best = Some((len, &entry.term));
+                            Some(stem) => (stem, true),
+                            None => (alias.as_str(), false),
+                        }
+                    });
+                    for (spelling, wildcard) in std::iter::once(canonical).chain(aliases) {
+                        if let Some((len, ending)) = match_phrase(rest, spelling, wildcard)
+                            && best.is_none_or(|(n, _, _)| len >= n)
+                        {
+                            best = Some((len, entry.term.as_str(), ending));
                         }
                     }
                 }
-                if let Some((len, term)) = best {
-                    out.push_str(term);
+                if let Some((len, term, ending)) = best {
+                    if ending.is_empty() || !term.ends_with(russian) {
+                        out.push_str(term);
+                    } else {
+                        // A final й belongs to the nominative (деплой → деплоя).
+                        out.push_str(term.trim_end_matches(['й', 'Й']));
+                        out.push_str(&ending.to_lowercase());
+                    }
                     rest = &rest[len..];
                     continue;
                 }
@@ -359,7 +560,8 @@ impl Vocabulary {
             if lower.chars().count() >= 5 {
                 let mut candidates = self.entries.iter().filter(|entry| {
                     let target = &entry.lower;
-                    target.chars().count() >= 5
+                    !entry.inflect
+                        && target.chars().count() >= 5
                         && same_script(&lower, target)
                         && edit_one(&lower, target)
                 });
@@ -376,7 +578,7 @@ impl Vocabulary {
     }
 }
 
-fn match_phrase(text: &str, spelling: &str) -> Option<usize> {
+fn match_phrase<'a>(text: &'a str, spelling: &str, wildcard: bool) -> Option<(usize, &'a str)> {
     let mut rest = text;
     let mut words = spelling.split_whitespace();
     let mut word = words.next()?;
@@ -393,7 +595,23 @@ fn match_phrase(text: &str, spelling: &str) -> Option<usize> {
         rest = rest.trim_start_matches([' ', '\t']);
         word = next;
     }
-    (!rest.starts_with(char::is_alphanumeric)).then_some(text.len() - rest.len())
+    let consumed = text.len() - rest.len();
+    if !rest.starts_with(char::is_alphanumeric) {
+        return Some((consumed, ""));
+    }
+    if !wildcard {
+        return None;
+    }
+    let end = rest
+        .find(|c: char| !c.is_alphanumeric())
+        .unwrap_or(rest.len());
+    let ending = &rest[..end];
+    const ENDINGS: &[&str] = &[
+        "а", "я", "у", "ю", "е", "и", "ы", "о", "ом", "ем", "ой", "ей", "ам", "ям", "ами", "ями",
+        "ах", "ях", "ов", "ев", "ую", "юю", "ым", "им", "ого", "его", "ому", "ему", "ых", "их",
+    ];
+    (end <= 6 && ENDINGS.contains(&ending.to_lowercase().as_str()))
+        .then_some((consumed + end, ending))
 }
 
 fn same_script(a: &str, b: &str) -> bool {
@@ -568,5 +786,98 @@ mod integration_tests {
         let untouched =
             "x_20 на 20 см 20 на 20 см2 v2.1 5 процентов_роста 31 февраля 2024 года `20 на 20 см`";
         assert_eq!(normalize_russian_itn(untouched), untouched);
+    }
+}
+
+#[cfg(test)]
+mod glossary_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_syntax_round_trips_verbatim() {
+        for text in [
+            "",
+            "\r\n\n\t \r\n",
+            "# header\n A = x, y   # note\r\nB <= [ z* ]\n\nC#",
+            "  Deckhouse\t<=\t[декхаус*, ДЭКХАУС* ] # Компания\r\n\t unknown ?\r\n\n",
+            "Broken <= [a,b\n  = t\nEmpty <= [  ] # ok\r\nEmpty =  \nЦель*\n",
+            "\u{feff}# header\r\n\tКубер* <= [кубэр*]\r\nC# = си шарп # lang",
+        ] {
+            assert_eq!(serialize_glossary_doc(&parse_glossary_doc(text)), text);
+        }
+    }
+
+    #[test]
+    fn only_curated_whole_word_endings_transfer_to_cyrillic() {
+        let vocab = Vocabulary::parse(
+            "Deckhouse <= [декхаус*, дэкхаус*] # product\nКубер* = кубэр*\nДеплой* <= [депло*]\nЗадачник = таск*",
+        );
+        for suffix in [
+            "", "а", "я", "у", "ю", "е", "и", "ы", "о", "ом", "ем", "ой", "ей", "ам", "ям", "ами",
+            "ями", "ах", "ях", "ов", "ев", "ую", "юю", "ым", "им", "ого", "его", "ому", "ему",
+            "ых", "их",
+        ] {
+            assert_eq!(
+                vocab.correct(&format!("декхаус{suffix}, кубэр{suffix}")),
+                format!("Deckhouse, Кубер{suffix}")
+            );
+        }
+        assert_eq!(
+            vocab.correct("КУБЕРОМ, дЭКхаУСОВ! тасками"),
+            "Кубером, Deckhouse! Задачниками"
+        );
+        assert_eq!(
+            vocab.correct("депло деплоя деплоем деплой"),
+            "Деплой Деплоя Деплоем Деплой"
+        );
+        let untouched = "декхаусный кубэрище куберщик субдекхаус декхаусом1 декхаусs";
+        assert_eq!(vocab.correct(untouched), untouched);
+        assert_eq!(
+            Vocabulary::parse("Cloud = clou*").correct("clouster"),
+            "clouster"
+        );
+    }
+
+    #[test]
+    fn asr_only_latin_words_stay_out_of_llm_prompts() {
+        let vocab = Vocabulary::parse(
+            "Flant\nC# # language\nDeckhouse <= [декхаус*]\nКубер*\nРусский = russian",
+        );
+        assert_eq!(
+            vocab.bare_latin_whitelist(),
+            HashSet::from(["Flant".into(), "C#".into(), "Deckhouse".into()])
+        );
+        assert_eq!(vocab.llm_prompt_terms(), ["Deckhouse", "Кубер", "Русский"]);
+        assert!(vocab.prompt_context().contains("Flant"));
+        assert!(!vocab.prompt_glossary().contains("Flant"));
+        assert!(vocab.prompt_glossary().contains("Deckhouse"));
+        assert_eq!(Vocabulary::parse("Flant").prompt_glossary(), "");
+    }
+
+    #[test]
+    fn edit_only_last_rule_preserving_comments_spacing_and_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = crate::Library::open(dir.path()).unwrap();
+        let original = "# Header\r\nFlant = старое\r\n\r\n  Flant\t<= [ Флант  ]  # note\r\nC#";
+        lib.save_shared_text("vocabulary.txt", original, Default::default())
+            .unwrap();
+        let add = |term, alias| Vocabulary::add_term_preserving_file(dir.path(), term, alias);
+        add("Flant", Some("Флэнт")).unwrap();
+        add("Flant", Some("флэнт")).unwrap();
+        add("C#", Some("си шарп")).unwrap();
+        assert!(add("Flant", Some("alias] # other")).is_err());
+        assert!(add("Bad\nLine", None).is_err());
+        let expected = original
+            .replace("Флант  ]", "Флант, Флэнт  ]")
+            .replace("C#", "C# = си шарп");
+        assert_eq!(
+            lib.load_shared_text("vocabulary.txt").unwrap().value,
+            expected
+        );
+        add("Grafana", None).unwrap();
+        assert_eq!(
+            lib.load_shared_text("vocabulary.txt").unwrap().value,
+            format!("{expected}\r\nGrafana\r\n")
+        );
     }
 }

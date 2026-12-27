@@ -13,7 +13,9 @@ mod people;
 pub mod sharing;
 pub use people::{PeopleEdits, Person, person_from_name, resolve_people};
 pub mod relations;
+pub mod replay;
 pub use relations::{RelatedMeeting, TopicMention, build_topic_timeline, find_related_meetings};
+pub use replay::{ReplayStats, replay_library, replay_meeting};
 mod relationships;
 pub use relationships::{CarryOver, MeetingSummary, PersonPage, Series, decisions};
 mod digest;
@@ -56,7 +58,10 @@ pub use export_bundle::{
 };
 pub use model::{SpeakerIdentity, SpeakerNameSource, VoiceRecognition};
 pub use speakers::{MergeUndo, SpeakerStats, SpeakerTimeline, TimelineSegment};
-pub use vocabulary::{Vocabulary, VocabularyPreset, builtin_presets, normalize_russian_itn};
+pub use vocabulary::{
+    GlossaryDoc, Vocabulary, VocabularyPreset, builtin_presets, normalize_russian_itn,
+    parse_glossary_doc, serialize_glossary_doc,
+};
 pub use voices::{
     AUTOMATIC_MARGIN, AUTOMATIC_THRESHOLD, SpeakerEdit, SpeakerEditResult, SpeakerUndo,
 };

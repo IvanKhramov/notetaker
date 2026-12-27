@@ -16,6 +16,7 @@ mod cmd_probe;
 mod cmd_prosody;
 mod cmd_record;
 mod cmd_rediarize;
+mod cmd_replay;
 mod cmd_search;
 mod cmd_self_update;
 mod cmd_show;
@@ -63,6 +64,8 @@ enum Command {
     Search(cmd_search::SearchArgs),
     /// Rebuild the disposable search index.
     Reindex(cmd_search::ReindexArgs),
+    /// Reapply glossary corrections without running speech recognition.
+    Replay(cmd_replay::Args),
     /// List people in the library.
     People(cmd_people::PeopleArgs),
     /// Show meetings and tasks for a person.
@@ -119,6 +122,7 @@ fn main() -> anyhow::Result<()> {
         Command::Ktalk(args) => cmd_ktalk::run(args),
         Command::Search(args) => cmd_search::search(args),
         Command::Reindex(args) => cmd_search::reindex(args),
+        Command::Replay(args) => cmd_replay::run(args),
         Command::People(args) => cmd_people::people(args),
         Command::Person(args) => cmd_people::person(args),
         Command::Digest(args) => cmd_people::digest(args),
