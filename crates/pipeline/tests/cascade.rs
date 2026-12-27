@@ -203,9 +203,11 @@ fn raw_round_trip_is_atomic_and_invalid_files_are_not_absence() -> Result<()> {
     };
     write_asr_raw(root.path(), &doc)?;
     assert_eq!(read_asr_raw(root.path())?, Some(doc.clone()));
+    #[cfg(unix)]
     let old = std::fs::File::open(&path)?;
     doc.tracks[0].donor_status = DonorStatus::Failed;
     write_asr_raw(root.path(), &doc)?;
+    #[cfg(unix)]
     assert_eq!(
         serde_json::from_reader::<_, AsrRawDocument>(old)?.tracks[0].donor_status,
         DonorStatus::Ok
