@@ -127,6 +127,153 @@ pub fn validate_extension_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+pub const NATIVE_HOST_NAME: &str = "com.notetaker.browser_bridge";
+pub const HOST_BROWSERS: [&str; 4] = ["chrome", "edge", "chromium", "all"];
+
+pub struct NativeHostTarget {
+    pub path: PathBuf,
+    #[cfg(windows)]
+    pub registry_key: String,
+}
+
+pub fn native_host_targets(browser: &str) -> Result<Vec<NativeHostTarget>> {
+    ensure!(HOST_BROWSERS.contains(&browser), "invalid browser");
+    let base =
+        directories::BaseDirs::new().context("cannot locate user configuration directory")?;
+    let root = if cfg!(windows) {
+        base.data_local_dir().join("Notetaker")
+    } else {
+        base.config_dir().to_owned()
+    };
+    let mut targets = Vec::new();
+    for (name, directory, mac_directory, _key) in [
+        ("chrome", "google-chrome", "Google/Chrome", r"Google\Chrome"),
+        (
+            "edge",
+            "microsoft-edge",
+            "Microsoft Edge",
+            r"Microsoft\Edge",
+        ),
+        ("chromium", "chromium", "Chromium", "Chromium"),
+    ] {
+        if browser != "all" && browser != name {
+            continue;
+        }
+        let directory = if cfg!(target_os = "macos") {
+            mac_directory
+        } else {
+            directory
+        };
+        targets.push(NativeHostTarget {
+            path: root
+                .join(directory)
+                .join("NativeMessagingHosts")
+                .join(format!("{NATIVE_HOST_NAME}.json")),
+            #[cfg(windows)]
+            registry_key: format!(r"HKCU\Software\{_key}\NativeMessagingHosts\{NATIVE_HOST_NAME}"),
+        });
+    }
+    Ok(targets)
+}
+
+pub fn native_host_manifest(id: &str, exe: &Path) -> Result<String> {
+    validate_extension_id(id)?;
+    let exe = exe.to_str().context("host path is not UTF-8")?;
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "name": NATIVE_HOST_NAME, "description": "Notetaker browser recording bridge",
+        "type": "stdio", "path": exe,
+        "allowed_origins": [format!("chrome-extension://{id}/")]
+    }))?)
+}
+
+pub fn install_native_host_manifests(id: &str, browser: &str, exe: &Path) -> Result<Vec<PathBuf>> {
+    let manifest = native_host_manifest(id, exe)?;
+    let targets = native_host_targets(browser)?;
+    ensure!(
+        exe.is_absolute() && exe.is_file(),
+        "missing native messaging host: {}",
+        exe.display()
+    );
+    let mut paths = Vec::new();
+    for target in targets {
+        let path = target.path;
+        let parent = path.parent().context("missing manifest directory")?;
+        fs::create_dir_all(parent)?;
+        let mut temp = NamedTempFile::new_in(parent)?;
+        temp.write_all(manifest.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(&path)?;
+        #[cfg(windows)]
+        {
+            let result =
+                notetaker_runtime::process::hide_window(&mut std::process::Command::new("reg.exe"))
+                    .args(["add", &target.registry_key, "/ve", "/t", "REG_SZ", "/d"])
+                    .arg(&path)
+                    .arg("/f")
+                    .output()?;
+            ensure!(
+                result.status.success(),
+                "reg.exe failed with {}",
+                result.status
+            );
+        }
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
+fn valid_manifest(path: &Path) -> Result<bool> {
+    const LIMIT: u64 = 64 * 1024;
+    match fs::metadata(path) {
+        Ok(meta) if !meta.is_file() || meta.len() > LIMIT => return Ok(false),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?.take(LIMIT).read_to_end(&mut bytes)?;
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(false);
+    };
+    Ok(doc["name"] == NATIVE_HOST_NAME
+        && doc["type"] == "stdio"
+        && doc["path"]
+            .as_str()
+            .map(Path::new)
+            .is_some_and(|p| p.is_absolute() && p.is_file())
+        && doc["allowed_origins"].as_array().is_some_and(|origins| {
+            origins.iter().any(|origin| {
+                origin
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("chrome-extension://")?.strip_suffix('/'))
+                    .is_some_and(|id| validate_extension_id(id).is_ok())
+            })
+        }))
+}
+
+/// Check the per-user registration. The browser may still have disabled the extension.
+pub fn installed_manifest_paths() -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for target in native_host_targets("all")? {
+        if !valid_manifest(&target.path)? {
+            continue;
+        }
+        #[cfg(windows)]
+        if !notetaker_runtime::process::hide_window(&mut std::process::Command::new("reg.exe"))
+            .args(["query", &target.registry_key, "/f"])
+            .arg(&target.path)
+            .args(["/d", "/e"])
+            .output()?
+            .status
+            .success()
+        {
+            continue;
+        }
+        paths.push(target.path);
+    }
+    Ok(paths)
+}
+
 fn validate_id(id: &str) -> Result<()> {
     ensure!(
         (1..=96).contains(&id.len())
@@ -724,4 +871,31 @@ pub fn mix_tracks_windowed(tracks: &[MixTrack], mut output: impl Write) -> Resul
         base += count as i64;
     }
     Ok(end as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_manifest_status_requires_a_valid_origin_and_existing_host() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("host.json");
+        let id = "abcdefghijklmnopabcdefghijklmnop";
+        let exe = std::env::current_exe()?;
+        assert!(!valid_manifest(&path)?);
+        fs::write(&path, "{")?;
+        assert!(!valid_manifest(&path)?);
+        fs::write(
+            &path,
+            native_host_manifest(id, &temp.path().join("missing"))?,
+        )?;
+        assert!(!valid_manifest(&path)?);
+        let manifest = native_host_manifest(id, &exe)?;
+        fs::write(&path, manifest.replace(id, "invalid"))?;
+        assert!(!valid_manifest(&path)?);
+        fs::write(&path, manifest)?;
+        assert!(valid_manifest(&path)?);
+        Ok(())
+    }
 }

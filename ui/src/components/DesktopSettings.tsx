@@ -11,6 +11,11 @@ import {
   type DictationConfig,
 } from "../api/studio";
 import type { Feed, Hotkeys, Preset, Remote } from "../api/desktop";
+import {
+  browserBridgeStatus,
+  installBrowserBridge,
+  type BridgeBrowser,
+} from "../api/meetlog";
 
 export function Guard({
   fields,
@@ -522,7 +527,133 @@ export function CaptureSettings() {
       <Guard fields={["watch_inbox"]}>
         <InboxSettings />
       </Guard>
+      <BrowserBridgeSettings />
     </>
+  );
+}
+
+function BrowserBridgeSettings() {
+  const { notify } = useWorkspace();
+  const { value, failure, reload } = useLiveStatus(browserBridgeStatus);
+  const [id, setId] = useState("");
+  const [browser, setBrowser] = useState<BridgeBrowser>("all");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const valid = /^[a-p]{32}$/.test(id);
+  const invalid = !!id && !valid;
+
+  async function install() {
+    if (!value || !valid || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await installBrowserBridge(id, browser);
+      if (result?.installed) {
+        reload();
+        notify("Расширение подключено");
+      }
+    } catch (e) {
+      setError(studioError(e));
+      reload();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <SettingsCard
+      title="Расширение браузера (Chrome / Edge)"
+      description="Передавайте записи встреч из вкладки браузера в локальную библиотеку."
+    >
+      <div className="line wrap" role="status">
+        {failure ? (
+          <small>Не удалось проверить подключение. {failure}</small>
+        ) : value === null ? (
+          <small>Подключение доступно в настольном приложении.</small>
+        ) : value ? (
+          <>
+            <span className={value.installed ? "tag studio-accent" : "tag"}>
+              {value.installed ? "Подключено" : "Не настроено"}
+            </span>
+            <small>Манифестов · {value.manifests.length}</small>
+            {value.active_recordings > 0 && (
+              <span className="tag">
+                Активных записей · {value.active_recordings}
+              </span>
+            )}
+            {value.pending_packets > 0 && (
+              <span className="tag bridge-pending">
+                Пакетов в очереди · {value.pending_packets}
+              </span>
+            )}
+          </>
+        ) : (
+          <small>Проверяем подключение…</small>
+        )}
+      </div>
+      <ol className="bridge-steps">
+        <li>
+          Откройте <code>chrome://extensions</code> или{" "}
+          <code>edge://extensions</code>.
+        </li>
+        <li>
+          Включите режим разработчика и нажмите «Загрузить распакованное
+          расширение».
+        </li>
+        <li>
+          Выберите папку <code>extensions/chrome-mv3</code> и скопируйте ID
+          расширения.
+        </li>
+      </ol>
+      <fieldset className="settings-lock" disabled={busy}>
+        <div className="bridge-fields">
+          <label>
+            ID расширения
+            <input
+              value={id}
+              autoCapitalize="none"
+              spellCheck={false}
+              aria-invalid={invalid}
+              aria-describedby="bridge-id-hint"
+              placeholder="Вставьте ID из браузера"
+              onChange={(e) => {
+                setId(e.target.value);
+                setError("");
+              }}
+            />
+          </label>
+          <label>
+            Браузер
+            <select
+              value={browser}
+              onChange={(e) => {
+                setBrowser(e.target.value as BridgeBrowser);
+                setError("");
+              }}
+            >
+              <option value="all">Chrome и Edge (все)</option>
+              <option value="chrome">Chrome</option>
+              <option value="edge">Edge</option>
+              <option value="chromium">Chromium</option>
+            </select>
+          </label>
+        </div>
+        <small id="bridge-id-hint" role={invalid ? "alert" : undefined}>
+          {invalid && "Проверьте ID. "}Нужны 32 строчные латинские буквы от a до
+          p.
+        </small>
+        {error && (
+          <small role="alert">Не удалось подключить расширение. {error}</small>
+        )}
+        <button
+          className="primary save"
+          disabled={!valid || !value || !!failure}
+          onClick={install}
+        >
+          {busy ? "Подключаем…" : "Подключить расширение"}
+        </button>
+      </fieldset>
+    </SettingsCard>
   );
 }
 

@@ -1,16 +1,11 @@
 //! Per-user Native Messaging registration and the stdio entry point.
-use anyhow::{Context, Result};
-use clap::{Subcommand, ValueEnum};
-use directories::BaseDirs;
+use anyhow::Result;
+use clap::Subcommand;
 use notetaker_pipeline::browser_ingest::{
-    pending_browser_recordings, serve_native_messaging, validate_extension_id,
+    HOST_BROWSERS, install_native_host_manifests, native_host_manifest, native_host_targets,
+    pending_browser_recordings, serve_native_messaging,
 };
-use std::{
-    fs, io,
-    path::{Path, PathBuf},
-};
-
-const HOST: &str = "com.notetaker.browser_bridge";
+use std::{io, path::PathBuf};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -31,8 +26,8 @@ enum Command {
     Install {
         #[arg(long)]
         extension_id: String,
-        #[arg(long, value_enum, default_value = "chrome")]
-        browser: Browser,
+        #[arg(long, value_parser = HOST_BROWSERS, default_value = "chrome")]
+        browser: String,
         /// Print the manifest and destinations without installing anything.
         #[arg(long)]
         print: bool,
@@ -44,14 +39,6 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Browser {
-    Chrome,
-    Edge,
-    Chromium,
-    All,
 }
 
 fn library_path(path: Option<PathBuf>) -> Result<PathBuf> {
@@ -76,7 +63,7 @@ pub fn run(args: Args) -> Result<()> {
             extension_id,
             browser,
             print,
-        } => install(&extension_id, browser, print),
+        } => install(&extension_id, &browser, print),
         Command::Status { library, json } => {
             let state = pending_browser_recordings(&library_path(library)?)?;
             if json {
@@ -92,85 +79,23 @@ pub fn run(args: Args) -> Result<()> {
     }
 }
 
-fn manifest(id: &str, exe: &Path) -> Result<String> {
-    validate_extension_id(id)?;
-    let exe = exe.to_str().context("host path is not UTF-8")?;
-    Ok(serde_json::to_string_pretty(&serde_json::json!({
-        "name": HOST, "description": "Notetaker browser recording bridge",
-        "type": "stdio", "path": exe,
-        "allowed_origins": [format!("chrome-extension://{id}/")]
-    }))?)
-}
-
-fn destination(base: &BaseDirs, browser: Browser) -> PathBuf {
-    let directory = match browser {
-        Browser::Chrome if cfg!(target_os = "macos") => "Google/Chrome",
-        Browser::Edge if cfg!(target_os = "macos") => "Microsoft Edge",
-        Browser::Chromium if cfg!(target_os = "macos") => "Chromium",
-        Browser::Chrome => "google-chrome",
-        Browser::Edge => "microsoft-edge",
-        Browser::Chromium => "chromium",
-        Browser::All => unreachable!(),
-    };
-    let root = if cfg!(windows) {
-        base.data_local_dir().join("Notetaker")
-    } else {
-        base.config_dir().to_owned()
-    };
-    root.join(directory)
-        .join("NativeMessagingHosts")
-        .join(format!("{HOST}.json"))
-}
-
-#[cfg(windows)]
-fn register(browser: Browser, path: &Path, print: bool) -> Result<()> {
-    let vendor = match browser {
-        Browser::Chrome => r"Google\Chrome",
-        Browser::Edge => r"Microsoft\Edge",
-        Browser::Chromium => "Chromium",
-        Browser::All => unreachable!(),
-    };
-    let key = format!(r"HKCU\Software\{vendor}\NativeMessagingHosts\{HOST}");
+fn install(id: &str, browser: &str, print: bool) -> Result<()> {
+    let exe = std::env::current_exe()?;
     if print {
-        eprintln!(
-            r#"reg.exe add "{key}" /ve /t REG_SZ /d "{}" /f"#,
-            path.display()
-        );
-    } else {
-        let status = std::process::Command::new("reg.exe")
-            .args(["add", &key, "/ve", "/t", "REG_SZ", "/d"])
-            .arg(path)
-            .arg("/f")
-            .status()?;
-        anyhow::ensure!(status.success(), "reg.exe failed with {status}");
-    }
-    Ok(())
-}
-
-fn install(id: &str, browser: Browser, print: bool) -> Result<()> {
-    let json = manifest(id, &std::env::current_exe()?)?;
-    let base = BaseDirs::new().context("cannot locate user configuration directory")?;
-    if print {
-        println!("{json}");
-    }
-    let targets = match browser {
-        Browser::All => &[Browser::Chrome, Browser::Edge, Browser::Chromium][..],
-        _ => std::slice::from_ref(&browser),
-    };
-    for &browser in targets {
-        let path = destination(&base, browser);
-        if !print {
-            fs::create_dir_all(path.parent().unwrap())?;
-            let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-            let mut file = fs::File::create_new(&temp)?;
-            io::Write::write_all(&mut file, json.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(temp, &path)?;
+        println!("{}", native_host_manifest(id, &exe)?);
+        for target in native_host_targets(browser)? {
+            eprintln!("{}", target.path.display());
+            #[cfg(windows)]
+            eprintln!(
+                r#"reg.exe add "{}" /ve /t REG_SZ /d "{}" /f"#,
+                target.registry_key,
+                target.path.display()
+            );
         }
-        eprintln!("{}", path.display());
-        #[cfg(windows)]
-        register(browser, &path, print)?;
+    } else {
+        for path in install_native_host_manifests(id, browser, &exe)? {
+            eprintln!("{}", path.display());
+        }
     }
     Ok(())
 }
@@ -179,19 +104,22 @@ fn install(id: &str, browser: Browser, print: bool) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
+    use notetaker_pipeline::browser_ingest::NATIVE_HOST_NAME;
+    use std::path::Path;
 
     #[test]
     fn native_manifest_and_browser_arguments() {
         let id = "abcdefghijklmnopabcdefghijklmnop";
         let exe = std::env::current_exe().unwrap();
-        let doc: serde_json::Value = serde_json::from_str(&manifest(id, &exe).unwrap()).unwrap();
-        assert_eq!(doc["name"], HOST);
+        let doc: serde_json::Value =
+            serde_json::from_str(&native_host_manifest(id, &exe).unwrap()).unwrap();
+        assert_eq!(doc["name"], NATIVE_HOST_NAME);
         assert_eq!(doc["path"], exe.to_str().unwrap());
         assert_eq!(
             doc["allowed_origins"],
             serde_json::json!([format!("chrome-extension://{id}/")])
         );
-        assert!(manifest("invalid", &exe).is_err());
+        assert!(native_host_manifest("invalid", &exe).is_err());
         for args in [
             vec!["chrome-extension://example/", "--parent-window=123"],
             vec!["--parent-window=0"],

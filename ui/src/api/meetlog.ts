@@ -41,7 +41,23 @@ export type ReplayReport = {
   reindexed: boolean;
 };
 
-// Preview has neither on-disk verification reports nor a replay engine.
+export type BridgeBrowser = "all" | "chrome" | "edge" | "chromium";
+export type BrowserBridgeStatus = {
+  installed: boolean;
+  manifests: string[];
+  active_recordings: number;
+  pending_packets: number;
+  total_bytes: number;
+  host_name: "com.notetaker.browser_bridge";
+};
+
+type BrowserBridgeInstall = {
+  installed: true;
+  manifests: string[];
+  registry_updated: boolean;
+};
+
+// Native-only commands are unavailable in the browser preview.
 async function command<T>(name: string, args: Record<string, unknown>) {
   if (!("__TAURI_INTERNALS__" in window)) return null;
   return invoke<T>(name, args);
@@ -49,6 +65,16 @@ async function command<T>(name: string, args: Record<string, unknown>) {
 
 export const runtimeInvariants = () =>
   command<RuntimeInvariants>("runtime_invariants", {});
+export const browserBridgeStatus = () =>
+  command<BrowserBridgeStatus>("browser_bridge_status", {});
+export const installBrowserBridge = (
+  extensionId: string,
+  browser: BridgeBrowser,
+) =>
+  command<BrowserBridgeInstall>("install_browser_bridge", {
+    extensionId,
+    browser,
+  });
 export const summaryVerification = (id: string) =>
   command<SummaryVerification>("summary_verification", { id });
 const replayMeetingVocabulary = (id: string) =>
