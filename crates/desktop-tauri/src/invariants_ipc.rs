@@ -238,9 +238,9 @@ mod tests {
         let batch = serde_json::to_vec(&json!({
             "v": 2, "type": "batch", "recordingId": "call-1", "host": "meet.example.org",
             "startedAtMs": 1000, "packets": [
-                {"order": 0, "kind": "audio", "trackId": "r_1", "ts": 1000,
+                {"order": 1, "kind": "audio", "trackId": "r_1", "ts": 1000,
                  "latestTs": 1003, "sampleRate": 16000, "pcmBase64": "AQAC".repeat(32)},
-                {"order": 1, "kind": "stop", "trackId": "r_1", "ts": 1003,
+                {"order": 2, "kind": "stop", "trackId": "", "ts": 1003,
                  "latestTs": 1003, "sampleRate": 16000}
             ]
         }))?;
