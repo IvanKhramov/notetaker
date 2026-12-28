@@ -6,11 +6,15 @@ use notetaker_pipeline::browser_ingest::{
     pending_browser_recordings,
 };
 use notetaker_runtime::{
+    browser_extension::{
+        default_extension_dir, extract_extension_to, inspect_extension_dir,
+        write_extension_zip_in_dir,
+    },
     invariants::{InvariantSnapshot, evaluate_invariants},
     process::{Kind, max_worker_rss_bytes},
     recording::available_space,
 };
-use std::{fs, io::ErrorKind, time::SystemTime};
+use std::{fs, io::ErrorKind, path::Path, time::SystemTime};
 
 #[derive(Clone, Default)]
 pub(crate) struct RecordingCache(Arc<Mutex<Option<ActiveMeeting>>>);
@@ -138,11 +142,16 @@ fn runtime_report(
 #[tauri::command]
 pub(crate) async fn browser_bridge_status(state: State<'_, Shared>) -> Reply<Value> {
     let lib = library(&state)?;
-    blocking(move || bridge_status(&lib, installed_manifest_paths()?)).await
+    blocking(move || {
+        let ext_dir = default_extension_dir()?;
+        bridge_status(&lib, installed_manifest_paths()?, &ext_dir)
+    })
+    .await
 }
 
-fn bridge_status(lib: &Library, manifests: Vec<PathBuf>) -> Result<Value> {
+fn bridge_status(lib: &Library, manifests: Vec<PathBuf>, extension_dir: &Path) -> Result<Value> {
     let queue = pending_browser_recordings(lib.root())?;
+    let ext = inspect_extension_dir(extension_dir);
     Ok(json!({
         "installed": !manifests.is_empty(),
         "manifests": manifests,
@@ -150,7 +159,60 @@ fn bridge_status(lib: &Library, manifests: Vec<PathBuf>) -> Result<Value> {
         "pending_packets": queue.pending_packets,
         "total_bytes": queue.total_bytes,
         "host_name": NATIVE_HOST_NAME,
+        "bundled_version": ext.bundled_version,
+        "extension_dir": ext.dir,
+        "extension_extracted": ext.extracted,
+        "extension_version": ext.installed_version,
+        "extension_up_to_date": ext.up_to_date,
     }))
+}
+
+#[tauri::command]
+pub(crate) async fn extract_browser_extension(reveal: Option<bool>) -> Reply<Value> {
+    blocking(move || {
+        let dir = default_extension_dir()?;
+        let report = extract_extension_to(&dir)?;
+        let revealed = if reveal.unwrap_or(true) {
+            notetaker_runtime::platform::open(&report.path).is_ok()
+        } else {
+            false
+        };
+        Ok(json!({
+            "path": report.path,
+            "version": report.version,
+            "files_written": report.files_written,
+            "revealed": revealed,
+        }))
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn open_browser_extension_dir() -> Reply<Value> {
+    blocking(move || {
+        let dir = default_extension_dir()?;
+        if !inspect_extension_dir(&dir).extracted {
+            extract_extension_to(&dir)?;
+        }
+        notetaker_runtime::platform::open(&dir)?;
+        Ok(json!({ "path": dir }))
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn save_browser_extension_zip(app: tauri::AppHandle) -> Reply<Value> {
+    blocking(move || {
+        let downloads = app.path().download_dir()?;
+        let report = write_extension_zip_in_dir(&downloads)?;
+        Ok(json!({
+            "path": report.path,
+            "version": report.version,
+            "files_packed": report.files_packed,
+            "bytes_written": report.bytes_written,
+        }))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -228,13 +290,27 @@ mod tests {
     fn browser_bridge_status_and_invariants_include_stopped_recordings() -> Result<()> {
         let root = tempfile::tempdir()?;
         let lib = Library::open(root.path())?;
+        let ext_dir = root.path().join("chrome-extension");
+        let bundled = notetaker_runtime::browser_extension::bundled_version();
         assert_eq!(
-            bridge_status(&lib, vec![])?,
+            bridge_status(&lib, vec![], &ext_dir)?,
             json!({
                 "installed": false, "manifests": [], "active_recordings": 0,
-                "pending_packets": 0, "total_bytes": 0, "host_name": "com.notetaker.browser_bridge"
+                "pending_packets": 0, "total_bytes": 0, "host_name": "com.notetaker.browser_bridge",
+                "bundled_version": bundled,
+                "extension_dir": ext_dir,
+                "extension_extracted": false,
+                "extension_version": Value::Null,
+                "extension_up_to_date": false,
             })
         );
+        let report = extract_extension_to(&ext_dir)?;
+        assert_eq!(report.version, bundled);
+        let extracted_status = bridge_status(&lib, vec![], &ext_dir)?;
+        assert_eq!(extracted_status["extension_extracted"], true);
+        assert_eq!(extracted_status["extension_up_to_date"], true);
+        assert_eq!(extracted_status["extension_version"], bundled);
+
         let batch = serde_json::to_vec(&json!({
             "v": 2, "type": "batch", "recordingId": "call-1", "host": "meet.example.org",
             "startedAtMs": 1000, "packets": [
@@ -251,7 +327,7 @@ mod tests {
             frame.as_slice(),
             std::io::sink(),
         )?;
-        let status = bridge_status(&lib, vec!["host.json".into()])?;
+        let status = bridge_status(&lib, vec!["host.json".into()], &ext_dir)?;
         assert_eq!(status["installed"], true);
         assert_eq!(status["manifests"], json!(["host.json"]));
         assert_eq!(status["active_recordings"], 0);

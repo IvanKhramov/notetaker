@@ -39,6 +39,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Extract the bundled Chrome/Edge MV3 extension folder or ZIP archive.
+    Extract {
+        /// Target folder (or ZIP path when --zip is set). Defaults to the
+        /// per-user chrome-extension folder.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Save a shareable ZIP archive instead of an unpacked folder.
+        #[arg(long)]
+        zip: bool,
+    },
 }
 
 fn library_path(path: Option<PathBuf>) -> Result<PathBuf> {
@@ -76,7 +86,37 @@ pub fn run(args: Args) -> Result<()> {
             }
             Ok(())
         }
+        Command::Extract { out, zip } => extract(out, zip),
     }
+}
+
+fn extract(out: Option<PathBuf>, zip: bool) -> Result<()> {
+    use notetaker_runtime::browser_extension::{
+        default_extension_dir, extract_extension_to, write_extension_zip,
+        write_extension_zip_in_dir,
+    };
+    if zip {
+        let report = match out {
+            Some(path)
+                if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("zip")) =>
+            {
+                write_extension_zip(&path)?
+            }
+            Some(dir) => write_extension_zip_in_dir(&dir)?,
+            None => write_extension_zip_in_dir(&std::env::current_dir()?)?,
+        };
+        println!("{}", report.path.display());
+    } else {
+        let dir = match out {
+            Some(path) => path,
+            None => default_extension_dir()?,
+        };
+        let report = extract_extension_to(&dir)?;
+        println!("{}", report.path.display());
+    }
+    Ok(())
 }
 
 fn install(id: &str, browser: &str, print: bool) -> Result<()> {

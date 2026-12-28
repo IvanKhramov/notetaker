@@ -13,7 +13,10 @@ import {
 import type { Feed, Hotkeys, Preset, Remote } from "../api/desktop";
 import {
   browserBridgeStatus,
+  extractBrowserExtension,
   installBrowserBridge,
+  openBrowserExtensionDir,
+  saveBrowserExtensionZip,
   type BridgeBrowser,
 } from "../api/meetlog";
 
@@ -538,9 +541,87 @@ function BrowserBridgeSettings() {
   const [id, setId] = useState("");
   const [browser, setBrowser] = useState<BridgeBrowser>("all");
   const [busy, setBusy] = useState(false);
+  const [extBusy, setExtBusy] = useState<"extract" | "open" | "zip" | null>(
+    null,
+  );
+  const [savedZip, setSavedZip] = useState("");
+  const [extractedPath, setExtractedPath] = useState("");
   const [error, setError] = useState("");
   const valid = /^[a-p]{32}$/.test(id);
   const invalid = !!id && !valid;
+  const extensionDir = extractedPath || value?.extension_dir || "";
+  const extracted = !!extractedPath || !!value?.extension_extracted;
+  const upToDate =
+    !!extractedPath || (extracted && value?.extension_up_to_date !== false);
+  const versionLabel = value?.bundled_version
+    ? `v${value.bundled_version}`
+    : "";
+
+  async function downloadExtension() {
+    if (!value || extBusy) return;
+    setExtBusy("extract");
+    setError("");
+    try {
+      const result = await extractBrowserExtension(true);
+      if (result) {
+        setExtractedPath(result.path);
+        reload();
+        notify(
+          result.revealed
+            ? `Расширение v${result.version} сохранено и открыто в проводнике`
+            : `Расширение v${result.version} сохранено в папку`,
+        );
+      }
+    } catch (e) {
+      setError("Не удалось сохранить расширение. " + studioError(e));
+    } finally {
+      setExtBusy(null);
+    }
+  }
+
+  async function openExtensionFolder() {
+    if (!value || extBusy) return;
+    setExtBusy("open");
+    setError("");
+    try {
+      const result = await openBrowserExtensionDir();
+      if (result?.path) {
+        setExtractedPath(result.path);
+        reload();
+      }
+    } catch (e) {
+      setError("Не удалось открыть папку расширения. " + studioError(e));
+    } finally {
+      setExtBusy(null);
+    }
+  }
+
+  async function downloadExtensionZip() {
+    if (!value || extBusy) return;
+    setExtBusy("zip");
+    setError("");
+    try {
+      const result = await saveBrowserExtensionZip();
+      if (result) {
+        setSavedZip(result.path);
+        notify(`ZIP расширения сохранён в Загрузки`);
+      }
+    } catch (e) {
+      setError("Не удалось сохранить ZIP-архив. " + studioError(e));
+    } finally {
+      setExtBusy(null);
+    }
+  }
+
+  async function copyExtensionPath() {
+    if (!extensionDir) return;
+    try {
+      await navigator.clipboard.writeText(extensionDir);
+      notify("Путь к папке расширения скопирован");
+    } catch {
+      notify("Не удалось скопировать путь");
+    }
+  }
 
   async function install() {
     if (!value || !valid || busy) return;
@@ -553,7 +634,7 @@ function BrowserBridgeSettings() {
         notify("Расширение подключено");
       }
     } catch (e) {
-      setError(studioError(e));
+      setError("Не удалось подключить расширение. " + studioError(e));
       reload();
     } finally {
       setBusy(false);
@@ -575,6 +656,13 @@ function BrowserBridgeSettings() {
             <span className={value.installed ? "tag studio-accent" : "tag"}>
               {value.installed ? "Подключено" : "Не настроено"}
             </span>
+            {extracted && (
+              <span className={upToDate ? "tag" : "tag bridge-pending"}>
+                {upToDate
+                  ? `Файлы готовы${versionLabel ? ` · ${versionLabel}` : ""}`
+                  : `Доступно обновление${versionLabel ? ` · ${versionLabel}` : ""}`}
+              </span>
+            )}
             <small>Манифестов · {value.manifests.length}</small>
             {value.active_recordings > 0 && (
               <span className="tag">
@@ -591,18 +679,69 @@ function BrowserBridgeSettings() {
           <small>Проверяем подключение…</small>
         )}
       </div>
+
+      <div className="bridge-download">
+        <div className="line wrap">
+          <button
+            className={!extracted || !upToDate ? "primary" : "ghost"}
+            disabled={!value || !!failure || extBusy !== null}
+            onClick={downloadExtension}
+          >
+            {extBusy === "extract"
+              ? "Сохраняем расширение…"
+              : !extracted
+                ? `Скачать расширение${versionLabel ? ` (${versionLabel})` : ""}`
+                : !upToDate
+                  ? `Обновить расширение (${versionLabel})`
+                  : "Обновить файлы"}
+          </button>
+          {extracted && (
+            <button
+              className="ghost"
+              disabled={!value || !!failure || extBusy !== null}
+              onClick={openExtensionFolder}
+            >
+              {extBusy === "open" ? "Открываем…" : "Открыть папку"}
+            </button>
+          )}
+          <button
+            className="ghost"
+            disabled={!value || !!failure || extBusy !== null}
+            onClick={downloadExtensionZip}
+          >
+            {extBusy === "zip" ? "Создаём ZIP…" : "Скачать ZIP"}
+          </button>
+        </div>
+        {extracted && extensionDir && (
+          <div className="bridge-path-row">
+            <code className="bridge-path" title={extensionDir}>
+              {extensionDir}
+            </code>
+            <button type="button" className="ghost" onClick={copyExtensionPath}>
+              Скопировать путь
+            </button>
+          </div>
+        )}
+        {savedZip && (
+          <small className="bridge-zip-note">
+            Архив сохранён: <code>{savedZip}</code>
+          </small>
+        )}
+      </div>
+
       <ol className="bridge-steps">
         <li>
+          Нажмите «Скачать расширение» — Notetaker распакует готовую папку
+          локально и откроет её в проводнике.
+        </li>
+        <li>
           Откройте <code>chrome://extensions</code> или{" "}
-          <code>edge://extensions</code>.
+          <code>edge://extensions</code>, включите режим разработчика и нажмите
+          «Загрузить распакованное расширение», выбрав эту папку.
         </li>
         <li>
-          Включите режим разработчика и нажмите «Загрузить распакованное
-          расширение».
-        </li>
-        <li>
-          Выберите папку <code>extensions/chrome-mv3</code> и скопируйте ID
-          расширения.
+          Скопируйте ID расширения из браузера, вставьте ниже и нажмите
+          «Подключить расширение».
         </li>
       </ol>
       <fieldset className="settings-lock" disabled={busy}>
@@ -642,9 +781,7 @@ function BrowserBridgeSettings() {
           {invalid && "Проверьте ID. "}Нужны 32 строчные латинские буквы от a до
           p.
         </small>
-        {error && (
-          <small role="alert">Не удалось подключить расширение. {error}</small>
-        )}
+        {error && <small role="alert">{error}</small>}
         <button
           className="primary save"
           disabled={!valid || !value || !!failure}
