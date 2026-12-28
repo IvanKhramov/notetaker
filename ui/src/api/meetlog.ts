@@ -49,12 +49,31 @@ export type BrowserBridgeStatus = {
   pending_packets: number;
   total_bytes: number;
   host_name: "com.notetaker.browser_bridge";
+  bundled_version?: string;
+  extension_dir?: string;
+  extension_extracted?: boolean;
+  extension_version?: string | null;
+  extension_up_to_date?: boolean;
 };
 
 type BrowserBridgeInstall = {
   installed: true;
   manifests: string[];
   registry_updated: boolean;
+};
+
+export type BrowserExtensionExtract = {
+  path: string;
+  version: string;
+  files_written: number;
+  revealed: boolean;
+};
+
+export type BrowserExtensionZip = {
+  path: string;
+  version: string;
+  files_packed: number;
+  bytes_written: number;
 };
 
 // Native-only commands are unavailable in the browser preview.
@@ -75,6 +94,12 @@ export const installBrowserBridge = (
     extensionId,
     browser,
   });
+export const extractBrowserExtension = (reveal = true) =>
+  command<BrowserExtensionExtract>("extract_browser_extension", { reveal });
+export const openBrowserExtensionDir = () =>
+  command<{ path: string }>("open_browser_extension_dir", {});
+export const saveBrowserExtensionZip = () =>
+  command<BrowserExtensionZip>("save_browser_extension_zip", {});
 export const summaryVerification = (id: string) =>
   command<SummaryVerification>("summary_verification", { id });
 const replayMeetingVocabulary = (id: string) =>

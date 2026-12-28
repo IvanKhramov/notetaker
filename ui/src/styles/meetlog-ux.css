@@ -161,6 +161,40 @@
   color: var(--amber-ink);
 }
 
+.bridge-download {
+  display: grid;
+  gap: 10px;
+}
+
+.bridge-path-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.bridge-path {
+  flex: 1 1 240px;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.bridge-zip-note {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.bridge-zip-note code {
+  color: var(--ink);
+  font-size: 0.95em;
+}
+
 .bridge-steps {
   margin: 0;
   padding-left: 1.5em;

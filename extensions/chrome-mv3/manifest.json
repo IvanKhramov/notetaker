@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Notetaker Companion",
-  "version": "0.48.0",
+  "version": "0.48.1",
   "minimum_chrome_version": "116",
   "description": "Запись звонков в Контур.Толке, Google Meet и Яндекс Телемосте для локального Notetaker.",
   "permissions": ["storage", "offscreen", "tabCapture", "nativeMessaging", "alarms"],

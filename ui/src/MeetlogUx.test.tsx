@@ -9,7 +9,12 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { preview } from "./api/preview";
-import { browserBridgeStatus, installBrowserBridge } from "./api/meetlog";
+import {
+  browserBridgeStatus,
+  extractBrowserExtension,
+  installBrowserBridge,
+  saveBrowserExtensionZip,
+} from "./api/meetlog";
 import type {
   ReplayReport,
   RuntimeInvariants,
@@ -403,6 +408,11 @@ describe("Расширение браузера", () => {
     pending_packets: 0,
     total_bytes: 0,
     host_name: "com.notetaker.browser_bridge",
+    bundled_version: "0.48.1",
+    extension_dir: "/home/user/.local/share/notetaker/chrome-extension",
+    extension_extracted: false,
+    extension_version: null as string | null,
+    extension_up_to_date: false,
   };
   const connected = {
     ...bridge,
@@ -411,6 +421,9 @@ describe("Расширение браузера", () => {
     active_recordings: 1,
     pending_packets: 17,
     total_bytes: 24576,
+    extension_extracted: true,
+    extension_version: "0.48.1",
+    extension_up_to_date: true,
   };
   const extensionId = "abcdefghijklmnopabcdefghijklmnop";
   const connect = "Подключить расширение";
@@ -475,14 +488,76 @@ describe("Расширение браузера", () => {
     expect(screen.getByText("Манифестов · 2")).toBeVisible();
   });
 
+  it("скачивает папку расширения и ZIP-архив по кнопкам в настройках", async () => {
+    const responses = {
+      browser_bridge_status: { ...bridge },
+      extract_browser_extension: {
+        path: "/home/user/.local/share/notetaker/chrome-extension",
+        version: "0.48.1",
+        files_written: 14,
+        revealed: true,
+      },
+      open_browser_extension_dir: {
+        path: "/home/user/.local/share/notetaker/chrome-extension",
+      },
+      save_browser_extension_zip: {
+        path: "/home/user/Downloads/notetaker-chrome-extension-v0.48.1.zip",
+        version: "0.48.1",
+        files_packed: 14,
+        bytes_written: 18432,
+      },
+    };
+    const { invoke } = await launch(responses);
+    openBridge();
+    await screen.findByText("Не настроено");
+    responses.browser_bridge_status = {
+      ...bridge,
+      extension_extracted: true,
+      extension_version: "0.48.1",
+      extension_up_to_date: true,
+    };
+    click("Скачать расширение (v0.48.1)");
+    expect(await screen.findByText("Файлы готовы · v0.48.1")).toBeVisible();
+    expect(invoke).toHaveBeenCalledWith(
+      "extract_browser_extension",
+      { reveal: true },
+      undefined,
+    );
+    expect(
+      screen.getByText("/home/user/.local/share/notetaker/chrome-extension"),
+    ).toBeVisible();
+    click("Открыть папку");
+    expect(invoke).toHaveBeenCalledWith(
+      "open_browser_extension_dir",
+      {},
+      undefined,
+    );
+    await screen.findByRole("button", { name: "Открыть папку" });
+    click("Скачать ZIP");
+    expect(
+      await screen.findByText(
+        "/home/user/Downloads/notetaker-chrome-extension-v0.48.1.zip",
+      ),
+    ).toBeVisible();
+    expect(invoke).toHaveBeenCalledWith(
+      "save_browser_extension_zip",
+      {},
+      undefined,
+    );
+  });
+
   it("не имитирует регистрацию в деморежиме", async () => {
     await launch();
     const input = openBridge();
     await screen.findByText("Подключение доступно в настольном приложении.");
     fireEvent.change(input, { target: { value: extensionId } });
     expect(button(connect)).toBeDisabled();
+    expect(button("Скачать расширение")).toBeDisabled();
+    expect(button("Скачать ZIP")).toBeDisabled();
     expect(screen.queryByText("Подключено")).toBeNull();
     expect(await browserBridgeStatus()).toBeNull();
     expect(await installBrowserBridge(extensionId, "all")).toBeNull();
+    expect(await extractBrowserExtension(true)).toBeNull();
+    expect(await saveBrowserExtensionZip()).toBeNull();
   });
 });
