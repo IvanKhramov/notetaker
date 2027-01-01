@@ -70,7 +70,7 @@ jobs:
       - name: Fetch sherpa-onnx native libraries
         shell: bash
         run: ./scripts/fetch-sherpa-libs.sh
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -182,7 +182,7 @@ jobs:
           key: sherpa-onnx-libs-macos-arm64-${{ hashFiles('Cargo.lock', 'scripts/fetch-sherpa-libs.sh') }}
       - name: Fetch sherpa-onnx native libraries
         run: ./scripts/fetch-sherpa-libs.sh
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
